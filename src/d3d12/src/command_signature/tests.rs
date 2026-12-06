@@ -141,3 +141,27 @@ fn indirect_structs_as_cpp() {
     };
     assert_eq!(hr_probe, S_FALSE);
 }
+
+#[test]
+fn resolve_indirect_commands_msl_is_per_thread_parallel() {
+    let arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+    let parsed = command_signature::build_msl_source(16, &[arg], None).expect("valid signature");
+    assert!(
+        parsed
+            .source
+            .contains("if (x >= command_data.max_count) return;")
+    );
+    assert!(parsed.source.contains("uint i = x;"));
+    assert!(parsed.source.contains("if (i >= count) return;"));
+    assert!(!parsed.source.contains("if (x != 0)"));
+    assert!(!parsed.source.contains("for (uint i = 0;"));
+    assert_eq!(
+        parsed.source.matches('{').count(),
+        parsed.source.matches('}').count()
+    );
+}

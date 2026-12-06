@@ -17,12 +17,14 @@ use dxmt_util::{
 use winemetal_sys::Obj;
 use winemetal_wire::{
     WMT_PIXEL_FORMAT_BC1_RGBA, WMT_PIXEL_FORMAT_BGRA8_UNORM, WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
-    WMT_PIXEL_FORMAT_R8_UINT, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_SHADER_READ, WMTTextureInfo,
+    WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, WMT_PIXEL_FORMAT_R8_UINT, WMT_PIXEL_FORMAT_RG16_FLOAT,
+    WMT_PIXEL_FORMAT_RG16_UINT, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+    WMT_TEXTURE_USAGE_SHADER_READ, WMTTextureInfo,
 };
 
 use super::{
-    DLSSG_CAMERA_GUID, consume_reset, reactive_format_compatible, set_frame_gen_ui,
-    take_optional_denoised, temporal_denoised_upscale,
+    DLSSG_CAMERA_GUID, can_view_directly, consume_reset, reactive_format_compatible,
+    set_frame_gen_ui, take_optional_denoised, temporal_denoised_upscale,
 };
 use crate::{
     abi::{
@@ -152,7 +154,14 @@ fn denoised_upscale_and_frame_gen_ui_validation() {
     unsafe { release_com(dev_ptr) };
 }
 
-fn make_ui_resource(pixel_format: u32, usage: u32, width: u32, height: u32) -> Box<Resource> {
+fn make_texture_resource(
+    dxgi_format: u32,
+    pixel_format: u32,
+    usage: u32,
+    width: u32,
+    height: u32,
+    alloc_flags: TextureAllocationFlags,
+) -> Box<Resource> {
     let bits = (WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16) | ((usage & 0xff) << 24);
     let info = WMTTextureInfo {
         pixel_format,
@@ -169,7 +178,7 @@ fn make_ui_resource(pixel_format: u32, usage: u32, width: u32, height: u32) -> B
     // SAFETY: `crate::tests` stubs retain/release for test `Obj` handles.
     let obj = unsafe { Obj::adopt(1) }.expect("non-zero fake handle");
     let tex = Arc::new(Texture::new(info, &obj));
-    let alloc = tex.allocate(TextureAllocationFlags::SHARED);
+    let alloc = tex.allocate(alloc_flags);
     let _ = tex.rename(alloc);
     // SAFETY: `LIST_VTBL` is larger than `ID3D12Resource2Vtbl`; tests never call resource slots.
     let vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
@@ -181,6 +190,9 @@ fn make_ui_resource(pixel_format: u32, usage: u32, width: u32, height: u32) -> B
         texture: Some(tex),
         buffer: None,
         placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
         desc: ResourceDesc {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             alignment: 0,
@@ -188,7 +200,7 @@ fn make_ui_resource(pixel_format: u32, usage: u32, width: u32, height: u32) -> B
             height,
             depth_or_array_size: 1,
             mip_levels: 1,
-            format: DXGI_FORMAT_R8G8B8A8_UNORM,
+            format: dxgi_format,
             sample_desc: SampleDesc {
                 count: 1,
                 quality: 0,
@@ -247,24 +259,37 @@ fn set_frame_gen_ui_records_encoder_and_validates_texture() {
     let ext_this = unsafe { raw_list.byte_add(List::EXT_OFFSET) };
 
     // Unreadable, depth, BC, and integer UI textures are rejected with `E_INVALIDARG`.
-    let unreadable = make_ui_resource(WMT_PIXEL_FORMAT_BGRA8_UNORM, 0, 1920, 1080);
-    let depth_tex = make_ui_resource(
+    let unreadable = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        WMT_PIXEL_FORMAT_BGRA8_UNORM,
+        0,
+        1920,
+        1080,
+        TextureAllocationFlags::SHARED,
+    );
+    let depth_tex = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
         WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
         WMT_TEXTURE_USAGE_SHADER_READ,
         1920,
         1080,
+        TextureAllocationFlags::SHARED,
     );
-    let bc_tex = make_ui_resource(
+    let bc_tex = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
         WMT_PIXEL_FORMAT_BC1_RGBA,
         WMT_TEXTURE_USAGE_SHADER_READ,
         1920,
         1080,
+        TextureAllocationFlags::SHARED,
     );
-    let int_tex = make_ui_resource(
+    let int_tex = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
         WMT_PIXEL_FORMAT_R8_UINT,
         WMT_TEXTURE_USAGE_SHADER_READ,
         1920,
         1080,
+        TextureAllocationFlags::SHARED,
     );
     let mut desc = D3D12FrameGenUiDesc {
         ui_texture: ptr::null_mut(),
@@ -297,11 +322,13 @@ fn set_frame_gen_ui_records_encoder_and_validates_texture() {
     };
     assert_eq!(hr, S_OK);
 
-    let good = make_ui_resource(
+    let good = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
         WMT_PIXEL_FORMAT_BGRA8_UNORM,
         WMT_TEXTURE_USAGE_SHADER_READ,
         1920,
         1080,
+        TextureAllocationFlags::SHARED,
     );
     desc.ui_texture = ptr::from_ref(&*good).cast_mut().cast::<c_void>();
     // SAFETY: `ext_this` and `desc` are valid pointers.
@@ -330,4 +357,240 @@ fn set_frame_gen_ui_records_encoder_and_validates_texture() {
     unsafe { release_com(raw_list.cast::<List>()) };
     // SAFETY: `raw_alloc` holds initial COM refcount 1.
     unsafe { release_com(raw_alloc.cast::<Allocator>()) };
+}
+
+#[test]
+fn can_view_directly_allows_typeless_rg16_motion_with_pixel_format_view_and_rejects_without() {
+    // SAFETY: Fake non-zero handle `1` is only queried through test-mode `Obj`.
+    let dev = unsafe { Obj::adopt(1) }.expect("non-zero fake handle");
+    let make_tex = |pixel_format: u32, usage: u32| {
+        let info = WMTTextureInfo {
+            pixel_format,
+            width: 64,
+            height: 64,
+            depth: 1,
+            array_length: 1,
+            bits: (WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16) | ((usage & 0xff) << 24),
+            options: 0,
+            flags: 0,
+            mach_port: 0,
+            gpu_resource_id: 0,
+        };
+        Texture::new(info, &dev)
+    };
+
+    let rg16_viewable = make_tex(
+        WMT_PIXEL_FORMAT_RG16_UINT,
+        WMT_TEXTURE_USAGE_SHADER_READ | WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+    );
+    assert!(can_view_directly(
+        &rg16_viewable,
+        WMT_PIXEL_FORMAT_RG16_FLOAT
+    ));
+
+    let rg16_no_view = make_tex(WMT_PIXEL_FORMAT_RG16_UINT, WMT_TEXTURE_USAGE_SHADER_READ);
+    assert!(!can_view_directly(
+        &rg16_no_view,
+        WMT_PIXEL_FORMAT_RG16_FLOAT
+    ));
+
+    let d32s8_viewable = make_tex(
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
+        WMT_TEXTURE_USAGE_SHADER_READ | WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+    );
+    assert!(!can_view_directly(
+        &d32s8_viewable,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT
+    ));
+}
+
+#[unsafe(export_name = "MTLDevice_temporalScalerScaleRange")]
+extern "C-unwind" fn fake_temporal_scaler_scale_range(_device: u64, min: *mut f32, max: *mut f32) {
+    if !min.is_null() {
+        // SAFETY: `min` is a valid caller out-pointer.
+        unsafe { *min = 1.0 };
+    }
+    if !max.is_null() {
+        // SAFETY: `max` is a valid caller out-pointer.
+        unsafe { *max = 4.0 };
+    }
+}
+
+#[test]
+fn discard_transition_then_zero_copy_temporal_upscale_purges_output_discard() {
+    use core::mem::ManuallyDrop;
+
+    use dxmt_util::dxgi_consts::{DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_UNKNOWN};
+    use winemetal_wire::{WMT_TEXTURE_USAGE_RENDER_TARGET, WMT_TEXTURE_USAGE_SHADER_WRITE};
+
+    use super::temporal_upscale;
+    use crate::{
+        abi::{
+            barrier::{
+                D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                ResourceBarrier, ResourceBarrierBody, ResourceTransitionBarrier,
+            },
+            ext::{D3D12ScalerDesc, D3D12UpscaleDesc},
+        },
+        device::temporal::{TemporalScalerObject, create_temporal_scaler},
+        encoder::TemporalUpscaleEncoderData,
+        list::{barrier::resource_barrier, clear::discard_resource, state::close},
+    };
+
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle (`NSObject_release` is a no-op in tests).
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    dev.temporal_supported = true;
+    let dev_ptr = Box::into_raw(dev);
+    // SAFETY: `Device::EXT_OFFSET` is within `Device`.
+    let dev_ext = unsafe { dev_ptr.cast::<c_void>().byte_add(Device::EXT_OFFSET) };
+
+    let scaler_desc = D3D12ScalerDesc {
+        input_width: 64,
+        input_height: 64,
+        output_width: 128,
+        output_height: 128,
+        color_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        depth_format: DXGI_FORMAT_R32_FLOAT,
+        motion_format: DXGI_FORMAT_R16G16_FLOAT,
+        output_format: DXGI_FORMAT_R8G8B8A8_UNORM,
+        reactive_mask_format: DXGI_FORMAT_UNKNOWN,
+        auto_exposure: 0,
+        output_resolution_motion_vectors: 0,
+        jittered_motion_vectors: 0,
+        input_content_min_scale: 1.0,
+        input_content_max_scale: 4.0,
+    };
+    let mut raw_scaler: *mut c_void = ptr::null_mut();
+    // SAFETY: `dev_ext`, `scaler_desc`, and `raw_scaler` are valid pointers.
+    let hr =
+        unsafe { create_temporal_scaler(dev_ext, &raw const scaler_desc, &raw mut raw_scaler) };
+    assert_eq!(hr, S_OK);
+    assert!(!raw_scaler.is_null());
+
+    let (raw_alloc, alloc_ptr, raw_list, list_ptr) = new_open_list();
+    // SAFETY: `List::EXT_OFFSET` is within `List`.
+    let ext_this = unsafe { raw_list.byte_add(List::EXT_OFFSET) };
+
+    let writable = WMT_TEXTURE_USAGE_SHADER_READ
+        | WMT_TEXTURE_USAGE_SHADER_WRITE
+        | WMT_TEXTURE_USAGE_RENDER_TARGET;
+    let mut color = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        winemetal_wire::WMT_PIXEL_FORMAT_RGBA8_UNORM,
+        WMT_TEXTURE_USAGE_SHADER_READ,
+        64,
+        64,
+        TextureAllocationFlags::GPU_PRIVATE,
+    );
+    let mut depth = make_texture_resource(
+        DXGI_FORMAT_R32_FLOAT,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
+        WMT_TEXTURE_USAGE_SHADER_READ,
+        64,
+        64,
+        TextureAllocationFlags::GPU_PRIVATE,
+    );
+    let mut motion = make_texture_resource(
+        DXGI_FORMAT_R16G16_FLOAT,
+        WMT_PIXEL_FORMAT_RG16_FLOAT,
+        WMT_TEXTURE_USAGE_SHADER_READ,
+        64,
+        64,
+        TextureAllocationFlags::GPU_PRIVATE,
+    );
+    let mut output = make_texture_resource(
+        DXGI_FORMAT_R8G8B8A8_UNORM,
+        winemetal_wire::WMT_PIXEL_FORMAT_RGBA8_UNORM,
+        writable,
+        128,
+        128,
+        TextureAllocationFlags::GPU_PRIVATE,
+    );
+    let out_ptr: *mut c_void = (&raw mut *output).cast();
+    let out_key = Arc::as_ptr(output.texture.as_ref().expect("output texture")).cast::<c_void>();
+
+    // 1. DiscardResource(output) -> ResourceBarrier(TRANSITION) purges output; re-discarding before
+    // TemporalUpscale leaves output in `discarded_resources`.
+    // SAFETY: `raw_list` and `out_ptr` are valid.
+    unsafe { discard_resource(raw_list, out_ptr, ptr::null()) };
+    let transition = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource: out_ptr,
+                subresource: 0,
+                state_before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                state_after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            }),
+        },
+    };
+    // SAFETY: `raw_list` and `transition` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const transition).cast()) };
+    // SAFETY: `list_ptr` is live.
+    assert!(unsafe { (*list_ptr).discarded_resources.is_empty() });
+    // SAFETY: `raw_list` and `out_ptr` are valid.
+    unsafe { discard_resource(raw_list, out_ptr, ptr::null()) };
+    // SAFETY: `list_ptr` is live.
+    assert_eq!(unsafe { (*list_ptr).discarded_resources.len() }, 1);
+
+    // 2. Zero-copy TemporalUpscale(output) must purge `output` from `discarded_resources` and
+    // record `alloc.writes(out_key)` on the upscale encoder.
+    let upscale_desc = D3D12UpscaleDesc {
+        color: (&raw mut *color).cast(),
+        depth: (&raw mut *depth).cast(),
+        motion_vector: (&raw mut *motion).cast(),
+        exposure: ptr::null_mut(),
+        reactive_mask: ptr::null_mut(),
+        output: out_ptr,
+        input_content_width: 64,
+        input_content_height: 64,
+        color_offset: [0, 0],
+        depth_offset: [0, 0],
+        motion_offset: [0, 0],
+        reactive_offset: [0, 0],
+        output_offset: [0, 0],
+        jitter_offset: [0.0, 0.0],
+        motion_vector_scale: [1.0, 1.0],
+        pre_exposure: 1.0,
+        reset: 0,
+        depth_reversed: 0,
+    };
+    // SAFETY: `ext_this`, `raw_scaler`, and `upscale_desc` are valid pointers.
+    let hr = unsafe { temporal_upscale(ext_this, raw_scaler, &raw const upscale_desc) };
+    assert_eq!(hr, S_OK);
+
+    // SAFETY: `list_ptr` and `alloc_ptr` are live.
+    let list = unsafe { &*list_ptr };
+    assert!(
+        list.discarded_resources.is_empty(),
+        "zero-copy TemporalUpscale must purge output from list.discarded_resources"
+    );
+    // SAFETY: `alloc_ptr` is live.
+    let enc_last = unsafe { (*alloc_ptr).encoder_last };
+    assert!(!enc_last.is_null());
+    // SAFETY: `enc_last` is a `TemporalUpscaleEncoderData`.
+    let up_enc = unsafe { &*enc_last.cast::<TemporalUpscaleEncoderData>() };
+    assert!(
+        up_enc.output_scratch.is_none(),
+        "test expects zero-copy path"
+    );
+    let writes = &up_enc.base.writes[..usize::from(up_enc.base.write_count)];
+    assert!(
+        writes.contains(&out_key),
+        "zero-copy TemporalUpscale encoder must record alloc.writes(output)"
+    );
+
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` holds refcount 1.
+    unsafe { release_com(raw_list.cast::<List>()) };
+    // SAFETY: `raw_alloc` holds refcount 1.
+    unsafe { release_com(raw_alloc.cast::<Allocator>()) };
+    // SAFETY: `raw_scaler` holds refcount 1.
+    unsafe { release_com(raw_scaler.cast::<TemporalScalerObject>()) };
+    // SAFETY: `dev_ptr` holds refcount 1.
+    unsafe { release_com(dev_ptr) };
 }

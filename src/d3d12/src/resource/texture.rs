@@ -34,7 +34,8 @@ use crate::{
             D3D12_DEFAULT_MSAA_RESOURCE_PLACEMENT_ALIGNMENT,
             D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3d12Box, HeapProperties, ResourceDesc,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3d12Box, HeapProperties, ResourceDesc,
         },
         views::{
             D3D12_DSV_DIMENSION_TEXTURE1D, D3D12_DSV_DIMENSION_TEXTURE1DARRAY,
@@ -57,7 +58,7 @@ use crate::{
         vtbl::{D3d12CpuDescriptorHandle, ID3D12Resource2Vtbl},
     },
     com::{self, E_INVALIDARG, E_NOTIMPL, Hresult, S_FALSE, S_OK},
-    descriptor_heap::RenderTargetDesc,
+    descriptor_heap::{RT_DESC_FLAG_SIMULTANEOUS, RenderTargetDesc},
     device::Device,
     heap::HeapObject,
     resource::Resource,
@@ -467,17 +468,21 @@ pub unsafe fn create(
         .then(|| unsafe { (*device).mtl.as_ref() })
         .flatten();
 
+    let mut placed_offset = 0;
+    let mut placed_size = 0;
     if let Some((heap_ptr, offset)) = placed
         && !heap_ptr.is_null()
     {
         // SAFETY: `heap_ptr` is a valid `HeapObject` pointer.
         let hdesc = unsafe { super::heap_desc(heap_ptr) };
+        placed_offset = offset;
         if let Some(mtl_dev) = mtl {
             let mut ti = texture_info;
             // SAFETY: `mtl_dev` holds a live `MTLDevice`.
             let size_and_align =
                 unsafe { MTLDevice_heapTextureSizeAndAlign(mtl_dev.handle(), &raw mut ti) };
-            if u64::from(size_and_align.size).saturating_add(offset) > hdesc.size_in_bytes {
+            placed_size = u64::from(size_and_align.size);
+            if placed_size.saturating_add(offset) > hdesc.size_in_bytes {
                 return E_INVALIDARG;
             }
         }
@@ -559,6 +564,17 @@ pub unsafe fn create(
         texture,
         buffer: None,
         placed_heap,
+        placed_offset: if placed_heap.is_null() {
+            0
+        } else {
+            placed_offset
+        },
+        placed_size: if placed_heap.is_null() {
+            0
+        } else {
+            placed_size
+        },
+        swapchain_flip_discard_queue: None,
         desc: norm_desc,
         heap_props: super::clone_heap_props(heap_props),
     });
@@ -672,10 +688,16 @@ pub unsafe fn create_rtv(
         v
     };
 
-    let rt_desc = match rtv_target(&resource.desc, resource.texture.as_ref(), &view_desc) {
+    let mut rt_desc = match rtv_target(&resource.desc, resource.texture.as_ref(), &view_desc) {
         Ok(rt) => rt,
         Err(hr) => return hr,
     };
+    rt_desc.placed_heap = resource.placed_heap.cast::<c_void>();
+    rt_desc.placed_offset = resource.placed_offset;
+    rt_desc.placed_size = resource.placed_size;
+    if (resource.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0 {
+        rt_desc.flags |= RT_DESC_FLAG_SIMULTANEOUS;
+    }
     // SAFETY: `descriptor` is forwarded to `descriptor_heap`.
     unsafe { crate::descriptor_heap::write_rtv(descriptor, rt_desc) }
 }
@@ -705,10 +727,16 @@ pub unsafe fn create_dsv(
         v
     };
 
-    let rt_desc = match dsv_target(&resource.desc, resource.texture.as_ref(), &view_desc) {
+    let mut rt_desc = match dsv_target(&resource.desc, resource.texture.as_ref(), &view_desc) {
         Ok(rt) => rt,
         Err(hr) => return hr,
     };
+    rt_desc.placed_heap = resource.placed_heap.cast::<c_void>();
+    rt_desc.placed_offset = resource.placed_offset;
+    rt_desc.placed_size = resource.placed_size;
+    if (resource.desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0 {
+        rt_desc.flags |= RT_DESC_FLAG_SIMULTANEOUS;
+    }
     // SAFETY: `descriptor` is forwarded to `descriptor_heap`.
     unsafe { crate::descriptor_heap::write_dsv(descriptor, rt_desc) }
 }
@@ -1054,6 +1082,9 @@ fn render_target(
         depth_plane,
         render_target_array_length,
         flags,
+        placed_heap: ptr::null(),
+        placed_offset: 0,
+        placed_size: 0,
     }
 }
 

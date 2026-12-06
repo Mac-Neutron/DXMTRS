@@ -24,10 +24,9 @@ use dxmt_util::{
     },
 };
 use winemetal_wire::{
-    WMT_PIXEL_FORMAT_INVALID, WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
-    WMT_RESOURCE_STORAGE_MODE_PRIVATE, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+    WMT_PIXEL_FORMAT_INVALID, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
     WMT_TEXTURE_USAGE_RENDER_TARGET, WMT_TEXTURE_USAGE_SHADER_READ, WMT_TEXTURE_USAGE_SHADER_WRITE,
-    WMTFXTemporalDenoisedScalerProps, WMTFXTemporalScalerProps, WMTOrigin, WMTSize, WMTTextureInfo,
+    WMTFXTemporalDenoisedScalerProps, WMTFXTemporalScalerProps, WMTOrigin, WMTSize,
     original_format,
 };
 
@@ -35,10 +34,7 @@ use crate::{
     abi::ext::{D3D12DenoisedUpscaleDesc, D3D12FrameGenUiDesc, D3D12UpscaleDesc},
     allocator::Allocator,
     com::{E_INVALIDARG, Hresult, S_OK},
-    device::{
-        Device,
-        temporal::{DenoisedScratch, Scratch, TemporalScalerObject, cast_temporal_scaler},
-    },
+    device::temporal::{DenoisedScratch, Scratch, TemporalScalerObject, cast_temporal_scaler},
     encoder::{
         EncoderData, EncoderType, FrameGenUiEncoderData, TemporalDenoisedUpscaleEncoderData,
         TemporalUpscaleEncoderData, TextureViewRef,
@@ -132,10 +128,6 @@ fn take_reactive_texture(
     })
 }
 
-const fn readable(t: &Texture, format: u32) -> bool {
-    t.info().pixel_format == format && (t.info().usage() & WMT_TEXTURE_USAGE_SHADER_READ) != 0
-}
-
 const fn same_layout(t: &Texture, format: u32) -> bool {
     let pix = t.info().pixel_format;
     if pix == format {
@@ -146,41 +138,10 @@ const fn same_layout(t: &Texture, format: u32) -> bool {
 }
 
 const fn can_view_directly(t: &Texture, format: u32) -> bool {
-    same_layout(t, format) && (t.info().usage() & WMT_TEXTURE_USAGE_SHADER_READ) != 0
-}
-
-fn allocate_reactive_scratch(
-    device: *mut Device,
-    width: u32,
-    height: u32,
-    pixel_format: u32,
-) -> Option<Arc<Texture>> {
-    if device.is_null() {
-        return None;
-    }
-    // SAFETY: `device` is a live `Device` pointer owning `mtl`.
-    let mtl = unsafe { (*device).mtl.as_ref() }?;
-    let usage = WMT_TEXTURE_USAGE_SHADER_READ | WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW;
-    let bits = (WMT_TEXTURE_TYPE2D << WMTTextureInfo::TYPE_SHIFT)
-        | (1 << WMTTextureInfo::MIPMAP_LEVEL_COUNT_SHIFT)
-        | (1 << WMTTextureInfo::SAMPLE_COUNT_SHIFT)
-        | (usage << WMTTextureInfo::USAGE_SHIFT);
-    let info = WMTTextureInfo {
-        pixel_format: original_format(pixel_format),
-        width,
-        height,
-        depth: 1,
-        array_length: 1,
-        bits,
-        options: WMT_RESOURCE_STORAGE_MODE_PRIVATE | WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
-        flags: 0,
-        mach_port: 0,
-        gpu_resource_id: 0,
-    };
-    let scratch = Arc::new(Texture::new(info, mtl));
-    let alloc = scratch.allocate(TextureAllocationFlags::GPU_PRIVATE);
-    let _ = scratch.rename(alloc);
-    Some(scratch)
+    (t.info().usage() & WMT_TEXTURE_USAGE_SHADER_READ) != 0
+        && (t.info().pixel_format == format
+            || (same_layout(t, format)
+                && (t.info().usage() & WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW) != 0))
 }
 
 fn read_camera_params(list: &List) -> Option<CameraParams> {
@@ -228,6 +189,22 @@ fn check_view_use_format(texture: &Texture, format: u32) -> TextureViewKey {
 
 fn consume_reset(desc_reset: i32, fresh: &core::sync::atomic::AtomicBool) -> u8 {
     u8::from(desc_reset != 0 || fresh.swap(false, Ordering::SeqCst))
+}
+
+fn purge_upscale_output_discard(list: &mut List, out_key: *const c_void) {
+    if out_key.is_null() || list.discarded_resources.is_empty() {
+        return;
+    }
+    list.discarded_resources
+        .retain(|entry| entry.tex_ptr != out_key);
+    if !list.allocator.is_null() {
+        // SAFETY: `list.allocator` is valid while `list` is recording.
+        let alloc = unsafe { &mut *list.allocator };
+        alloc.discard_tracking = !list.discarded_resources.is_empty();
+        if !alloc.discard_tracking {
+            alloc.discard_purges.clear();
+        }
+    }
 }
 
 /// `IMTLD3D12CommandListExt::TemporalUpscale` (`d3d12_command_list.cpp:2382`).
@@ -364,12 +341,7 @@ pub unsafe fn temporal_upscale(
         {
             return E_INVALIDARG;
         }
-        let Some(scratch) = allocate_reactive_scratch(
-            list.device,
-            sd.input_width,
-            sd.input_height,
-            info.reactive_mask_format,
-        ) else {
+        let Some(scratch) = scaler.get_scratch(Scratch::Reactive) else {
             return E_INVALIDARG;
         };
         Some(scratch)
@@ -377,7 +349,7 @@ pub unsafe fn temporal_upscale(
         None
     };
 
-    let depth_scratch = if readable(&depth, info.depth_format) {
+    let depth_scratch = if can_view_directly(&depth, info.depth_format) {
         None
     } else {
         let Some(scratch) = scaler.get_scratch(Scratch::Depth) else {
@@ -385,7 +357,7 @@ pub unsafe fn temporal_upscale(
         };
         Some(scratch)
     };
-    let motion_scratch = if readable(&motion, info.motion_format) {
+    let motion_scratch = if can_view_directly(&motion, info.motion_format) {
         None
     } else {
         let Some(scratch) = scaler.get_scratch(Scratch::Motion) else {
@@ -549,7 +521,6 @@ pub unsafe fn temporal_upscale(
             );
             props.reactive_mask_content_offset_x = 0;
             props.reactive_mask_content_offset_y = 0;
-            alloc.keep_texture(Arc::clone(&scratch));
             mask = Some(scratch);
         }
     }
@@ -564,6 +535,7 @@ pub unsafe fn temporal_upscale(
         },
     );
 
+    list.inside_render_pass = false;
     alloc.invalidate_current_pass();
     let barriers = alloc.barriers;
     let ptr = alloc
@@ -576,6 +548,7 @@ pub unsafe fn temporal_upscale(
     let mut base = EncoderData::new(EncoderType::TemporalUpscale, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
+    base.writes_unknown = false;
     let init = TemporalUpscaleEncoderData {
         base,
         scaler: Some(Arc::clone(&scaler.scaler)),
@@ -583,8 +556,14 @@ pub unsafe fn temporal_upscale(
             &color,
             check_view_use_format(&color, info.color_format),
         ),
-        depth: TextureViewRef::from_texture(&depth, depth.full_view()),
-        motion: TextureViewRef::from_texture(&motion, motion.full_view()),
+        depth: TextureViewRef::from_texture(
+            &depth,
+            check_view_use_format(&depth, info.depth_format),
+        ),
+        motion: TextureViewRef::from_texture(
+            &motion,
+            check_view_use_format(&motion, info.motion_format),
+        ),
         exposure: exposure_tex
             .as_ref()
             .and_then(|t| TextureViewRef::from_texture(t, t.full_view())),
@@ -605,6 +584,12 @@ pub unsafe fn temporal_upscale(
     // `TemporalUpscaleEncoderData`.
     unsafe { ptr::write(ptr, init) };
     alloc.encoder_current = ptr.cast::<EncoderData>();
+    if let Some(ref scratch) = output_scratch {
+        alloc.writes(Arc::as_ptr(scratch).cast::<c_void>());
+    } else {
+        alloc.writes(Arc::as_ptr(&output).cast::<c_void>());
+    }
+    alloc.writes(Arc::as_ptr(&scaler.scaler).cast::<c_void>());
     alloc.invalidate_current_pass();
 
     if let Some(scratch) = output_scratch {
@@ -641,6 +626,8 @@ pub unsafe fn temporal_upscale(
             },
         );
     }
+
+    purge_upscale_output_discard(list, Arc::as_ptr(&output).cast::<c_void>());
 
     S_OK
 }
@@ -900,7 +887,7 @@ pub unsafe fn temporal_denoised_upscale(
         return E_INVALIDARG;
     };
 
-    let depth_scratch = if readable(&depth, info.depth_format) {
+    let depth_scratch = if can_view_directly(&depth, info.depth_format) {
         None
     } else {
         let Some(scratch) = scaler.get_scratch(Scratch::Depth) else {
@@ -908,7 +895,7 @@ pub unsafe fn temporal_denoised_upscale(
         };
         Some(scratch)
     };
-    let motion_scratch = if readable(&motion, info.motion_format) {
+    let motion_scratch = if can_view_directly(&motion, info.motion_format) {
         None
     } else {
         let Some(scratch) = scaler.get_scratch(Scratch::Motion) else {
@@ -1131,6 +1118,7 @@ pub unsafe fn temporal_denoised_upscale(
         },
     );
 
+    list.inside_render_pass = false;
     alloc.invalidate_current_pass();
     let barriers = alloc.barriers;
     let ptr = alloc
@@ -1143,6 +1131,7 @@ pub unsafe fn temporal_denoised_upscale(
     let mut base = EncoderData::new(EncoderType::TemporalDenoisedScale, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
+    base.writes_unknown = false;
     let init = TemporalDenoisedUpscaleEncoderData {
         base,
         scaler: Some(Arc::clone(&scaler.scaler)),
@@ -1154,8 +1143,14 @@ pub unsafe fn temporal_denoised_upscale(
             &target,
             check_view_use_format(&target, info.output_format),
         ),
-        depth: TextureViewRef::from_texture(&depth, depth.full_view()),
-        motion: TextureViewRef::from_texture(&motion, motion.full_view()),
+        depth: TextureViewRef::from_texture(
+            &depth,
+            check_view_use_format(&depth, info.depth_format),
+        ),
+        motion: TextureViewRef::from_texture(
+            &motion,
+            check_view_use_format(&motion, info.motion_format),
+        ),
         diffuse_albedo: TextureViewRef::from_texture(
             &diffuse_albedo,
             check_view_use_format(&diffuse_albedo, info.diffuse_albedo_format),
@@ -1213,6 +1208,7 @@ pub unsafe fn temporal_denoised_upscale(
         let dst_key = unsafe { copy::resource_key(d.output) };
         alloc.writes(dst_key);
     }
+    alloc.writes(Arc::as_ptr(&scaler.scaler).cast::<c_void>());
     alloc.invalidate_current_pass();
 
     if let Some(scratch) = output_scratch {
@@ -1245,6 +1241,8 @@ pub unsafe fn temporal_denoised_upscale(
             },
         );
     }
+
+    purge_upscale_output_discard(list, Arc::as_ptr(&output).cast::<c_void>());
 
     S_OK
 }

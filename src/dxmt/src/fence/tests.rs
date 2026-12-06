@@ -252,6 +252,7 @@ fn lower_value_starts_a_generation() {
 
     let first = fence.current();
     assert_eq!(first.shared.handle(), 0x1001);
+    assert_eq!(first.gpu_shared.handle(), 0x1002);
     assert_eq!(first.gpu.handle(), 0x2001);
 
     fence.signal(10);
@@ -260,10 +261,12 @@ fn lower_value_starts_a_generation() {
     // Asking for an equal or higher value keeps the current generation.
     let same_equal = fence.ask(10);
     assert_eq!(same_equal.shared.handle(), 0x1001);
+    assert_eq!(same_equal.gpu_shared.handle(), 0x1002);
     assert_eq!(same_equal.gpu.handle(), 0x2001);
 
     let same_higher = fence.ask(15);
     assert_eq!(same_higher.shared.handle(), 0x1001);
+    assert_eq!(same_higher.gpu_shared.handle(), 0x1002);
     assert_eq!(same_higher.gpu.handle(), 0x2001);
 
     drop(first);
@@ -271,63 +274,171 @@ fn lower_value_starts_a_generation() {
     drop(same_higher);
     take_log();
 
-    // Asking for a lower value replaces the generation with a fresh shared + GPU event pair and
+    // Asking for a lower value replaces the generation with a fresh shared + GPU event set and
     // releases the previous generation's events.
     let next = fence.ask(5);
-    assert_eq!(next.shared.handle(), 0x1002);
+    assert_eq!(next.shared.handle(), 0x1003);
+    assert_eq!(next.gpu_shared.handle(), 0x1004);
     assert_eq!(next.gpu.handle(), 0x2002);
-    assert_eq!(fence.completed_value(), 0);
     assert_eq!(
         take_log(),
         vec![
-            "MTLDevice_newSharedEvent device=0xd00 -> 0x1002",
+            "MTLDevice_newSharedEvent device=0xd00 -> 0x1003",
+            "MTLDevice_newSharedEvent device=0xd00 -> 0x1004",
             "MTLDevice_newEvent device=0xd00 -> 0x2002",
             "NSObject_release 0x1001",
-            "NSObject_release 0x2001",
-            "NSObject_retain 0x1002",
-            "NSObject_retain 0x2002",
-            "NSObject_retain 0x1002",
             "NSObject_release 0x1002",
+            "NSObject_release 0x2001",
         ]
     );
+    assert_eq!(fence.completed_value(), 0);
 }
 
 #[test]
-fn signal_forwards_nonzero_only() {
+fn signal_uses_advance_shared_and_forward_respects_timeline_flag() {
     reset();
     let device = fake_obj(DEVICE);
     let helper_queue = fake_obj(HELPER_QUEUE);
     let fence = Fence::new(&device, &helper_queue);
     take_log();
 
+    // Value 0 leaves shared at 0 without extra signal calls.
     fence.signal(0);
+    assert_eq!(take_log(), Vec::<String>::new());
+
+    fence.signal(7);
+    let log = take_log();
+    if crate::settings::settings().enabled(crate::settings::Flags::SIGNAL_TIMELINE) {
+        assert_eq!(
+            log,
+            vec![
+                "MTLSharedEvent_signalValue event=0x1001 value=7",
+                "MTLSharedEvent_signalValue event=0x1002 value=7",
+            ]
+        );
+    } else {
+        assert_eq!(
+            log,
+            vec![
+                "MTLSharedEvent_signalValue event=0x1001 value=7",
+                "MTLSharedEvent_signalValue event=0x1002 value=7",
+                "MTLCommandQueue_commandBuffer queue=0xe00 -> 0x3001",
+                "MTLCommandBuffer_encodeSignalEvent cmdbuf=0x3001 event=0x2001 value=7",
+                "MTLCommandBuffer_commit cmdbuf=0x3001",
+            ]
+        );
+    }
+
+    // `forward` always encodes onto the helper queue when explicitly invoked.
+    let generation = fence.current();
+    fence.forward(&generation, 7);
+    let next_cmdbuf =
+        if crate::settings::settings().enabled(crate::settings::Flags::SIGNAL_TIMELINE) {
+            "0x3001"
+        } else {
+            "0x3002"
+        };
     assert_eq!(
         take_log(),
         vec![
-            "NSObject_retain 0x1001",
-            "NSObject_retain 0x2001",
-            "MTLSharedEvent_signalValue event=0x1001 value=0",
-            "NSObject_release 0x1001",
-            "NSObject_release 0x2001",
+            format!("MTLCommandQueue_commandBuffer queue=0xe00 -> {next_cmdbuf}"),
+            format!("MTLCommandBuffer_encodeSignalEvent cmdbuf={next_cmdbuf} event=0x2001 value=7"),
+            format!("MTLCommandBuffer_commit cmdbuf={next_cmdbuf}"),
         ]
     );
 
-    fence.signal(7);
+    // Lower value does not regress `advance_shared`.
+    generation.advance_shared(3);
+    assert_eq!(take_log(), Vec::<String>::new());
+    assert_eq!(fence.completed_value(), 7);
+
+    // `advance_cpu_shared` advances only `shared` without signaling `gpu_shared`.
+    take_log();
+    generation.record_gpu_shared_signal(12);
+    assert!(generation.has_gpu_shared_signal(12));
+    generation.advance_cpu_shared(12);
     assert_eq!(
         take_log(),
-        vec![
-            "NSObject_retain 0x1001",
-            "NSObject_retain 0x2001",
-            "MTLSharedEvent_signalValue event=0x1001 value=7",
-            "MTLCommandQueue_commandBuffer queue=0xe00 -> 0x3001",
-            "MTLCommandBuffer_encodeSignalEvent cmdbuf=0x3001 event=0x2001 value=7",
-            "MTLCommandBuffer_commit cmdbuf=0x3001",
-            "NSObject_release 0x1001",
-            "NSObject_release 0x2001",
-        ]
+        vec!["MTLSharedEvent_signalValue event=0x1001 value=12"]
     );
-    assert!(fence.wait(7, 100));
-    assert!(!fence.wait(8, 100));
+    assert_eq!(fence.completed_value(), 12);
+
+    assert!(fence.wait(12, 100));
+    assert!(!fence.wait(13, 100));
+}
+
+#[test]
+fn generation_timeline_aliases_single_signaler_guard_and_pruning() {
+    use std::sync::Arc;
+
+    reset();
+    let device = fake_obj(DEVICE);
+    let helper_queue = fake_obj(HELPER_QUEUE);
+    let fence = Fence::new(&device, &helper_queue);
+    let generation = fence.current();
+    let g2 = generation.clone();
+
+    let tl1 = Arc::new(fake_obj(0x5001));
+    let tl2 = Arc::new(fake_obj(0x5002));
+    fake_signal_value(tl1.handle(), 0);
+    fake_signal_value(tl2.handle(), 0);
+
+    // Single queue with two pending aliases picks the smallest alias >= wait_val.
+    // Cloned generation shares the same `Arc<GenerationInner>`.
+    generation.record_timeline_alias(5, Arc::clone(&tl1), 10, true, false);
+    generation.record_timeline_alias(12, Arc::clone(&tl1), 20, false, true);
+    let hit = g2.lookup_timeline_alias(4).expect("single queue alias");
+    assert_eq!(
+        (hit.0.handle(), hit.1, hit.2, hit.3),
+        (0x5001, 10, true, false)
+    );
+    let hit2 = generation
+        .lookup_timeline_alias(8)
+        .expect("single queue higher alias");
+    assert_eq!(
+        (hit2.0.handle(), hit2.1, hit2.2, hit2.3),
+        (0x5001, 20, false, true)
+    );
+
+    // Second distinct queue signaling the same generation triggers multi-signaler fallback (None).
+    g2.record_timeline_alias(15, Arc::clone(&tl2), 3, true, false);
+    assert!(generation.lookup_timeline_alias(4).is_none());
+
+    // Once tl1 reaches 10 on GPU, wait_val=5 sees completed alias immediately instead of waiting on tl2.
+    fake_signal_value(tl1.handle(), 10);
+    let done = generation
+        .lookup_timeline_alias(5)
+        .expect("completed alias");
+    assert_eq!(
+        (done.0.handle(), done.1, done.2, done.3),
+        (0x5001, 10, true, false)
+    );
+
+    // Advancing shared to 12 through clone prunes entries <= 12, leaving only tl2's alias at 15.
+    g2.advance_shared(12);
+    let only_tl2 = generation
+        .lookup_timeline_alias(14)
+        .expect("only tl2 remains");
+    assert_eq!(
+        (only_tl2.0.handle(), only_tl2.1, only_tl2.2, only_tl2.3),
+        (0x5002, 3, true, false)
+    );
+
+    // M5b: Direct GPU signal on `generation.shared` must prevent `advance_shared` from regressing signaledValue.
+    let shared_handle = generation.shared.handle();
+    STATE.with_borrow_mut(|s| {
+        s.signaled.insert(shared_handle, 20);
+    });
+    take_log();
+    g2.advance_shared(10);
+    assert!(
+        take_log().is_empty(),
+        "advance_shared(10) must be a no-op when shared is already at 20 via GPU signal"
+    );
+    assert_eq!(
+        STATE.with_borrow(|s| s.signaled.get(&shared_handle).copied().unwrap_or(0)),
+        20
+    );
 }
 
 #[test]
@@ -373,35 +484,35 @@ fn multiple_fences_through_slot_146() {
 
     // Every fence's shared event is retained before slot 146 and released only after it returns.
     let expected_all = format!(
-        "MTLSharedEvent_setWin32EventAtValues listener={listener_id:#x} events=[0x1001, 0x1002, 0x1003] values=[10, 20, 30] count=3 needed=3 event=0xcafebabe"
+        "MTLSharedEvent_setWin32EventAtValues listener={listener_id:#x} events=[0x1001, 0x1003, 0x1005] values=[10, 20, 30] count=3 needed=3 event=0xcafebabe"
     );
     assert_eq!(
         take_log(),
         vec![
             "NSObject_retain 0x1001",
-            "NSObject_retain 0x1002",
             "NSObject_retain 0x1003",
+            "NSObject_retain 0x1005",
             expected_all.as_str(),
             "NSObject_release 0x1001",
-            "NSObject_release 0x1002",
             "NSObject_release 0x1003",
+            "NSObject_release 0x1005",
         ]
     );
 
     listener.set_event_on_values(&[&f0, &f1, &f2], &[11, 22, 33], false, win32_event);
     let expected_any = format!(
-        "MTLSharedEvent_setWin32EventAtValues listener={listener_id:#x} events=[0x1001, 0x1002, 0x1003] values=[11, 22, 33] count=3 needed=1 event=0xcafebabe"
+        "MTLSharedEvent_setWin32EventAtValues listener={listener_id:#x} events=[0x1001, 0x1003, 0x1005] values=[11, 22, 33] count=3 needed=1 event=0xcafebabe"
     );
     assert_eq!(
         take_log(),
         vec![
             "NSObject_retain 0x1001",
-            "NSObject_retain 0x1002",
             "NSObject_retain 0x1003",
+            "NSObject_retain 0x1005",
             expected_any.as_str(),
             "NSObject_release 0x1001",
-            "NSObject_release 0x1002",
             "NSObject_release 0x1003",
+            "NSObject_release 0x1005",
         ]
     );
 }
@@ -423,4 +534,50 @@ fn listener_drop_destroys_then_joins() {
 
     let map = lock.lock().unwrap_or_else(PoisonError::into_inner);
     assert_eq!(map[&id].events, vec!["create", "start", "destroy", "exit"]);
+}
+
+#[test]
+fn record_and_lookup_alias_do_not_prune_unsignaled_shared_before_callback_fires() {
+    use std::sync::Arc;
+
+    reset();
+    let device = fake_obj(DEVICE);
+    let helper_queue = fake_obj(HELPER_QUEUE);
+    let fence = Fence::new(&device, &helper_queue);
+    let generation = fence.current();
+
+    let tl = Arc::new(fake_obj(0x5101));
+    fake_signal_value(tl.handle(), 0);
+    generation.advance_shared(9);
+
+    // Record (10 -> tl, 100), then GPU advances tl to 100 before on_timeline_fire advances shared.
+    generation.record_timeline_alias(10, Arc::clone(&tl), 100, true, true);
+    fake_signal_value(tl.handle(), 100);
+
+    // Recording future (11 -> tl, 101) while shared == 9 must NOT prune (10 -> tl, 100)!
+    generation.record_timeline_alias(11, Arc::clone(&tl), 101, true, false);
+    let hit11 = generation
+        .lookup_timeline_alias(11)
+        .expect("future alias 11 present");
+    assert_eq!(
+        (hit11.0.handle(), hit11.1, hit11.2, hit11.3),
+        (0x5101, 101, true, false)
+    );
+
+    // Even after looking up 11, looking up 10 must STILL return satisfied (tl, 100), NOT 101!
+    let hit10 = generation
+        .lookup_timeline_alias(10)
+        .expect("satisfied alias 10 must remain until shared reaches 10");
+    assert_eq!(
+        (hit10.0.handle(), hit10.1, hit10.2, hit10.3),
+        (0x5101, 100, true, true)
+    );
+
+    // Once shared reaches 10, (10 -> tl, 100) is pruned and only 11 remains.
+    generation.advance_shared(10);
+    let after = generation.lookup_timeline_alias(10).expect("only 11 left");
+    assert_eq!(
+        (after.0.handle(), after.1, after.2, after.3),
+        (0x5101, 101, true, false)
+    );
 }

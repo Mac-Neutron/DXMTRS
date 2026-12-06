@@ -29,7 +29,7 @@ using namespace metal;
 using namespace dxmt;
 
 [[kernel]] void clear_texture_1d_uint(
-    texture1d<uint, access::read_write> tex [[texture(0)]],
+    texture1d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
     ushort pos [[thread_position_in_grid]]
 ) {
@@ -40,7 +40,7 @@ using namespace dxmt;
 }
 
 [[kernel]] void clear_texture_1d_array_uint(
-    texture1d_array<uint, access::read_write> tex [[texture(0)]],
+    texture1d_array<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
     ushort2 pos [[thread_position_in_grid]]
 ) {
@@ -52,7 +52,7 @@ using namespace dxmt;
 }
 
 [[kernel]] void clear_texture_2d_uint(
-    texture2d<uint, access::read_write> tex [[texture(0)]],
+    texture2d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
     ushort2 pos [[thread_position_in_grid]]
 ) {
@@ -64,7 +64,7 @@ using namespace dxmt;
 }
 
 [[kernel]] void clear_texture_2d_array_uint(
-    texture2d_array<uint, access::read_write> tex [[texture(0)]],
+    texture2d_array<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
@@ -77,7 +77,7 @@ using namespace dxmt;
 }
 
 [[kernel]] void clear_texture_3d_uint(
-    texture3d<uint, access::read_write> tex [[texture(0)]],
+    texture3d<uint, access::write> tex [[texture(0)]],
     constant uint4& value [[buffer(1)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
@@ -96,7 +96,7 @@ struct DXMTClearTextureBufferUInt {
 };
 
 [[kernel]] void clear_texture_buffer_uint(
-    texture_buffer<uint, access::read_write> tex [[texture(0)]],
+    texture_buffer<uint, access::write> tex [[texture(0)]],
     constant DXMTClearTextureBufferUInt& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
@@ -119,7 +119,7 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_1d_float(
-    texture1d<float, access::read_write> tex [[texture(0)]],
+    texture1d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
     ushort pos [[thread_position_in_grid]]
 ) {
@@ -130,7 +130,7 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_1d_array_float(
-    texture1d_array<float, access::read_write> tex [[texture(0)]],
+    texture1d_array<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
     ushort2 pos [[thread_position_in_grid]]
 ) {
@@ -142,7 +142,7 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_2d_float(
-    texture2d<float, access::read_write> tex [[texture(0)]],
+    texture2d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
     ushort2 pos [[thread_position_in_grid]]
 ) {
@@ -154,7 +154,7 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_2d_array_float(
-    texture2d_array<float, access::read_write> tex [[texture(0)]],
+    texture2d_array<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
@@ -167,7 +167,7 @@ struct DXMTClearTextureBufferUInt {
 }
 
 [[kernel]] void clear_texture_3d_float(
-    texture3d<float, access::read_write> tex [[texture(0)]],
+    texture3d<float, access::write> tex [[texture(0)]],
     constant float4& value [[buffer(1)]],
     ushort3 pos [[thread_position_in_grid]]
 ) {
@@ -186,7 +186,7 @@ struct DXMTClearTextureBufferFloat {
 };
 
 [[kernel]] void clear_texture_buffer_float(
-    texture_buffer<float, access::read_write> tex [[texture(0)]],
+    texture_buffer<float, access::write> tex [[texture(0)]],
     constant DXMTClearTextureBufferFloat& args [[buffer(1)]],
     uint pos [[thread_position_in_grid]]
 ) {
@@ -735,13 +735,10 @@ struct DXMTClearUintMetadata {
 [[kernel]] void cs_clear_texture3d_float(
     texture3d<float, access::write> tex [[texture(0)]],
     constant DXMTClearFloatMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
-  auto depth = tex.get_depth();
-  for (uint i = 0; i < depth; i++) {
-    uint2 final_pos = meta.offset + pos;
-    tex.write(meta.value, uint3(final_pos.x, final_pos.y, i));
-  }
+  uint2 final_pos = meta.offset + pos.xy;
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
 }
 
 [[kernel]] void cs_clear_texture2d_uint(
@@ -763,13 +760,10 @@ struct DXMTClearUintMetadata {
 [[kernel]] void cs_clear_texture3d_uint(
     texture3d<uint, access::write> tex [[texture(0)]],
     constant DXMTClearUintMetadata& meta [[buffer(1)]],
-    uint2 pos [[thread_position_in_grid]]
+    uint3 pos [[thread_position_in_grid]]
 ) {
-  auto depth = tex.get_depth();
-  for (uint i = 0; i < depth; i++) {
-    uint2 final_pos = meta.offset + pos;
-    tex.write(meta.value, uint3(final_pos.x, final_pos.y, i));
-  }
+  uint2 final_pos = meta.offset + pos.xy;
+  tex.write(meta.value, uint3(final_pos.x, final_pos.y, pos.z));
 }
 
 [[kernel]] void cs_clear_tbuffer_float(
@@ -1021,4 +1015,54 @@ fragment resolve_depth_stencil_out transfer_depth_stencil_fs(
     out.depth = depth.read(texel, 0);
     out.stencil = stencil.read(texel, 0).r;
     return out;
+}
+
+struct TimestampScatterEntry {
+    uint ring_idx;
+    uint dst_offset;
+    uint flags;
+    uint reserved;
+};
+
+struct TimestampScatterParams {
+    uint count;
+    uint ring_cap;
+    uint seed_ring_idx;
+    uint reserved;
+    ulong initial_ts;
+};
+
+[[kernel]] void dxmt_scatter_timestamps(
+    device ulong* results [[buffer(0)]],
+    device ulong* ring [[buffer(1)]],
+    device const TimestampScatterEntry* entries [[buffer(2)]],
+    constant TimestampScatterParams& params [[buffer(3)]],
+    uint tid [[thread_position_in_grid]]
+) {
+    if (tid != 0u) {
+        return;
+    }
+    ulong last_valid = params.initial_ts;
+    if (params.seed_ring_idx < params.ring_cap) {
+        ulong seed = ring[params.seed_ring_idx];
+        if (seed != ~0ul && seed > last_valid) {
+            last_valid = seed;
+        }
+    }
+    for (uint i = 0u; i < params.count; ++i) {
+        TimestampScatterEntry e = entries[i];
+        ulong raw = e.ring_idx < params.ring_cap ? ring[e.ring_idx] : ~0ul;
+        ulong val = raw;
+        if (raw == ~0ul) {
+            val = last_valid;
+        } else if ((e.flags & 1u) != 0u && raw < last_valid) {
+            val = last_valid;
+        } else {
+            last_valid = raw;
+        }
+        if (e.ring_idx < params.ring_cap) {
+            ring[e.ring_idx] = val;
+        }
+        results[e.dst_offset >> 3u] = val;
+    }
 }

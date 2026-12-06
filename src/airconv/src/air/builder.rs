@@ -331,9 +331,6 @@ pub enum IntBinOp {
 
 /// A sample's level arguments: the C++'s `sample_level`, `sample_bias` and `sample_min_lod_clamp`.
 pub enum Lod<'cx> {
-    /// Neither (`CreateSample` with no tag).
-    #[cfg(test)]
-    Implicit,
     /// `sample_level`.
     Level(Val<'cx>),
     /// `sample_bias` and `sample_min_lod_clamp`.
@@ -386,6 +383,7 @@ pub struct AirBuilder<'a, 'cx> {
     m: &'a Module<'cx>,
     ty: &'a AirTypes,
     shader_flags: u32,
+    is_fragment: bool,
 }
 
 impl<'a, 'cx> AirBuilder<'a, 'cx> {
@@ -402,6 +400,22 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
             m,
             ty,
             shader_flags,
+            is_fragment: true,
+        }
+    }
+
+    /// Sets whether this builder emits into a fragment shader module (`convergent` on `SAMPLE`).
+    #[must_use]
+    pub const fn with_fragment(mut self, is_fragment: bool) -> Self {
+        self.is_fragment = is_fragment;
+        self
+    }
+
+    const fn sample_attrs(&self) -> &'static Attrs {
+        if self.is_fragment {
+            SAMPLE
+        } else {
+            SAMPLE_EXPLICIT
         }
     }
 
@@ -501,7 +515,11 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
         call.push(self.float_ty(1), a);
         call.push(self.float_ty(1), b);
         call.push(self.int_ty(1), self.get_int(0));
-        let result = call.finish(&name, self.texture_sample_result_type(texture), SAMPLE)?;
+        let result = call.finish(
+            &name,
+            self.texture_sample_result_type(texture),
+            self.sample_attrs(),
+        )?;
         Ok(self.pair(result))
     }
 
@@ -552,7 +570,11 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
         call.push(self.float_ty(1), a);
         call.push(self.float_ty(1), b);
         call.push(self.int_ty(1), self.get_int(0));
-        let result = call.finish(&name, self.texture_sample_result_type(texture), SAMPLE)?;
+        let result = call.finish(
+            &name,
+            self.texture_sample_result_type(texture),
+            self.sample_attrs(),
+        )?;
         Ok(self.pair(result))
     }
 
@@ -992,15 +1014,16 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
             self.get_int(0),
         ];
         let fn_ty = self.tcx().function(self.float_ty(1), &params, false);
+        let attrs = self.sample_attrs();
         let clamped = self.declare(
             &[b"air.calculate_clamped_lod_".as_slice(), info.suffix].concat(),
             fn_ty,
-            SAMPLE,
+            attrs,
         )?;
         let unclamped = self.declare(
             &[b"air.calculate_unclamped_lod_".as_slice(), info.suffix].concat(),
             fn_ty,
-            SAMPLE,
+            attrs,
         )?;
         Ok((self.b.call(clamped, &args), self.b.call(unclamped, &args)))
     }
@@ -1552,19 +1575,36 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
         call.finish(&name, v.ty(), PURE)
     }
 
-    /// Whether each lane of a `float` value is a NaN, read from its bits (`CreateIsNaN`).
+    /// Whether each lane of a `float` or `half` value is a NaN, read from its bits (`CreateIsNaN`).
     #[must_use]
     pub fn create_is_nan(&self, v: Val<'cx>) -> Val<'cx> {
-        let (low31, inf) = (self.get_int(0x7fff_ffff), self.get_int(0x7f80_0000));
-        let (low31, inf, cast_ty) = match self.tcx().kind(v.ty()) {
-            TyKind::Vector(_, n) => (
-                self.b.vector_splat(n, low31, c""),
-                self.b.vector_splat(n, inf, c""),
-                self.int_ty(n),
-            ),
-            _ => (low31, inf, self.int_ty(1)),
+        let tcx = self.tcx();
+        let (elem_ty, count) = match tcx.kind(v.ty()) {
+            TyKind::Vector(el, n) => (el, Some(n)),
+            _ => (v.ty(), None),
         };
-        let bits = self.b.and(self.b.bitcast(v, cast_ty), low31);
+        let (low, inf, scalar_int) = if tcx.kind(elem_ty) == TyKind::Half {
+            let i16_ty = tcx.int(16);
+            (
+                self.b.cx().const_int(i16_ty, 0x7fff, false),
+                self.b.cx().const_int(i16_ty, 0x7c00, false),
+                i16_ty,
+            )
+        } else {
+            (
+                self.get_int(0x7fff_ffff),
+                self.get_int(0x7f80_0000),
+                self.int_ty(1),
+            )
+        };
+        let (low, inf, cast_ty) = count.map_or((low, inf, scalar_int), |n| {
+            (
+                self.b.vector_splat(n, low, c""),
+                self.b.vector_splat(n, inf, c""),
+                tcx.vector(scalar_int, n),
+            )
+        });
+        let bits = self.b.and(self.b.bitcast(v, cast_ty), low);
         self.b.icmp(sys::INT_UGT, bits, inf)
     }
 
@@ -1970,8 +2010,6 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
     fn lod_args(&self, lod: &Lod<'cx>) -> (bool, Val<'cx>, Val<'cx>) {
         let zero = || self.get_float(0.0);
         match *lod {
-            #[cfg(test)]
-            Lod::Implicit => (false, zero(), zero()),
             Lod::Level(level) => (true, level, zero()),
             Lod::BiasMin(bias, min_lod) => (false, bias, min_lod),
         }

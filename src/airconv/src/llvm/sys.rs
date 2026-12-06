@@ -724,12 +724,22 @@ unsafe extern "C" {
     pub fn get_called_function_type(c: ValueRef) -> TypeRef;
     #[link_name = "LLVMGetCalledValue"]
     pub fn get_called_value(instr: ValueRef) -> ValueRef;
+    #[link_name = "LLVMGetNumSuccessors"]
+    pub fn get_num_successors(term: ValueRef) -> c_uint;
+    #[link_name = "LLVMGetSuccessor"]
+    pub fn get_successor(term: ValueRef, i: c_uint) -> BasicBlockRef;
     #[link_name = "LLVMSetSuccessor"]
     pub fn set_successor(term: ValueRef, i: c_uint, block: BasicBlockRef);
     #[link_name = "LLVMIsInBounds"]
     pub fn is_in_bounds(gep: ValueRef) -> Bool;
     #[link_name = "LLVMGetGEPSourceElementType"]
     pub fn get_gep_source_element_type(gep: ValueRef) -> TypeRef;
+    #[link_name = "LLVMCountIncoming"]
+    pub fn count_incoming(phi_node: ValueRef) -> c_uint;
+    #[link_name = "LLVMGetIncomingValue"]
+    pub fn get_incoming_value(phi_node: ValueRef, index: c_uint) -> ValueRef;
+    #[link_name = "LLVMGetIncomingBlock"]
+    pub fn get_incoming_block(phi_node: ValueRef, index: c_uint) -> BasicBlockRef;
     #[link_name = "LLVMAddIncoming"]
     pub fn add_incoming(
         phi_node: ValueRef,

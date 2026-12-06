@@ -11,7 +11,10 @@
 
 use core::mem::{offset_of, size_of};
 
-use dxmt_core::format::{E_FAIL, query_dxgi};
+use dxmt_core::{
+    format::{E_FAIL, query_dxgi},
+    settings::{Flags, settings},
+};
 use dxmt_util::com::Hresult;
 
 use crate::abi::{
@@ -393,12 +396,17 @@ pub unsafe fn check_feature_support(
             S_OK
         }),
         D3D12_FEATURE_D3D12_OPTIONS4 => sized!(data, Options4, {
+            let opts = options4_from_flags(settings().flags);
             set!(
                 data,
                 Options4 {
-                    msaa64_kb_aligned_texture_supported: 1,
-                    shared_resource_compatibility_tier: 0,
-                    native16_bit_shader_ops_supported: 0,
+                    msaa64_kb_aligned_texture_supported: opts
+                        .msaa64_kb_aligned_texture_supported
+                        .cast_unsigned(),
+                    shared_resource_compatibility_tier: opts.shared_resource_compatibility_tier,
+                    native16_bit_shader_ops_supported: opts
+                        .native16_bit_shader_ops_supported
+                        .cast_unsigned(),
                 }
             );
             S_OK
@@ -497,6 +505,16 @@ pub unsafe fn check_feature_support(
             S_OK
         }),
         _ => E_NOTIMPL,
+    }
+}
+
+/// Builds `Options4` capabilities from the active runtime `Flags`.
+#[must_use]
+pub fn options4_from_flags(flags: Flags) -> Options4 {
+    Options4 {
+        msaa64_kb_aligned_texture_supported: 1,
+        shared_resource_compatibility_tier: 0,
+        native16_bit_shader_ops_supported: i32::from(flags.contains(Flags::NATIVE_16BIT_OPS)),
     }
 }
 

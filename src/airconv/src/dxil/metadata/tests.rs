@@ -268,3 +268,33 @@ fn hull_and_domain_properties_and_patch_constants_read() {
     assert_eq!(domain_entry.ds_input_control_point_count, 4);
     assert_eq!(domain_entry.patch_constants.len(), 1);
 }
+
+#[test]
+fn read_entry_parses_shader_flags_tag_zero() {
+    let cx = Context::new();
+    let m = Module::new(&cx, c"ps_flags");
+    let fn_val = m
+        .add_function(b"psmain", cx.tcx().function(cx.tcx().void(), &[], false))
+        .unwrap_or_else(|_| panic!("add_function"));
+    let empty = cx.md_node(&[]);
+    let sigs = cx.md_node(&[empty, empty, empty]);
+    let flags_val = cx.const_int(cx.tcx().int(64), 0x8, false).as_metadata();
+    let props = cx.md_node(&[int(&cx, 0), flags_val]);
+    let point = cx.md_node(&[
+        fn_val.val().as_metadata(),
+        cx.md_string(b"psmain"),
+        sigs,
+        ptr::null_mut(),
+        props,
+    ]);
+    add(
+        &m,
+        c"dx.shaderModel",
+        cx.md_node(&[cx.md_string(b"ps"), int(&cx, 6), int(&cx, 0)]),
+    );
+    add(&m, c"dx.entryPoints", point);
+    let ps_entry =
+        read_entry(&m).unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+    assert_eq!(ps_entry.kind, shader_kind::PIXEL);
+    assert_eq!(ps_entry.shader_flags, 0x8);
+}

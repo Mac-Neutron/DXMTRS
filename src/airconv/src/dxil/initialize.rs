@@ -245,8 +245,18 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         && y % 2 == 0
         && quad_ops.iter().any(|o| ops.contains(o));
     let pull_mode = pull_mode_elements(&m)?;
+    let used_inputs = (entry.kind == shader_kind::PIXEL)
+        .then(|| used_pixel_inputs(&m))
+        .flatten();
     let mut io = Io::default();
-    io.add_signature_handlers(&entry, &ops, &pull_mode, quads_2d, gs_locks != 0)?;
+    io.add_signature_handlers_with_used_inputs(
+        &entry,
+        &ops,
+        &pull_mode,
+        used_inputs.as_ref(),
+        quads_2d,
+        gs_locks != 0,
+    )?;
     if entry.kind == shader_kind::HULL {
         fit_hull(&mut decls, &io)?;
     }
@@ -731,6 +741,24 @@ fn pull_mode_elements(m: &Module<'_>) -> Result<BTreeSet<u32>, Error> {
         }
     }
     Ok(elements)
+}
+
+/// Signature element IDs read by pixel shader input ops, or `None` if any sigId is non-constant.
+pub fn used_pixel_inputs(m: &Module<'_>) -> Option<BTreeSet<u32>> {
+    let mut used = BTreeSet::new();
+    for call in dx_op_functions(m).into_iter().flat_map(call_users) {
+        if matches!(
+            op_code(call),
+            op::LOAD_INPUT | op::EVAL_SNAPPED | op::EVAL_SAMPLE_INDEX | op::EVAL_CENTROID | 137
+        ) {
+            let id = const_u32(arg(call, 1), u32::MAX);
+            if id == u32::MAX {
+                return None;
+            }
+            used.insert(id);
+        }
+    }
+    Some(used)
 }
 
 /// Whether the entry function `name` has `"waveops-include-helper-lanes"`.

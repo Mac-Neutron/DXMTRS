@@ -609,6 +609,9 @@ fn read_properties(props: &[sys::ValueRef], entry: &mut EntryInfo) -> Result<(),
         let tag = int(tag)?;
         let n = operands(value);
         match (tag, n) {
+            (0, None) => {
+                entry.shader_flags = int(value)?.cast_unsigned();
+            }
             (4, Some(n)) => {
                 for (slot, &d) in entry.numthreads.iter_mut().zip(&n) {
                     *slot = low32(int(d)?);

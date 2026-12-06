@@ -141,7 +141,7 @@ fn null_answers_are_errors() {
                 sampler,
                 &at,
                 float,
-                &Lod::Implicit,
+                &Lod::Level(float),
             )));
             let array = texture(TextureKind::Texture2dArray, SampleType::Float);
             texts.push(error_text(air.create_sample(
@@ -149,7 +149,7 @@ fn null_answers_are_errors() {
                 handle,
                 sampler,
                 &at,
-                &Lod::Implicit,
+                &Lod::Level(float),
             )));
             texts.push(error_text(air.create_derivative(pos, false)));
             texts.push(error_text(air.create_fma(float, float, pos)));
@@ -306,5 +306,128 @@ fn typed_interpolation_intrinsics_emit_expected_overloads() {
                 "{sample_decl}"
             );
         }
+    }
+}
+
+#[test]
+fn create_is_nan_supports_half_scalar_and_vector() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"isnan_half.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let scalar_half = tcx.half();
+    let vec4_half = tcx.vector(scalar_half, 4);
+    let f = ok(m.add_function(
+        b"f",
+        tcx.function(tcx.void(), &[scalar_half, vec4_half], false),
+    ));
+    let b = Builder::new(&cx);
+    b.position_at_end(f.append_block(&cx, c"entry").unwrap());
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let _s = air.create_is_nan(f.param(tcx, 0).unwrap());
+    let _v = air.create_is_nan(f.param(tcx, 1).unwrap());
+    b.ret_void();
+
+    let mut msg = core::ptr::null_mut();
+    // SAFETY: `m` is a live module; `msg` is writable.
+    let broken = unsafe { sys::verify_module(m.raw(), sys::RETURN_STATUS_ACTION, &raw mut msg) };
+    if !msg.is_null() {
+        // SAFETY: `msg` is a NUL-terminated string allocated by `verify_module`.
+        let text = unsafe { core::ffi::CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `msg` was allocated by `verify_module`.
+        unsafe { sys::dispose_message(msg) };
+        assert_eq!(broken, 0, "verifier failed: {text}");
+    }
+    assert_eq!(broken, 0);
+
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(ir.contains("bitcast half %0 to i16"), "{ir}");
+    assert!(ir.contains("and i16 "), "{ir}");
+    assert!(ir.contains("32767"), "{ir}");
+    assert!(ir.contains("icmp ugt i16 "), "{ir}");
+    assert!(ir.contains("31744"), "{ir}");
+    assert!(ir.contains("bitcast <4 x half> %1 to <4 x i16>"), "{ir}");
+    assert!(ir.contains("icmp ugt <4 x i16> "), "{ir}");
+}
+
+#[test]
+fn sample_intrinsics_omit_convergent_only_in_non_fragment_stage() {
+    let build_for_stage = |is_fragment: bool| {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"sample_stage.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let tex_ty = tcx.ptr(tcx.named_struct(c"struct._texture_2d_t"), 1);
+        let depth_ty = tcx.ptr(tcx.named_struct(c"struct._depth_2d_t"), 1);
+        let samp_ty = tcx.ptr(tcx.named_struct(c"struct._sampler_t"), 2);
+        let vec2 = tcx.vector(tcx.float(), 2);
+        let f = ok(m.add_function(
+            b"f",
+            tcx.function(tcx.void(), &[tex_ty, depth_ty, samp_ty, vec2], false),
+        ));
+        let b = Builder::new(&cx);
+        b.position_at_end(f.append_block(&cx, c"entry").unwrap());
+        let air = AirBuilder::new(&b, &m, &types, 0).with_fragment(is_fragment);
+        let tex = Texture {
+            kind: TextureKind::Texture2d,
+            sample_type: SampleType::Float,
+            memory_access: MemoryAccess::Sample,
+        };
+        let depth = Texture {
+            kind: TextureKind::Depth2d,
+            sample_type: SampleType::Float,
+            memory_access: MemoryAccess::Sample,
+        };
+        let tex_handle = f.param(tcx, 0).unwrap();
+        let depth_handle = f.param(tcx, 1).unwrap();
+        let samp = f.param(tcx, 2).unwrap();
+        let coord = f.param(tcx, 3).unwrap();
+        let offset = cx.null(tcx.vector(tcx.int(32), 2));
+        let at = SampleAt {
+            coord,
+            array_index: None,
+            offset: Some(offset),
+        };
+        let zero = cx.const_real(tcx.float(), 0.0);
+        let lod = Lod::Level(zero);
+        let _ = ok(air.create_sample(&tex, tex_handle, samp, &at, &lod));
+        let _ = ok(air.create_sample_cmp(&depth, depth_handle, samp, &at, zero, &lod));
+        let _ = ok(air.create_calculate_lod(&tex, tex_handle, samp, coord));
+        b.ret_void();
+        declarations(&String::from_utf8(m.print()).unwrap())
+    };
+
+    let non_frag = build_for_stage(false);
+    for name in [
+        "air.sample_texture_2d.v4f32",
+        "air.sample_compare_depth_2d.f32",
+        "air.calculate_clamped_lod_texture_2d",
+        "air.calculate_unclamped_lod_texture_2d",
+    ] {
+        let decl = non_frag
+            .get(name)
+            .unwrap_or_else(|| panic!("missing {name} in {non_frag:?}"));
+        assert!(
+            !decl.contains("convergent"),
+            "non-fragment stage must omit convergent on {name}: {decl}"
+        );
+    }
+
+    let frag = build_for_stage(true);
+    for name in [
+        "air.sample_texture_2d.v4f32",
+        "air.sample_compare_depth_2d.f32",
+        "air.calculate_clamped_lod_texture_2d",
+        "air.calculate_unclamped_lod_texture_2d",
+    ] {
+        let decl = frag
+            .get(name)
+            .unwrap_or_else(|| panic!("missing {name} in {frag:?}"));
+        assert!(
+            decl.contains("convergent"),
+            "fragment stage must retain convergent on {name}: {decl}"
+        );
     }
 }

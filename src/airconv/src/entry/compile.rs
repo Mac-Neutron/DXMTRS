@@ -110,6 +110,7 @@ pub fn finish(
         dxil::converter::strip_fast_math(m, kind);
     }
     module::optimize(m)?;
+    crate::air::metadata::set_denorms_disable(m);
     writer::write(m, &refs)
 }
 

@@ -16,7 +16,8 @@ use mtld3d_types::{
 
 use super::{
     FF_TEXTURE_STAGES, MAX_TEXTURE_DIM, apply_advertise_all, build, fill, fill_default,
-    texture_extent_fits, texture_op_unimplemented, unimplemented_texture_op, volume_extent_fits,
+    texture_extent_fits, texture_op_unimplemented, unimplemented_texture_op,
+    vertex_processing_name, volume_extent_fits,
 };
 
 fn filled() -> D3DCAPS9 {
@@ -749,4 +750,62 @@ fn build_matches_fill() {
             "caps_all={caps_all} border={sampler_border}"
         );
     }
+}
+
+#[test]
+fn each_mode_flag_names_its_vertex_processing_mode() {
+    use mtld3d_types::{
+        D3DCREATE_HARDWARE_VERTEXPROCESSING, D3DCREATE_MIXED_VERTEXPROCESSING,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+    };
+    assert_eq!(
+        vertex_processing_name(D3DCREATE_SOFTWARE_VERTEXPROCESSING),
+        "software"
+    );
+    assert_eq!(
+        vertex_processing_name(D3DCREATE_HARDWARE_VERTEXPROCESSING),
+        "hardware"
+    );
+    assert_eq!(
+        vertex_processing_name(D3DCREATE_MIXED_VERTEXPROCESSING),
+        "mixed"
+    );
+}
+
+#[test]
+fn other_behaviour_flags_do_not_change_vertex_processing_mode() {
+    use mtld3d_types::{
+        D3DCREATE_FPU_PRESERVE, D3DCREATE_HARDWARE_VERTEXPROCESSING, D3DCREATE_MULTITHREADED,
+    };
+    assert_eq!(
+        vertex_processing_name(
+            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE
+        ),
+        "hardware"
+    );
+    assert_eq!(
+        vertex_processing_name(D3DCREATE_MULTITHREADED | D3DCREATE_FPU_PRESERVE),
+        "none"
+    );
+    assert_eq!(vertex_processing_name(0), "none");
+}
+
+#[test]
+fn several_vertex_processing_mode_flags_conflict() {
+    use mtld3d_types::{
+        D3DCREATE_HARDWARE_VERTEXPROCESSING, D3DCREATE_MIXED_VERTEXPROCESSING,
+        D3DCREATE_SOFTWARE_VERTEXPROCESSING,
+    };
+    assert_eq!(
+        vertex_processing_name(
+            D3DCREATE_SOFTWARE_VERTEXPROCESSING | D3DCREATE_HARDWARE_VERTEXPROCESSING
+        ),
+        "conflicting"
+    );
+    assert_eq!(
+        vertex_processing_name(
+            D3DCREATE_HARDWARE_VERTEXPROCESSING | D3DCREATE_MIXED_VERTEXPROCESSING
+        ),
+        "conflicting"
+    );
 }

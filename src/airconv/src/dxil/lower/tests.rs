@@ -274,6 +274,8 @@ fn i64_wave_ops_split_or_error_cleanly() {
             dxil: &shader,
             entry: &shader.entry,
             vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
         };
 
         for call in [
@@ -504,6 +506,8 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         dxil: &shader,
         entry: &shader.entry,
         vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
     };
 
     for call in [load0, eval0, eval1, eval2_sample, eval2_snapped] {
@@ -723,6 +727,8 @@ fn eval_ops_reject_invalid_inputs() {
         dxil: &shader,
         entry: &shader.entry,
         vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
     };
 
     let cases: &[(Val<'_>, &[u8])] = &[
@@ -937,6 +943,8 @@ fn hull_and_domain_opcodes_lower() {
         dxil: &hull_shader,
         entry: &hull_shader.entry,
         vertex_outputs: Some(&vs_upstream),
+        uav_fences: None,
+        position_slice: None,
     };
     for call in [
         c_in,
@@ -995,6 +1003,8 @@ fn hull_and_domain_opcodes_lower() {
         dxil: &domain_shader,
         entry: &domain_shader.entry,
         vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
     };
     let c_dom_v = b.call(domain_loc, &[c32(op::DOMAIN_LOCATION), c8(1)]);
     let c_dom_bad = b.call(domain_loc, &[c32(op::DOMAIN_LOCATION), c8(3)]);
@@ -1151,6 +1161,8 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         dxil: &ds_shader,
         entry: &ds_shader.entry,
         vertex_outputs: Some(&upstream),
+        uav_fences: None,
+        position_slice: None,
     };
     // SAFETY: live calls in `function`, lowered once.
     ok(unsafe { lower.lower(load_clip0) });
@@ -1185,4 +1197,227 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         ),
         "{text}"
     );
+}
+
+#[test]
+fn ps_wave_active_all_equal_emits_single_participates_ballot() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"ps_wave_eq.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let float_ty = tcx.float();
+
+    let fn_ty = tcx.function(tcx.void(), &[float_ty], false);
+    let function = ok(m.add_function(b"main", fn_ty));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+
+    let valf = function.param(tcx, 0).unwrap();
+    let eq_fn = declare(
+        &m,
+        b"dx.op.waveActiveAllEqual.f32",
+        bool_ty,
+        &[int_ty, float_ty],
+    );
+    let eq_call = b.call(
+        eq_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_ACTIVE_ALL_EQUAL), false),
+            valf,
+        ],
+    );
+    b.ret_void();
+
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: Io::default(),
+        bitcode: Vec::new(),
+        entry: EntryInfo {
+            kind: shader_kind::PIXEL,
+            ..EntryInfo::default()
+        },
+        lane_index_arg: 0,
+        lane_count_arg: 1,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+    };
+    let res = Resources::default();
+    let bindings = NoBindings;
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: shader_kind::PIXEL,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+    };
+    // SAFETY: `eq_call` is live in `function` and is not reused after `lower`.
+    ok(unsafe { lowering.lower(eq_call) });
+
+    let text = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        text.matches("call i1 @air.simd_is_helper_thread()").count(),
+        1,
+        "expected single helper-thread check:\n{text}"
+    );
+    assert_eq!(
+        text.matches("call i64 @air.simd_ballot.i64(").count(),
+        2,
+        "expected one live_ballot and one fallback all-active ballot:\n{text}"
+    );
+}
+
+#[test]
+fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
+    let lower_case = |precise: bool| {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"precise_math.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let int_ty = tcx.int(32);
+        let f32_ty = tcx.float();
+        let f16_ty = tcx.half();
+
+        let function =
+            ok(m.add_function(b"main", tcx.function(tcx.void(), &[f32_ty, f16_ty], false)));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(entry_bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+
+        let cos_callee = ok(m.add_function(
+            b"dx.op.unary.f32",
+            tcx.function(f32_ty, &[int_ty, f32_ty], false),
+        ));
+        let dot_callee = ok(m.add_function(
+            b"dx.op.dot2AddHalf.f32",
+            tcx.function(
+                f32_ty,
+                &[int_ty, f32_ty, f16_ty, f16_ty, f16_ty, f16_ty],
+                false,
+            ),
+        ));
+
+        let x = function.param(tcx, 0).unwrap();
+        let h = function.param(tcx, 1).unwrap();
+        let cos_call = b.call(
+            cos_callee,
+            &[cx.const_int(int_ty, u64::from(op::COS), false), x],
+        );
+        let dot_call = b.call(
+            dot_callee,
+            &[
+                cx.const_int(int_ty, u64::from(op::DOT2_ADD_HALF), false),
+                x,
+                h,
+                h,
+                h,
+                h,
+            ],
+        );
+        if precise {
+            let md_name = b"dx.precise";
+            // SAFETY: `cx` is live; `md_name` holds its length.
+            let kind = unsafe {
+                sys::get_md_kind_id_in_context(
+                    cx.raw(),
+                    md_name.as_ptr().cast(),
+                    u32::try_from(md_name.len()).unwrap(),
+                )
+            };
+            let node = cx.md_node(&[]);
+            // SAFETY: `node` is a valid metadata value of this context.
+            let md_val = unsafe { sys::metadata_as_value(cx.raw(), node) };
+            // SAFETY: `cos_call` is a live call instruction in this context.
+            unsafe { sys::set_metadata(cos_call.raw(), kind, md_val) };
+            // SAFETY: `dot_call` is a live call instruction in this context.
+            unsafe { sys::set_metadata(dot_call.raw(), kind, md_val) };
+        }
+        b.ret_void();
+
+        let shader = DxilShader {
+            program_type: shader_kind::PIXEL,
+            info: ShaderInfo::default(),
+            decls: Declarations::default(),
+            io: Io::default(),
+            bitcode: Vec::new(),
+            entry: EntryInfo::default(),
+            lane_index_arg: 0,
+            lane_count_arg: 1,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+        };
+        let res = Resources::default();
+        let bindings = NoBindings;
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: shader_kind::PIXEL,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+        };
+        // SAFETY: `cos_call` is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(cos_call) });
+        // SAFETY: `dot_call` is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(dot_call) });
+        String::from_utf8(m.print()).unwrap()
+    };
+
+    let fast_ir = lower_case(false);
+    assert!(fast_ir.contains("@air.fast_cos.f32"), "{fast_ir}");
+    assert!(
+        fast_ir.contains("fmul reassoc nsz arcp contract afn float"),
+        "expected safe FMF without nnan/ninf on DOT2_ADD_HALF fmul:\n{fast_ir}"
+    );
+    assert!(
+        fast_ir.contains("fadd reassoc nsz arcp contract afn float"),
+        "expected safe FMF without nnan/ninf on DOT2_ADD_HALF fadd:\n{fast_ir}"
+    );
+    assert!(
+        !fast_ir.contains("nnan") && !fast_ir.contains("ninf"),
+        "{fast_ir}"
+    );
+
+    let precise_ir = lower_case(true);
+    assert!(precise_ir.contains("@air.cos.f32"), "{precise_ir}");
+    assert!(!precise_ir.contains("@air.fast_cos.f32"), "{precise_ir}");
+    assert!(!precise_ir.contains("reassoc"), "{precise_ir}");
+    assert!(!precise_ir.contains("contract"), "{precise_ir}");
 }

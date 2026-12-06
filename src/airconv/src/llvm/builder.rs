@@ -569,6 +569,33 @@ impl<'cx> Builder<'cx> {
         load
     }
 
+    /// Attaches `!invariant.load !{}` to `load` when it is a load from `addrspace(2)`.
+    pub fn mark_invariant_load(&self, load: Val<'cx>) {
+        // SAFETY: `load` is a live value of this context.
+        if unsafe { sys::is_a_load_inst(load.raw()) }.is_null() {
+            return;
+        }
+        // SAFETY: a load instruction's operand 0 is its pointer operand.
+        let ptr = unsafe { sys::get_operand(load.raw(), 0) };
+        // SAFETY: a value of this context.
+        let ptr_ty = unsafe { sys::type_of(ptr) };
+        // SAFETY: a pointer type of this context.
+        if unsafe { sys::get_pointer_address_space(ptr_ty) } != 2 {
+            return;
+        }
+        let name = b"invariant.load";
+        // SAFETY: the context is live; `name` holds its length.
+        let kind = unsafe {
+            sys::get_md_kind_id_in_context(self.cx.raw(), name.as_ptr().cast(), len_u32(name.len()))
+        };
+        let empty = self.cx.md_node(&[]);
+        // SAFETY: the context is live and `empty` is its metadata.
+        let node = unsafe { sys::metadata_as_value(self.cx.raw(), empty) };
+        // SAFETY: `load` is a load instruction and `node` wraps an empty metadata node of its
+        // context.
+        unsafe { sys::set_metadata(load.raw(), kind, node) };
+    }
+
     /// `store v, ptr`, at `v`'s ABI alignment; answers the store.
     pub fn store(&self, v: Val<'cx>, ptr: Val<'cx>) -> Val<'cx> {
         // SAFETY: the builder and the operands are live, of this context.

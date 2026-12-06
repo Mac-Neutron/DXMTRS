@@ -14,6 +14,7 @@ use dxmt_core::{
         unsigned_integer,
     },
     resource::{Texture, TextureAllocationFlags, TextureViewDescriptor},
+    settings::{Flags, settings},
 };
 use dxmt_util::sync::lock;
 use winemetal_sys::Obj;
@@ -24,18 +25,20 @@ use winemetal_wire::{
     WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_TEXTURE, WMT_BLIT_COMMAND_COPY_TEXTURE,
     WMT_BLIT_COMMAND_FILL_BUFFER, WMT_BLIT_COMMAND_NOP, WMT_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL,
     WMT_BLIT_OPTION_NONE, WMT_BLIT_OPTION_STENCIL_FROM_DEPTH_STENCIL, WMT_PIXEL_FORMAT_INVALID,
-    WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
-    WMT_TEXTURE_TYPE2D, WMT_TEXTURE_TYPE3D, WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
-    WMT_TEXTURE_USAGE_RENDER_TARGET, WMT_TEXTURE_USAGE_SHADER_READ, WMTOrigin, WMTSize,
+    WMT_RENDER_COMMAND_SET_VISIBILITY_MODE, WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+    WMT_RESOURCE_STORAGE_MODE_PRIVATE, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_TYPE3D,
+    WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW, WMT_TEXTURE_USAGE_RENDER_TARGET,
+    WMT_TEXTURE_USAGE_SHADER_READ, WMT_VISIBILITY_RESULT_MODE_DISABLED, WMTOrigin, WMTSize,
     WMTTextureInfo, WmtcmdBase, WmtcmdBlitCopyFromBufferToBuffer,
     WmtcmdBlitCopyFromBufferToTextureWithblitoption,
     WmtcmdBlitCopyFromTextureToBufferWithblitoption, WmtcmdBlitCopyFromTextureToTexture,
-    WmtcmdBlitCopyTexture, WmtcmdBlitFillbuffer, WmtcmdBlitNop, original_format,
+    WmtcmdBlitCopyTexture, WmtcmdBlitFillbuffer, WmtcmdBlitNop, WmtcmdRenderSetvisibilitymode,
+    original_format,
 };
 
 use crate::{
     abi::{
-        barrier::{D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_READBACK},
+        barrier::{D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK},
         list_ops::{
             D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
             D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOLVE_MODE_AVERAGE,
@@ -45,12 +48,13 @@ use crate::{
         },
         resource::{
             D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_RESOURCE_DIMENSION_BUFFER,
-            D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3d12Box,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3d12Box,
         },
     },
     allocator::Allocator,
     encoder::{
-        BlitEncoderData, EncoderData, EncoderSample, EncoderType, ResolveEncoderData,
+        BarrierEvent, BarrierEventKind, BarrierOpacity, BlitEncoderData, DeferredPresentCopyDesc,
+        EncoderData, EncoderSample, EncoderType, RenderEncoderData, ResolveEncoderData,
         TextureViewRef, TimestampResolve,
     },
     list::{DirtyFlags, List, PendingResolve},
@@ -116,6 +120,12 @@ pub fn pre_blit(
                         next: MemPtr::NULL,
                     },
                     cmd_tail: ptr::null_mut(),
+                    reads: [ptr::null(); 8],
+                    read_count: 0,
+                    reads_unknown: false,
+                    has_query_resolve: timestamp_resolve,
+                    deferred_present_copy: None,
+                    retained_objs: Vec::new(),
                 },
             );
         };
@@ -129,11 +139,27 @@ pub fn pre_blit(
         unsafe { (*alloc.encoder_current).timestamp_only = false };
         // SAFETY: `encoder_current` is non-null and points to an active `BlitEncoderData`.
         unsafe { (*alloc.encoder_current).query_resolve_only &= timestamp_resolve };
+        let blit = alloc.encoder_current.cast::<BlitEncoderData>();
+        // SAFETY: `blit` points to an active `BlitEncoderData`.
+        unsafe { (*blit).has_query_resolve |= timestamp_resolve };
     }
     if !dst_key.is_null() {
         alloc.writes(dst_key);
     }
     alloc.encoder_current.cast::<BlitEncoderData>()
+}
+
+/// Records a blit source read `key` on `alloc`'s active [`BlitEncoderData`], if any.
+pub fn blit_read(alloc: &mut Allocator, key: *const c_void) {
+    if key.is_null() || alloc.encoder_current.is_null() {
+        return;
+    }
+    // SAFETY: `encoder_current` is non-null; verify kind before casting to `BlitEncoderData`.
+    if unsafe { (*alloc.encoder_current).kind == EncoderType::Blit } {
+        let blit = alloc.encoder_current.cast::<BlitEncoderData>();
+        // SAFETY: `kind == EncoderType::Blit` guarantees `blit` points to `BlitEncoderData`.
+        unsafe { (*blit).add_read(key) };
+    }
 }
 
 /// Appends a blit command `cmd` to `alloc`'s active [`BlitEncoderData`].
@@ -152,6 +178,12 @@ pub fn encode_blit_cmd<T>(alloc: &mut Allocator, cmd: T) -> *mut T {
     unsafe { (*base_ptr).next = MemPtr::NULL };
     // SAFETY: `blit` has a valid `cmd_tail` pointing into the CPU arena.
     let tail = unsafe { (*blit).cmd_tail };
+    // SAFETY: `blit` is the active `BlitEncoderData`.
+    let head = unsafe { (&raw mut (*blit).cmd_head).cast::<WmtcmdBase>() };
+    if !ptr::eq(tail, head) {
+        // SAFETY: `blit` is the active `BlitEncoderData` and now has >1 blit command.
+        unsafe { (*blit).deferred_present_copy = None };
+    }
     // SAFETY: `tail` points to the previous command's `WmtcmdBase` header.
     unsafe { (*tail).next = MemPtr::from_ptr(storage.cast::<u8>()) };
     // SAFETY: `blit` is the active `BlitEncoderData`.
@@ -179,6 +211,7 @@ pub fn copy_reinterpret(
     src_size: WMTSize,
     dst: &CopyReinterpretSide<'_>,
 ) {
+    blit_read(alloc, Arc::as_ptr(src.texture).cast::<c_void>());
     let src_bc = (src.format.flag & MTL_DXGI_FORMAT_BC) != 0;
     let dst_bc = (dst.format.flag & MTL_DXGI_FORMAT_BC) != 0;
     if src.format.bytes_per_texel != dst.format.bytes_per_texel {
@@ -327,7 +360,11 @@ pub unsafe fn copy_buffer_region(
     let src_res = unsafe { &*src_buffer.cast::<Resource>() };
     // SAFETY: `dst_buffer` is a valid `Resource` COM pointer.
     let dst_key = unsafe { resource_key(dst_buffer) };
+    // SAFETY: `src_buffer` is a valid `Resource` COM pointer.
+    let src_key = unsafe { resource_key(src_buffer) };
+    list.inside_render_pass = false;
     pre_blit(alloc, dst_key, false);
+    blit_read(alloc, src_key);
     let src_handle = src_res
         .buffer
         .as_ref()
@@ -391,7 +428,11 @@ pub unsafe fn copy_texture_region(
     let src_res = unsafe { &*src_loc.resource.cast::<Resource>() };
     // SAFETY: `dst_loc.resource` is a valid `Resource` COM pointer.
     let dst_key = unsafe { resource_key(dst_loc.resource) };
+    // SAFETY: `src_loc.resource` is a valid `Resource` COM pointer.
+    let src_key = unsafe { resource_key(src_loc.resource) };
+    list.inside_render_pass = false;
     pre_blit(alloc, dst_key, false);
+    blit_read(alloc, src_key);
 
     let src_desc = src_res.desc_scoped();
     let dst_desc = dst_res.desc_scoped();
@@ -763,7 +804,11 @@ pub unsafe fn copy_resource(
     }
     // SAFETY: `dst_resource` is a valid `Resource` COM pointer.
     let dst_key = unsafe { resource_key(dst_resource) };
+    // SAFETY: `src_resource` is a valid `Resource` COM pointer.
+    let src_key = unsafe { resource_key(src_resource) };
+    list.inside_render_pass = false;
     pre_blit(alloc, dst_key, false);
+    blit_read(alloc, src_key);
 
     if dst.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
         let src_handle = src
@@ -846,16 +891,70 @@ pub unsafe fn copy_resource(
         return;
     }
 
+    let src_alloc = src_tex.current();
+    let src_handle = src_alloc.as_ref().map_or(0, |a| a.texture());
+    let src_private = src_alloc
+        .as_ref()
+        .is_some_and(|a| a.flags().contains(TextureAllocationFlags::GPU_PRIVATE));
+    let dst_handle = dst_tex.current().map_or(0, |a| a.texture());
+    // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData` opened by `pre_blit`.
+    let standalone_defer = if let Some(queue_pool_id) = dst.swapchain_flip_discard_queue
+        && src.swapchain_flip_discard_queue.is_none()
+        && src.placed_heap.is_null()
+        && dst.placed_heap.is_null()
+        && src.heap_props.r#type == D3D12_HEAP_TYPE_DEFAULT
+        && src_private
+        && dst.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && src.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && dst.desc.mip_levels == 1
+        && src.desc.mip_levels == 1
+        && dst.desc.depth_or_array_size == 1
+        && src.desc.depth_or_array_size == 1
+        && src_tex.info().width == dst_tex.info().width
+        && src_tex.info().height == dst_tex.info().height
+        && src_tex.info().sample_count() == 1
+        && dst_tex.info().sample_count() == 1
+        && src_tex.info().pixel_format == dst_tex.info().pixel_format
+        && src_tex.full_view() == dst_tex.full_view()
+        && src_handle != 0
+        && dst_handle != 0
+    {
+        // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData`.
+        let blit = unsafe { &*alloc.encoder_current.cast::<BlitEncoderData>() };
+        let head = (&raw const blit.cmd_head).cast::<WmtcmdBase>().cast_mut();
+        ptr::eq(blit.cmd_tail, head)
+            && !blit.has_query_resolve
+            && !blit.base.query_resolve_only
+            && !blit.base.timestamp_only
+            && blit.base.num_samples == 0
+            && blit.base.extra_samples.is_empty()
+            && Some(queue_pool_id).is_some()
+    } else {
+        false
+    };
     encode_blit_cmd(
         alloc,
         WmtcmdBlitCopyTexture {
             r#type: WMT_BLIT_COMMAND_COPY_TEXTURE,
             reserved: [0; 3],
             next: MemPtr::NULL,
-            src: src_tex.current().map_or(0, |a| a.texture()),
-            dst: dst_tex.current().map_or(0, |a| a.texture()),
+            src: src_handle,
+            dst: dst_handle,
         },
     );
+    if standalone_defer && let Some(queue_pool_id) = dst.swapchain_flip_discard_queue {
+        // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData`.
+        unsafe {
+            (*alloc.encoder_current.cast::<BlitEncoderData>()).deferred_present_copy =
+                Some(DeferredPresentCopyDesc {
+                    queue_pool_id,
+                    src_tex: Arc::clone(src_tex),
+                    dst_tex: Arc::clone(dst_tex),
+                    src_handle,
+                    dst_handle,
+                });
+        }
+    }
 }
 
 /// `ID3D12GraphicsCommandList::CopyTiles` (`d3d12_command_list.cpp:1199`).
@@ -972,6 +1071,7 @@ pub unsafe fn resolve_subresource(
         return;
     }
     let dst_mips = dst_tex.info().mipmap_level_count().max(1);
+    list.inside_render_pass = false;
     encode_resolve(
         alloc,
         src_tex,
@@ -1010,34 +1110,96 @@ pub unsafe fn begin_query(this: *mut c_void, query_heap: *mut c_void, query_type
 
 /// Records a timestamp sample at an encoder boundary (`EndTimestamp`).
 ///
+/// Opens a `timestamp_only` dummy blit encoder with a 4-byte fill into the device scratch buffer.
+fn open_timestamp_dummy_blit(list: &List, alloc: &mut Allocator) -> *mut EncoderData {
+    let blit = pre_blit(alloc, ptr::null(), false);
+    let current = alloc.encoder_current;
+    let dummy = if list.device.is_null() {
+        None
+    } else {
+        // SAFETY: `list.device` is a live `Device` during recording.
+        unsafe { (&*list.device).dummy_timestamp_fill() }
+    };
+    if let Some(dummy_obj) = dummy
+        // SAFETY: `dummy_obj` is a live device-owned `MTLBuffer`.
+        && let Some(retained) = unsafe { Obj::retain(dummy_obj.handle()) }
+    {
+        // SAFETY: `blit` points to the active `BlitEncoderData` just opened above.
+        unsafe { (*blit).retained_objs.push(retained) };
+    }
+    let dummy_handle = dummy.map_or(0, Obj::handle);
+    encode_blit_cmd(
+        alloc,
+        WmtcmdBlitFillbuffer {
+            r#type: WMT_BLIT_COMMAND_FILL_BUFFER,
+            reserved: [0; 3],
+            next: MemPtr::NULL,
+            buffer: dummy_handle,
+            offset: 0,
+            length: 4,
+            value: 0,
+        },
+    );
+    // SAFETY: `current` is the newly opened `BlitEncoderData`.
+    unsafe { (*current).timestamp_only = true };
+    current
+}
+
 /// Mirrors `EndTimestamp` (`d3d12_command_list.cpp:1864`).
 fn end_timestamp(list: &mut List, heap: &QueryHeap, index: u32) {
     let chunk = (index / TIMESTAMPS_PER_BUFFER) as usize;
-    if heap.counters.is_empty() || chunk >= heap.counters.len() || list.allocator.is_null() {
+    let has_qv = (index as usize) < heap.values.len();
+    if index >= heap.count
+        || (!has_qv && (heap.counters.is_empty() || chunk >= heap.counters.len()))
+        || list.allocator.is_null()
+    {
         return;
     }
-    let buffer = heap.counters[chunk].handle();
+    let buffer = heap.counters.get(chunk).map_or(0, Obj::handle);
     // SAFETY: `list.allocator` is non-null during recording.
     let alloc = unsafe { &mut *list.allocator };
+    let gpu_timestamps = crate::settings().enabled(dxmt_core::settings::Flags::GPU_TIMESTAMPS);
     let mut current = alloc.encoder_current;
-    let mut render = if current.is_null() {
+    let render = if current.is_null() {
         false
     } else {
         // SAFETY: `current` is non-null and points to an active encoder header.
         unsafe { (*current).kind == EncoderType::Render }
     };
+    let can_reuse_active = if render {
+        true
+    } else if current.is_null() || gpu_timestamps {
+        false
+    } else {
+        // SAFETY: `current` is non-null and points to an active encoder header.
+        let cur = unsafe { &*current };
+        if cur.kind == EncoderType::Blit && !cur.timestamp_only {
+            // SAFETY: `cur.kind == EncoderType::Blit` guarantees `BlitEncoderData`.
+            let blit = unsafe { &*current.cast::<BlitEncoderData>() };
+            blit.deferred_present_copy.is_none()
+        } else {
+            cur.kind == EncoderType::Compute && !cur.timestamp_only
+        }
+    };
+    let mut push_extra = false;
     {
         let mut aliases = lock(&heap.aliases);
         if let Some(slot) = aliases.get_mut(index as usize) {
             *slot = u32::MAX;
         }
-        if render {
-            // SAFETY: `current` is non-null and points to an active `RenderEncoderData`.
+        if can_reuse_active {
+            // SAFETY: `current` is non-null and points to an active encoder header.
             let num_samples = unsafe { usize::from((*current).num_samples) };
             for i in 0..num_samples {
                 // SAFETY: `i < num_samples <= 4`.
                 let sample = unsafe { &(*current).samples[i] };
-                if sample.buffer == buffer {
+                if (buffer != 0 && sample.buffer == buffer)
+                    || (buffer == 0 && sample.values.is_some())
+                {
+                    if has_qv {
+                        push_extra = true;
+                        break;
+                    }
                     if let Some(slot) = aliases.get_mut(index as usize) {
                         *slot =
                             (index / TIMESTAMPS_PER_BUFFER) * TIMESTAMPS_PER_BUFFER + sample.index;
@@ -1048,60 +1210,80 @@ fn end_timestamp(list: &mut List, heap: &QueryHeap, index: u32) {
             }
         }
     }
+    let current_is_dpc = !current.is_null()
+        // SAFETY: `current` is non-null and points to an active encoder header.
+        && unsafe { (*current).kind == EncoderType::Blit }
+        // SAFETY: `kind == EncoderType::Blit` guarantees `BlitEncoderData`.
+        && unsafe {
+            (*current.cast::<BlitEncoderData>())
+                .deferred_present_copy
+                .is_some()
+        };
     let needs_dummy_blit = if render {
         false
-    } else if current.is_null() {
+    } else if current.is_null() || current_is_dpc {
         true
     } else {
         // SAFETY: `current` is non-null and points to an active encoder header.
         let kind = unsafe { (*current).kind };
         kind != EncoderType::Blit && kind != EncoderType::Compute
     };
-    if needs_dummy_blit {
-        pre_blit(alloc, ptr::null(), false);
-        current = alloc.encoder_current;
-        encode_blit_cmd(
-            alloc,
-            WmtcmdBlitFillbuffer {
-                r#type: WMT_BLIT_COMMAND_FILL_BUFFER,
-                reserved: [0; 3],
-                next: MemPtr::NULL,
-                buffer: heap.results.as_ref().map_or(0, Obj::handle),
-                offset: u64::from(index) * 8,
-                length: 4,
-                value: 0,
-            },
-        );
-        // SAFETY: `current` is the newly opened `BlitEncoderData`.
-        unsafe { (*current).timestamp_only = true };
-    }
+    let mut dummy_opened = if needs_dummy_blit {
+        if current_is_dpc {
+            alloc.invalidate_current_pass();
+        }
+        current = open_timestamp_dummy_blit(list, alloc);
+        true
+    } else {
+        false
+    };
     // SAFETY: `current` is non-null after `needs_dummy_blit` handling.
     let cur_ref = unsafe { &*current };
     let full = usize::from(cur_ref.num_samples) == cur_ref.samples.len();
-    if full {
+    if has_qv && (push_extra || full) {
+        push_extra = true;
+    } else if full {
         alloc.invalidate_current_pass();
-        pre_blit(alloc, ptr::null(), false);
-        current = alloc.encoder_current;
-        render = false;
+        current = open_timestamp_dummy_blit(list, alloc);
+        dummy_opened = true;
     }
-    let value_ptr = heap
-        .values
-        .get(index as usize)
-        .map_or(ptr::null_mut(), |v| ptr::from_ref(v).cast_mut());
-    // SAFETY: `current` has `num_samples < 4`.
-    let sample_idx = unsafe { usize::from((*current).num_samples) };
-    // SAFETY: `current` has `sample_idx < 4`.
-    unsafe {
-        (*current).samples[sample_idx] = EncoderSample {
-            buffer,
-            index: index % TIMESTAMPS_PER_BUFFER,
-            value: value_ptr,
-        }
+    let values = has_qv.then(|| Arc::clone(&heap.values));
+    let results_obj = heap
+        .results
+        .as_ref()
+        // SAFETY: `heap.results` is a live `MTLBuffer` owned by `QueryHeap`.
+        .and_then(|o| unsafe { Obj::retain(o.handle()) });
+    let results_key = results_obj
+        .as_ref()
+        .map_or(0, |o| usize::try_from(o.handle()).unwrap_or(0));
+    let sample = EncoderSample {
+        buffer,
+        index: index % TIMESTAMPS_PER_BUFFER,
+        values,
+        value_slot: index,
+        results_obj,
+        results_gpu_address: heap.results_gpu_address,
+        results_key,
     };
-    // SAFETY: `current` is non-null.
-    unsafe { (*current).num_samples += 1 };
+    if push_extra {
+        // SAFETY: `current` is non-null and points to an active encoder header.
+        unsafe { (*current).extra_samples.push(sample) };
+    } else {
+        // SAFETY: `current` has `num_samples < 4`.
+        let sample_idx = unsafe { usize::from((*current).num_samples) };
+        // SAFETY: `current` has `sample_idx < 4`.
+        unsafe { (*current).samples[sample_idx] = sample };
+        // SAFETY: `current` is non-null.
+        unsafe { (*current).num_samples += 1 };
+    }
+    // SAFETY: `current` is a live encoder header.
+    if unsafe { (*current).kind == EncoderType::Blit } {
+        // SAFETY: `kind == EncoderType::Blit` guarantees `BlitEncoderData`.
+        unsafe { (*current.cast::<BlitEncoderData>()).deferred_present_copy = None };
+    }
     list.submission.timestamps = true;
-    if !render {
+    if dummy_opened || (!render && gpu_timestamps) {
+        list.inside_render_pass = false;
         alloc.invalidate_current_pass();
     }
 }
@@ -1129,6 +1311,32 @@ pub unsafe fn end_query(this: *mut c_void, query_heap: *mut c_void, query_type: 
     }
     list.active_visibility_offset = u64::MAX;
     list.render_pass_visibility_buffer = 0;
+    if !list.allocator.is_null() {
+        // SAFETY: `list.allocator` is valid during recording.
+        let alloc = unsafe { &mut *list.allocator };
+        if !alloc.encoder_current.is_null()
+            // SAFETY: `alloc.encoder_current` is a live `EncoderData` node.
+            && unsafe { (*alloc.encoder_current).kind } == EncoderType::Render
+        {
+            // SAFETY: `kind == EncoderType::Render` guarantees `RenderEncoderData`.
+            let render = unsafe { &mut *alloc.encoder_current.cast::<RenderEncoderData>() };
+            if render.visibility_buffer != 0 {
+                render.visibility_active = false;
+                super::draw::encode_render_cmd(
+                    alloc,
+                    WmtcmdRenderSetvisibilitymode {
+                        r#type: WMT_RENDER_COMMAND_SET_VISIBILITY_MODE,
+                        reserved: [0; 3],
+                        next: MemPtr::NULL,
+                        offset: 0,
+                        mode: WMT_VISIBILITY_RESULT_MODE_DISABLED,
+                    },
+                );
+            }
+            list.dirty_state.remove(DirtyFlags::VISIBILITY_BUFFER);
+            return;
+        }
+    }
     list.dirty_state.insert(DirtyFlags::VISIBILITY_BUFFER);
 }
 
@@ -1145,6 +1353,29 @@ pub unsafe fn resolve_query_data(
     num_queries: u32,
     destination_buffer: *mut c_void,
     aligned_destination_buffer_offset: u64,
+) {
+    // SAFETY: caller's pointers and preconditions forwarded unchanged.
+    unsafe {
+        resolve_query_data_with_gpu_timestamps(
+            this,
+            query_heap,
+            query_type,
+            (start_index, num_queries),
+            destination_buffer,
+            aligned_destination_buffer_offset,
+            settings().enabled(Flags::GPU_TIMESTAMPS),
+        );
+    }
+}
+
+unsafe fn resolve_query_data_with_gpu_timestamps(
+    this: *mut c_void,
+    query_heap: *mut c_void,
+    query_type: u32,
+    (start_index, num_queries): (u32, u32),
+    destination_buffer: *mut c_void,
+    aligned_destination_buffer_offset: u64,
+    gpu_timestamps: bool,
 ) {
     crate::scope!("list.ResolveQueryData");
     if this.is_null() || query_heap.is_null() || destination_buffer.is_null() || num_queries == 0 {
@@ -1169,59 +1400,135 @@ pub unsafe fn resolve_query_data(
         .and_then(|b| b.current())
         .map_or(ptr::null_mut(), |a| a.mapped_memory(0));
     if query_type == D3D12_QUERY_TYPE_TIMESTAMP
-        && !heap.counters.is_empty()
-        && !dst_memory.is_null()
-        && dst_readable
+        && (!heap.counters.is_empty() || !heap.values.is_empty())
     {
-        let aliases_guard = lock(&heap.aliases);
-        let mut i = start_index;
-        let end = start_index.saturating_add(num_queries);
-        while i < end {
-            let chunk = i / TIMESTAMPS_PER_BUFFER;
-            let first = i % TIMESTAMPS_PER_BUFFER;
-            let n = (TIMESTAMPS_PER_BUFFER - first).min(end - i);
-            let Some(counter) = heap.counters.get(chunk as usize) else {
-                break;
+        if gpu_timestamps {
+            let Some(ref results_obj) = heap.results else {
+                return;
             };
-            let byte_off = aligned_destination_buffer_offset + u64::from(i - start_index) * 8;
-            // SAFETY: `dst_memory` points to the mapped destination buffer and `byte_off` is within range.
-            let dst_ptr = unsafe { dst_memory.add(usize::try_from(byte_off).unwrap_or(0)) };
-            let mut job_aliases = Vec::new();
-            for q in i..(i + n) {
+            let results_handle = results_obj.handle();
+            let results_key =
+                ptr::with_exposed_provenance(usize::try_from(results_handle).unwrap_or(0));
+            // SAFETY: `list.allocator` is non-null during recording.
+            let alloc = unsafe { &mut *list.allocator };
+            // SAFETY: `destination_buffer` is a valid `Resource` COM pointer.
+            let dst_key = unsafe { resource_key(destination_buffer) };
+            let blit = pre_blit(alloc, dst_key, true);
+            blit_read(alloc, results_key);
+            // SAFETY: `results_obj` is a live `MTLBuffer`.
+            if let Some(retained) = unsafe { Obj::retain(results_obj.handle()) } {
+                // SAFETY: `blit` points to the active `BlitEncoderData`.
+                unsafe { (*blit).retained_objs.push(retained) };
+            }
+            let dst_handle = dst_res
+                .buffer
+                .as_ref()
+                .and_then(|b| b.current())
+                .map_or(0, |a| a.buffer());
+            let src_offset = u64::from(start_index) * u64::from(heap.stride);
+            let copy_length = u64::from(num_queries) * u64::from(heap.stride);
+            encode_blit_cmd(
+                alloc,
+                WmtcmdBlitCopyFromBufferToBuffer {
+                    r#type: WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_BUFFER,
+                    reserved: [0; 3],
+                    next: MemPtr::NULL,
+                    src: results_handle,
+                    src_offset,
+                    dst: dst_handle,
+                    dst_offset: aligned_destination_buffer_offset,
+                    copy_length,
+                },
+            );
+            let aliases_guard = lock(&heap.aliases);
+            let end = start_index.saturating_add(num_queries);
+            for q in start_index..end {
                 if let Some(&alias) = aliases_guard.get(q as usize)
                     && alias != u32::MAX
+                    && alias < heap.count
                 {
-                    job_aliases.push((q - i, alias % TIMESTAMPS_PER_BUFFER));
+                    let alias_src_off = u64::from(alias) * u64::from(heap.stride);
+                    let alias_dst_off =
+                        aligned_destination_buffer_offset + u64::from(q - start_index) * 8;
+                    encode_blit_cmd(
+                        alloc,
+                        WmtcmdBlitCopyFromBufferToBuffer {
+                            r#type: WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_BUFFER,
+                            reserved: [0; 3],
+                            next: MemPtr::NULL,
+                            src: results_handle,
+                            src_offset: alias_src_off,
+                            dst: dst_handle,
+                            dst_offset: alias_dst_off,
+                            copy_length: 8,
+                        },
+                    );
                 }
             }
-            let values = heap
-                .values
-                .get((chunk * TIMESTAMPS_PER_BUFFER) as usize)
-                .map_or(ptr::null(), ptr::from_ref);
-            list.submission.timestamp_resolves.push(TimestampResolve {
-                samples: counter.handle(),
-                start: first,
-                count: n,
-                dst: dst_ptr.cast::<c_void>(),
-                aliases: job_aliases,
-                values,
-            });
-            list.submission.custom_resolves |= dst_heap.r#type == D3D12_HEAP_TYPE_CUSTOM;
-            i += n;
+            return;
         }
-        return;
+        if !dst_memory.is_null() && dst_readable {
+            let aliases_guard = lock(&heap.aliases);
+            let mut i = start_index;
+            let end = start_index.saturating_add(num_queries);
+            while i < end {
+                let chunk = i / TIMESTAMPS_PER_BUFFER;
+                let first = i % TIMESTAMPS_PER_BUFFER;
+                let n = (TIMESTAMPS_PER_BUFFER - first).min(end - i);
+                let values_base = chunk * TIMESTAMPS_PER_BUFFER;
+                let values =
+                    ((values_base as usize) < heap.values.len()).then(|| Arc::clone(&heap.values));
+                let samples = if let Some(counter) = heap.counters.get(chunk as usize) {
+                    counter.handle()
+                } else if values.is_some() {
+                    0
+                } else {
+                    break;
+                };
+                let byte_off = aligned_destination_buffer_offset + u64::from(i - start_index) * 8;
+                // SAFETY: `dst_memory` points to the mapped destination buffer and `byte_off` is within range.
+                let dst_ptr = unsafe { dst_memory.add(usize::try_from(byte_off).unwrap_or(0)) };
+                let mut job_aliases = Vec::new();
+                for q in i..(i + n) {
+                    if let Some(&alias) = aliases_guard.get(q as usize)
+                        && alias != u32::MAX
+                    {
+                        job_aliases.push((q - i, alias % TIMESTAMPS_PER_BUFFER));
+                    }
+                }
+                list.submission.timestamp_resolves.push(TimestampResolve {
+                    samples,
+                    start: first,
+                    count: n,
+                    dst: dst_ptr.cast::<c_void>(),
+                    aliases: job_aliases,
+                    values,
+                    values_base,
+                });
+                list.submission.custom_resolves |= dst_heap.r#type == D3D12_HEAP_TYPE_CUSTOM;
+                i += n;
+            }
+            return;
+        }
     }
 
     // SAFETY: `list.allocator` is non-null during recording.
     let alloc = unsafe { &mut *list.allocator };
+    list.inside_render_pass = false;
     alloc.barrier(true, &[]);
+    list.submission.barrier_events.push(BarrierEvent {
+        barrier_id: alloc.barrier_calls(),
+        kind: BarrierEventKind::Opaque {
+            opacity: BarrierOpacity::ALWAYS,
+        },
+    });
     // SAFETY: `destination_buffer` is a valid `Resource` COM pointer.
     let dst_key = unsafe { resource_key(destination_buffer) };
     pre_blit(alloc, dst_key, query_type == D3D12_QUERY_TYPE_TIMESTAMP);
     let results_handle = heap.results.as_ref().map_or(0, Obj::handle);
-    alloc.writes(ptr::with_exposed_provenance(
-        usize::try_from(results_handle).unwrap_or(0),
-    ));
+    let results_key = ptr::with_exposed_provenance(usize::try_from(results_handle).unwrap_or(0));
+    blit_read(alloc, results_key);
+    alloc.writes(results_key);
     let src_offset = u64::from(start_index) * u64::from(heap.stride);
     let copy_length = u64::from(num_queries) * u64::from(heap.stride);
     let dst_handle = dst_res
@@ -1480,6 +1787,7 @@ pub fn execute_pending_resolve(list: &mut List, pending: &PendingResolve) {
     let dst_slice = dst_view.key.first_slice();
     // SAFETY: `list.allocator` is non-null during recording.
     let alloc = unsafe { &mut *list.allocator };
+    list.inside_render_pass = false;
     if pending.same_size {
         encode_resolve(
             alloc,

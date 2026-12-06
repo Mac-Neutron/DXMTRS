@@ -1,4 +1,4 @@
-use core::{alloc::Layout, ffi::c_void, ptr};
+use core::{alloc::Layout, ffi::c_void, mem::ManuallyDrop, ptr};
 use std::{alloc, sync::Arc};
 
 use dxmt_core::{
@@ -12,14 +12,22 @@ use dxmt_util::{
 use rustc_hash::FxHashMap;
 use winemetal_sys::Obj;
 use winemetal_wire::{
-    WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT, WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
-    WMT_COMPUTE_COMMAND_SET_PSO, WMTSize, WmtcmdBase, WmtcmdComputeDispatchIndirect,
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT,
+    WMT_COMPUTE_COMMAND_DISPATCH_THREADS, WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
+    WMT_COMPUTE_COMMAND_MEMORY_BARRIER, WMT_COMPUTE_COMMAND_SET_PSO, WMTSize, WmtcmdBase,
+    WmtcmdComputeDispatch, WmtcmdComputeDispatchIndirect, WmtcmdComputeMemoryBarrier,
     WmtcmdComputeSetpso,
 };
 
 use super::*;
 use crate::{
     abi::{
+        barrier::{
+            D3D12_RESOURCE_BARRIER_FLAG_NONE, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            ResourceBarrier, ResourceBarrierBody, ResourceTransitionBarrier, ResourceUavBarrier,
+        },
         list_state::D3D12_COMMAND_LIST_TYPE_DIRECT,
         pipeline::SampleDesc,
         resource::{D3D12_RESOURCE_DIMENSION_BUFFER, HeapProperties, ResourceDesc},
@@ -34,6 +42,7 @@ use crate::{
     encoder::{ComputeEncoderData, EncoderType},
     list::{
         LIST_VTBL, List,
+        barrier::resource_barrier,
         state::{close, create_command_list},
     },
     pipeline::Compute,
@@ -69,6 +78,8 @@ fn new_test_allocator() -> *mut Allocator {
         gpu_heap,
         gpu_heap_offset: 0,
         gpu_heap_buffer_address: 0x1000_0000,
+        recording: false,
+        encoder_first: ptr::null_mut(),
         encoder_last: ptr::null_mut(),
         encoder_current: ptr::null_mut(),
         encoder_count: 0,
@@ -91,6 +102,8 @@ fn new_test_allocator() -> *mut Allocator {
         copy_temp_version: 0,
         discard_tracking: false,
         discard_purges: Vec::new(),
+        last_discardable_render: ptr::null_mut(),
+        open_render_hazard: false,
     }));
     // SAFETY: `raw` is a freshly allocated `Allocator`; retain the test caller's public reference.
     unsafe { add_ref_com(raw) };
@@ -142,6 +155,7 @@ fn new_test_compute_pso() -> Compute {
             height: 1,
             depth: 1,
         },
+        icb_recipe: None,
     }
 }
 
@@ -179,6 +193,9 @@ fn new_test_buffer_resource(dev: &Obj, len: u64) -> Box<Resource> {
         texture: None,
         buffer: Some(buf),
         placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
         desc: ResourceDesc {
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             alignment: 0,
@@ -205,6 +222,8 @@ fn new_test_buffer_resource(dev: &Obj, len: u64) -> Box<Resource> {
 }
 
 struct RecordedComputeCmds {
+    types: Vec<u16>,
+    barrier_scopes: Vec<u8>,
     set_psos: Vec<(u64, WMTSize)>,
     indirects: Vec<(u64, u64)>,
     icb_execs: usize,
@@ -219,6 +238,8 @@ fn collect_compute_cmds(alloc: *mut Allocator) -> RecordedComputeCmds {
     let compute_ptr = current.cast::<ComputeEncoderData>();
     // SAFETY: `kind == EncoderType::Compute` guarantees `ComputeEncoderData`.
     let head_next = unsafe { (*compute_ptr).cmd_head.next.ptr };
+    let mut types = Vec::new();
+    let mut barrier_scopes = Vec::new();
     let mut set_psos = Vec::new();
     let mut indirects = Vec::new();
     let mut icb_execs = 0usize;
@@ -227,11 +248,17 @@ fn collect_compute_cmds(alloc: *mut Allocator) -> RecordedComputeCmds {
     while !cursor.is_null() {
         // SAFETY: `cursor` walks valid command nodes in `alloc`'s CPU heap.
         let header = unsafe { *cursor };
+        types.push(header.r#type);
         match header.r#type {
             WMT_COMPUTE_COMMAND_SET_PSO => {
                 // SAFETY: `r#type` identifies `WmtcmdComputeSetpso`.
                 let c = unsafe { &*cursor.cast::<WmtcmdComputeSetpso>() };
                 set_psos.push((c.pso, c.threadgroup_size));
+            }
+            WMT_COMPUTE_COMMAND_MEMORY_BARRIER => {
+                // SAFETY: `r#type` identifies `WmtcmdComputeMemoryBarrier`.
+                let c = unsafe { &*cursor.cast::<WmtcmdComputeMemoryBarrier>() };
+                barrier_scopes.push(c.scope);
             }
             WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT => {
                 // SAFETY: `r#type` identifies `WmtcmdComputeDispatchIndirect`.
@@ -248,6 +275,8 @@ fn collect_compute_cmds(alloc: *mut Allocator) -> RecordedComputeCmds {
         );
     }
     RecordedComputeCmds {
+        types,
+        barrier_scopes,
         set_psos,
         indirects,
         icb_execs,
@@ -481,6 +510,31 @@ fn compute_execute_indirect_falls_back_to_icb_when_unaligned_or_counted() {
     let cmds = collect_compute_cmds(alloc);
     assert_eq!(cmds.indirects, []);
     assert_eq!(cmds.icb_execs, 2);
+    let seq: Vec<u16> = cmds
+        .types
+        .iter()
+        .copied()
+        .filter(|&t| {
+            t == WMT_COMPUTE_COMMAND_DISPATCH_THREADS
+                || t == WMT_COMPUTE_COMMAND_MEMORY_BARRIER
+                || t == WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER
+        })
+        .collect();
+    assert_eq!(
+        seq,
+        vec![
+            WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
+            WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
+            WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
+            WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
+            WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
+            WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
+        ]
+    );
+    assert_eq!(
+        cmds.barrier_scopes,
+        vec![WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_BUFFERS]
+    );
 
     // SAFETY: `raw_list` is recording on `alloc`.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
@@ -588,4 +642,377 @@ fn compute_execute_indirect_zero_count_noops_and_splits_after_barrier() {
     unsafe { release_com::<List>(raw_list.cast()) };
     // SAFETY: `alloc` was created by `new_test_allocator`.
     unsafe { free_test_allocator(alloc) };
+}
+
+#[test]
+fn compute_execute_indirect_skips_split_for_unrelated_barrier_and_splits_when_relevant() {
+    let alloc = new_test_allocator();
+    let mut pso = Box::new(new_test_compute_pso());
+    let pso_ptr: *mut c_void = (&raw mut *pso).cast();
+    let iid = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    let mut raw_list: *mut c_void = ptr::null_mut();
+
+    // SAFETY: `alloc`, `pso_ptr`, `iid`, and `raw_list` are valid test pointers.
+    let hr = unsafe {
+        create_command_list(
+            ptr::null_mut(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            pso_ptr,
+            (&raw const iid).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+
+    // SAFETY: `crate::tests` provides no-op `NSObject_retain`/`NSObject_release` stubs.
+    let dev = unsafe { Obj::adopt(1) }.expect("nonzero fake handle");
+    let mut arg_res = new_test_buffer_resource(&dev, 4096);
+    let mut unrelated_res = new_test_buffer_resource(&dev, 4096);
+    let mut count_res = new_test_buffer_resource(&dev, 16);
+    let mut sig = Box::new(new_test_dispatch_signature(12, false));
+
+    // 1. Open compute encoder, record an unrelated transition barrier (`COPY_DEST -> NON_PIXEL_SR`),
+    // and verify `ExecuteIndirect` reuses the SAME compute encoder.
+    // SAFETY: `raw_list` is valid for `Dispatch`.
+    unsafe { crate::list::draw::dispatch(raw_list, 1, 1, 1) };
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let enc_initial = unsafe { (*alloc).encoder_current };
+    assert!(!enc_initial.is_null());
+
+    let unrelated_barrier = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource: (&raw mut *unrelated_res).cast(),
+                subresource: 0,
+                state_before: D3D12_RESOURCE_STATE_COPY_DEST,
+                state_after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            }),
+        },
+    };
+    // SAFETY: `raw_list` and `unrelated_barrier` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const unrelated_barrier).cast()) };
+    // SAFETY: `raw_list`, `sig`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            1,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let enc_after_unrelated = unsafe { (*alloc).encoder_current };
+    assert_eq!(enc_after_unrelated, enc_initial);
+
+    // 2. Barrier naming `argument_buffer` DOES split the compute encoder.
+    let arg_barrier = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource: (&raw mut *arg_res).cast(),
+                subresource: 0,
+                state_before: D3D12_RESOURCE_STATE_COPY_DEST,
+                state_after: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            }),
+        },
+    };
+    // SAFETY: `raw_list` and `arg_barrier` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const arg_barrier).cast()) };
+    // SAFETY: `raw_list`, `sig`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            1,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let enc_after_arg = unsafe { (*alloc).encoder_current };
+    assert_ne!(enc_after_arg, enc_after_unrelated);
+
+    // 3. Barrier naming `count_buffer` DOES split the compute encoder.
+    let count_barrier = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource: (&raw mut *count_res).cast(),
+                subresource: 0,
+                state_before: D3D12_RESOURCE_STATE_COPY_DEST,
+                state_after: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            }),
+        },
+    };
+    // SAFETY: `raw_list` and `count_barrier` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const count_barrier).cast()) };
+    // SAFETY: `raw_list`, `sig`, `arg_res`, and `count_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            1,
+            (&raw mut *arg_res).cast(),
+            0,
+            (&raw mut *count_res).cast(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let enc_after_count = unsafe { (*alloc).encoder_current };
+    assert_ne!(enc_after_count, enc_after_arg);
+
+    // 4. Global UAV barrier (`resource == null`) DOES split the compute encoder.
+    let global_uav = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier {
+                resource: ptr::null_mut(),
+            }),
+        },
+    };
+    // SAFETY: `raw_list` and `global_uav` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const global_uav).cast()) };
+    // SAFETY: `raw_list`, `sig`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            1,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let enc_after_uav = unsafe { (*alloc).encoder_current };
+    assert_ne!(enc_after_uav, enc_after_count);
+
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+}
+
+#[test]
+fn render_indirect_preserves_dsv_flags_shares_vb_table_and_parallelizes_dispatch() {
+    use crate::{
+        abi::{
+            list_state::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            objects::{
+                CommandSignatureDesc, D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT,
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, IndirectArgumentConstant, IndirectArgumentDesc,
+                IndirectArgumentDescUnion,
+            },
+        },
+        device::Device,
+        encoder::RenderEncoderData,
+        list::state::{ia_set_primitive_topology, om_set_render_targets},
+        pipeline::{self, graphics::Graphics},
+    };
+
+    // SAFETY: fake non-zero Metal object handle for test resource/PSO.
+    let dev_obj = unsafe { Obj::adopt(0x1001) }.expect("non-zero fake dev");
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero Metal object handle for device.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev_ptr = Box::into_raw(dev);
+
+    let alloc = new_test_allocator();
+    let mut raw_list: *mut c_void = ptr::null_mut();
+    let iid_list = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    // SAFETY: `dev_ptr` and `alloc` are valid test objects.
+    let hr = unsafe {
+        create_command_list(
+            dev_ptr.cast(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            ptr::null_mut(),
+            (&raw const iid_list).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `raw_list` is a live `List`.
+    let list = unsafe { &mut *raw_list.cast::<List>() };
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12PipelineStateVtbl`.
+    let pso_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12PipelineStateVtbl>() };
+    // SAFETY: fake non-zero Metal PSO handle.
+    let normal_pso = unsafe { Obj::adopt(0xA100) };
+    let mut gfx = Graphics::new_dummy(pso_vtbl, normal_pso);
+    gfx.slot_mask = 1;
+    gfx.depth_reads = true;
+    // Point `pso_graphics` to a read-only-depth, no-stencil PSO.
+    list.pso_graphics = (&raw mut *gfx).cast();
+    // SAFETY: `raw_list` is recording.
+    unsafe { ia_set_primitive_topology(raw_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+    // SAFETY: `raw_list` is recording; empty RT + no DSV still opens a render encoder on draw.
+    unsafe { om_set_render_targets(raw_list, 0, ptr::null(), 0, ptr::null()) };
+
+    // Build a signature with `update_root_arguments = true`, `update_vertex_buffers = false`.
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12CommandSignatureVtbl`.
+    let sig_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12CommandSignatureVtbl>() };
+    let mut sig = Box::new(CommandSignature {
+        vtbl: sig_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        command_type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        update_root_arguments: true,
+        update_vertex_buffers: false,
+        update_index_buffer: false,
+        byte_stride: 20,
+        render_resolver: None,
+        compute_resolver: None,
+    });
+    let mut arg_res = new_test_buffer_resource(&dev_obj, 4096);
+
+    // 1. `max_command_count == 0` returns early without opening an encoder.
+    // SAFETY: `raw_list`, `sig`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            0,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid.
+    assert!(unsafe { (*alloc).encoder_current }.is_null());
+
+    // 2. `max_command_count = 16` opens RenderEncoderData, preserves PSO DSV flags, sets
+    //    `vertex_argbuf_stride == 0` (shared 1 VB table), and dispatches 16 threads.
+    // SAFETY: `raw_list`, `sig`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig).cast(),
+            16,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let alloc_ref = unsafe { &*alloc };
+    // SAFETY: `alloc_ref.encoder_current` is `RenderEncoderData`.
+    let render = unsafe { &*alloc_ref.encoder_current.cast::<RenderEncoderData>() };
+    assert!(render.depth_read);
+    assert!(!render.depth_written);
+    assert!(!render.stencil_read);
+    assert!(!render.stencil_written);
+
+    // Check pre_head chain has SET_PSO(tgsize=(16,1,1)), DISPATCH_THREADS(size=(16,1,1)),
+    // and SET_BUFFER(offset) holding IndirectRenderCommandData with `vertex_argbuf_stride == 0`.
+    let mut pre_cur = ptr::with_exposed_provenance::<WmtcmdBase>(
+        usize::try_from(render.pre_head.next.ptr).unwrap_or(0),
+    );
+    let mut resolver_tg = None;
+    let mut dispatch_threads = None;
+    let mut cmd_data_offset = None;
+    while !pre_cur.is_null() {
+        // SAFETY: `pre_cur` walks valid nodes on `alloc`'s CPU heap.
+        let hdr = unsafe { *pre_cur };
+        match hdr.r#type {
+            WMT_COMPUTE_COMMAND_SET_PSO => {
+                // SAFETY: `r#type` selects `WmtcmdComputeSetpso`.
+                let c = unsafe { &*pre_cur.cast::<WmtcmdComputeSetpso>() };
+                resolver_tg = Some(c.threadgroup_size.width);
+            }
+            WMT_COMPUTE_COMMAND_DISPATCH_THREADS => {
+                // SAFETY: `r#type` selects `WmtcmdComputeDispatch`.
+                let c = unsafe { &*pre_cur.cast::<WmtcmdComputeDispatch>() };
+                dispatch_threads = Some(c.size.width);
+            }
+            winemetal_wire::WMT_COMPUTE_COMMAND_SET_BUFFER => {
+                // SAFETY: `r#type` selects `WmtcmdComputeSetbuffer`.
+                let c = unsafe { &*pre_cur.cast::<winemetal_wire::WmtcmdComputeSetbuffer>() };
+                if c.index == 30 {
+                    cmd_data_offset = Some(c.offset);
+                }
+            }
+            _ => {}
+        }
+        pre_cur =
+            ptr::with_exposed_provenance::<WmtcmdBase>(usize::try_from(hdr.next.ptr).unwrap_or(0));
+    }
+    assert_eq!(resolver_tg, Some(16));
+    assert_eq!(dispatch_threads, Some(16));
+    let off = usize::try_from(cmd_data_offset.expect("buffer(30) indirect render command data"))
+        .expect("offset fits in usize");
+    // SAFETY: `off` was allocated within `alloc_ref.gpu_heap`.
+    let cmd_ptr = unsafe { alloc_ref.gpu_heap.add(off) }
+        .cast::<c_void>()
+        .cast::<crate::allocator::IndirectRenderCommandData>();
+    // SAFETY: `cmd_ptr` holds `IndirectRenderCommandData` in `alloc_ref.gpu_heap`.
+    let cmd_data = unsafe { &*cmd_ptr };
+    assert_eq!(cmd_data.vertex_argbuf_stride, 0);
+
+    let _ = (
+        size_of::<CommandSignatureDesc>(),
+        size_of::<IndirectArgumentConstant>(),
+        size_of::<IndirectArgumentDesc>(),
+        size_of::<IndirectArgumentDescUnion>(),
+        size_of::<pipeline::Compute>(),
+    );
+    let _ = D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT;
+    list.pso_graphics = ptr::null();
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+    // SAFETY: `dev_ptr` was allocated via `Box::into_raw`.
+    unsafe { drop(Box::from_raw(dev_ptr)) };
+}
+
+#[test]
+fn compute_indirect_needs_split_splits_on_any_opaque_barrier_after_barriers_last() {
+    let aliasing_only = [(2, BarrierOpacity::Aliasing)];
+    assert!(
+        compute_indirect_needs_split(1, 2, &[], &aliasing_only, &[], ptr::null(), ptr::null()),
+        "any opaque barrier after barriers_last must split compute indirect ICB batches"
+    );
+    let split_end = [(2, BarrierOpacity::SplitEnd)];
+    assert!(compute_indirect_needs_split(
+        1,
+        2,
+        &[],
+        &split_end,
+        &[],
+        ptr::null(),
+        ptr::null()
+    ));
+    let earlier_split = [(1, BarrierOpacity::Common)];
+    assert!(!compute_indirect_needs_split(
+        1,
+        2,
+        &[],
+        &earlier_split,
+        &[],
+        ptr::null(),
+        ptr::null()
+    ));
 }

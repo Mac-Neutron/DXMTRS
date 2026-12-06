@@ -171,6 +171,9 @@ pub enum ShaderVisibleDescriptor {
     },
 }
 
+/// Internal [`RenderTargetDesc::flags`] bit for `D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS`.
+pub const RT_DESC_FLAG_SIMULTANEOUS: u32 = 1 << 31;
+
 /// CPU-side RTV or DSV descriptor (`MTL_RENDER_TARGET_DESC`, `d3d12_descriptor_heap.hpp:172-180`).
 #[derive(Clone)]
 pub struct RenderTargetDesc {
@@ -181,7 +184,15 @@ pub struct RenderTargetDesc {
     pub depth_plane: u32,
     pub render_target_array_length: u32,
     pub flags: u32,
+    pub placed_heap: *const c_void,
+    pub placed_offset: u64,
+    pub placed_size: u64,
 }
+
+// SAFETY: `placed_heap` is an opaque resource-key pointer used only for identity comparison.
+unsafe impl Send for RenderTargetDesc {}
+// SAFETY: `placed_heap` is never dereferenced through `RenderTargetDesc`.
+unsafe impl Sync for RenderTargetDesc {}
 
 /// `ID3D12DescriptorHeap` object (`d3d12_descriptor_heap.cpp`).
 #[repr(C)]
@@ -1105,6 +1116,9 @@ pub unsafe fn create_descriptor_heap(
                 depth_plane: 0,
                 render_target_array_length: 0,
                 flags: 0,
+                placed_heap: ptr::null(),
+                placed_offset: 0,
+                placed_size: 0,
             };
             (Vec::new(), Vec::new(), vec![empty_rt; count])
         }

@@ -92,3 +92,25 @@ fn luid_and_the_fixed_fields() {
         (0, 0)
     );
 }
+
+#[test]
+fn register_budget_change_validates_cookie_and_sets_zero() {
+    let mut cookie = 0xdead_beef_u32;
+    assert_eq!(
+        adapter_register_video_memory_budget_change_notification_event(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ),
+        E_INVALIDARG
+    );
+    assert_eq!(
+        adapter_register_video_memory_budget_change_notification_event(
+            ptr::null_mut(),
+            ptr::null_mut(),
+            &raw mut cookie,
+        ),
+        S_OK
+    );
+    assert_eq!(cookie, 0);
+}

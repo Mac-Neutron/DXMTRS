@@ -1,7 +1,7 @@
 //! `ID3D12Fence1` (`d3d12_fence.cpp`): GPU/CPU timeline fences over [`dxmt_core::fence::Fence`].
 
 use core::{ffi::c_void, ptr};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, Weak};
 
 use dxmt_core::fence::Fence;
 use dxmt_util::{
@@ -20,6 +20,7 @@ use crate::{
         S_FALSE, S_OK,
     },
     device::Device,
+    queue::InflightPool,
 };
 
 const INFINITE: u32 = 0xFFFF_FFFF;
@@ -97,6 +98,19 @@ fn wait_and_close_temp_event(event: *mut c_void) {
     }
 }
 
+/// Command-queue submission point recorded when [`Queue::signal`](crate::queue::Queue::signal)
+///
+/// signals a [`FenceObject`] value. Allows another queue resolving timestamp queries on CPU
+/// after waiting on `value` to synchronize with the signaling queue's retired sequence even when
+/// `GPU_FENCE_SIGNAL=1` avoids CPU-side event deferral.
+#[derive(Clone)]
+pub struct CrossQueueSignal {
+    pub value: u64,
+    pub pool_id: usize,
+    pub target_seq: u64,
+    pub pool: Weak<InflightPool>,
+}
+
 /// `MTLD3D12FenceImpl` (`d3d12_fence.cpp:27`).
 #[repr(C)]
 pub struct FenceObject {
@@ -106,6 +120,41 @@ pub struct FenceObject {
     pub device: *mut Device,
     pub fence: Arc<Fence>,
     pub flags: u32,
+    pub queue_signals: Arc<Mutex<Vec<CrossQueueSignal>>>,
+}
+
+impl FenceObject {
+    /// Records the submission sequence on `pool` that precedes `Queue::signal(self, value)`.
+    pub fn record_queue_signal(&self, value: u64, pool: &Arc<InflightPool>, target_seq: u64) {
+        if target_seq == 0 {
+            return;
+        }
+        let pool_id = pool.pool_id();
+        let mut signals = dxmt_util::sync::lock(&self.queue_signals);
+        signals.retain(|s| {
+            s.pool
+                .upgrade()
+                .is_some_and(|p| p.retired_seq() < s.target_seq)
+        });
+        if let Some(existing) = signals
+            .iter_mut()
+            .find(|s| s.pool_id == pool_id && s.value == value)
+        {
+            existing.target_seq = existing.target_seq.max(target_seq);
+            existing.pool = Arc::downgrade(pool);
+            return;
+        }
+        if signals.len() >= 128 {
+            let drain = signals.len() - 127;
+            signals.drain(..drain);
+        }
+        signals.push(CrossQueueSignal {
+            value,
+            pool_id,
+            target_seq,
+            pool: Arc::downgrade(pool),
+        });
+    }
 }
 
 impl ComRefCounted for FenceObject {
@@ -260,13 +309,17 @@ unsafe extern "system-unwind" fn fence_set_event_on_completion(
 
 unsafe extern "system-unwind" fn fence_signal(this: *mut c_void, value: u64) -> Hresult {
     crate::scope!("fence.Signal");
-    crate::count!("#fence signals forwarded to the GPU event", 1);
     if this.is_null() {
         return E_INVALIDARG;
     }
     // SAFETY: `this` is a live `FenceObject`.
     let obj = unsafe { &*this.cast::<FenceObject>() };
     obj.fence.signal(value);
+    if value != 0
+        && !dxmt_core::settings::settings().enabled(dxmt_core::settings::Flags::SIGNAL_TIMELINE)
+    {
+        crate::count!("#cpu fence signals forwarded to the GPU event", 1);
+    }
     S_OK
 }
 
@@ -329,6 +382,7 @@ pub unsafe fn create_with_fence(
         device,
         fence,
         flags,
+        queue_signals: Arc::new(Mutex::new(Vec::new())),
     }));
     // SAFETY: `obj` was just allocated with refcount 1; `fence_query_interface` adds a ref on success.
     let hr = unsafe { fence_query_interface(obj.cast(), riid, out) };

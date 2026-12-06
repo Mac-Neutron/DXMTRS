@@ -257,16 +257,18 @@ impl Recorder<'_> {
                     sb_name::CLIP_DISTANCE => {
                         push_scalars(&mut s.clip_distance_scalars, reg, mask);
                         raise(&mut s.max_output_register, reg);
+                        let idx = find(self.output, reg, mask).map_or(reg, |p| p.semantic_index);
                         Some(FunctionOutput::Vertex {
-                            user: format!("SV_ClipDistance{reg}"),
+                            user: format!("SV_ClipDistance{idx}"),
                             ty: MslValue::FLOAT4,
                         })
                     }
                     sb_name::CULL_DISTANCE => {
                         push_scalars(&mut s.cull_distance_scalars, reg, mask);
                         raise(&mut s.max_output_register, reg);
+                        let idx = find(self.output, reg, mask).map_or(reg, |p| p.semantic_index);
                         Some(FunctionOutput::Vertex {
-                            user: format!("SV_CullDistance{reg}"),
+                            user: format!("SV_CullDistance{idx}"),
                             ty: MslValue::FLOAT4,
                         })
                     }
@@ -337,8 +339,9 @@ impl Recorder<'_> {
                         } else {
                             "Cull"
                         };
+                        let idx = find(self.input, reg, mask).map_or(reg, |p| p.semantic_index);
                         FunctionInput::FragmentStageIn {
-                            user: format!("SV_{kind}Distance{reg}"),
+                            user: format!("SV_{kind}Distance{idx}"),
                             ty: MslValue::FLOAT4,
                             interpolation: air_interpolation(d.inst.interpolation())?,
                             pull_mode: false,
@@ -511,21 +514,23 @@ impl Recorder<'_> {
                 match d.inst.name() {
                     sb_name::CLIP_DISTANCE => {
                         push_scalars(&mut s.clip_distance_scalars, reg, mask);
+                        let idx = find(self.output, reg, mask).map_or(reg, |p| p.semantic_index);
                         push_mesh_vertex_data(
                             s,
                             reg,
                             mask,
-                            format!("SV_ClipDistance{reg}"),
+                            format!("SV_ClipDistance{idx}"),
                             MslValue::FLOAT4,
                         );
                     }
                     sb_name::CULL_DISTANCE => {
                         push_scalars(&mut s.cull_distance_scalars, reg, mask);
+                        let idx = find(self.output, reg, mask).map_or(reg, |p| p.semantic_index);
                         push_mesh_vertex_data(
                             s,
                             reg,
                             mask,
-                            format!("SV_CullDistance{reg}"),
+                            format!("SV_CullDistance{idx}"),
                             MslValue::FLOAT4,
                         );
                     }

@@ -608,15 +608,22 @@ impl<'a, 'cx> Converter<'a, 'cx> {
         mask: Mask,
     ) -> Result<Val<'cx>, Error> {
         let ty_handle = self.pointee(handle)?;
+        let is_constant = self.ir.cx().tcx().addrspace(handle.ty()) == Some(2);
         if let Some(comp) = component_from_scalar_mask(mask, &common.swizzle) {
             let mut indices = indices.to_vec();
             indices.push(self.int(comp));
             let ptr = self.ir.gep(ty_handle, handle, &indices);
             let v = self.ir.load(self.types.int, ptr);
+            if is_constant {
+                self.ir.mark_invariant_load(v);
+            }
             return self.apply_src_modifier(common, v, mask);
         }
         let ptr = self.ir.gep(ty_handle, handle, indices);
         let v = self.ir.load(self.types.int4, ptr);
+        if is_constant {
+            self.ir.mark_invariant_load(v);
+        }
         self.apply_src_modifier(common, v, mask)
     }
 
@@ -637,15 +644,22 @@ impl<'a, 'cx> Converter<'a, 'cx> {
             return self.apply_src_modifier(common, zero, mask);
         };
         let handle = descriptor.pointer;
+        let is_constant = self.ir.cx().tcx().addrspace(handle.ty()) == Some(2);
         if let Some(comp) = component_from_scalar_mask(mask, &common.swizzle) {
             let reg = self.load_operand_index(regindex)?;
             let ptr = self.ir.gep(self.types.int4, handle, &[reg, self.int(comp)]);
             let v = self.ir.load(self.types.int, ptr);
+            if is_constant {
+                self.ir.mark_invariant_load(v);
+            }
             return self.apply_src_modifier(common, v, mask);
         }
         let reg = self.load_operand_index(regindex)?;
         let ptr = self.ir.gep(self.types.int4, handle, &[reg]);
-        let v = self.ir.load(self.types.int4, ptr);
+        let v = self.ir.aligned_load(self.types.int4, ptr, 16);
+        if is_constant {
+            self.ir.mark_invariant_load(v);
+        }
         self.apply_src_modifier(common, v, mask)
     }
 
@@ -2078,12 +2092,23 @@ impl<'a, 'cx> Converter<'a, 'cx> {
         let Some((mut address, array_index)) = self.uav_address(&tex, &store.src_address)? else {
             return Ok(());
         };
+        let mut oob = None;
         if tex.logical == Kind::TextureBuffer {
+            oob = Some(self.ir.icmp(
+                sys::INT_UGE,
+                address,
+                self.decode_texture_buffer_element(tex.metadata),
+            ));
             address = self
                 .ir
                 .add(address, self.decode_texture_buffer_offset(tex.metadata));
         }
         let value = self.load_operand(&store.src, MASK_ALL)?;
+        if let Some(oob) = oob {
+            address = self
+                .ir
+                .select(oob, self.ir.cx().all_ones(address.ty()), address);
+        }
         let at = TexelAt {
             pos: address,
             array_index,

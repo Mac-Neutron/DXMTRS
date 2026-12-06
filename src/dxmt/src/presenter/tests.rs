@@ -1279,6 +1279,9 @@ fn scenario(line: &str, ramps: &[Box<DXMTGammaRamp>; 2]) {
                 fake().source = dims(arg(&a, "bb").expect("bb"));
                 let fences = arg(&a, "fences").unwrap_or("none");
                 let wait = |encoder| {
+                    let PresentFenceEncoder::Render(encoder) = encoder else {
+                        panic!("expected Render fence encoder in golden replay");
+                    };
                     if fences == "wait" || fences == "both" {
                         fence(
                             encoder,
@@ -1289,6 +1292,9 @@ fn scenario(line: &str, ramps: &[Box<DXMTGammaRamp>; 2]) {
                     }
                 };
                 let update = |encoder| {
+                    let PresentFenceEncoder::Render(encoder) = encoder else {
+                        panic!("expected Render fence encoder in golden replay");
+                    };
                     if fences == "update" || fences == "both" {
                         fence(
                             encoder,
@@ -1430,11 +1436,11 @@ fn golden_replays() {
         got.push_str(&take());
     }
     let want: Vec<&str> = GOLDEN_CALLS.lines().collect();
-    let got: Vec<&str> = got.lines().collect();
-    for (i, (g, w)) in got.iter().zip(&want).enumerate() {
+    let got_lines: Vec<&str> = got.lines().collect();
+    for (i, (g, w)) in got_lines.iter().zip(&want).enumerate() {
         assert_eq!(g, w, "line {} of the golden", i + 1);
     }
-    assert_eq!(got.len(), want.len());
+    assert_eq!(got_lines.len(), want.len());
 }
 
 fn new_d3d9_presenter(width: u32, height: u32, hdr_enable: bool) -> Arc<Presenter> {
@@ -1633,13 +1639,18 @@ fn d3d9_can_blit_disabled_by_gamma_or_hdr() {
     let _ = p.prepare_d3d9_present(1920, 1080, true, || {});
     take();
 
-    // Matching BGRA8 without gamma takes the blit path (0 PSOs built, no fragment draw).
+    // Matching BGRA8 without gamma takes the blit path (0 PSOs built, no fragment draw,
+    // and zero render command encoders).
     let blit_args = d3d9_args(None, 1.0);
     // SAFETY: the fakes' objects.
     let d1 = unsafe { p.encode_d3d9(CMDBUF, BACKBUFFER, &blit_args, |_| {}, |_| {}) };
     let blit_log = take();
     assert_eq!(pipelines_built(&blit_log), 0, "{blit_log}");
     assert!(!blit_log.contains("Draw primitive="), "{blit_log}");
+    assert!(
+        !blit_log.contains("MTLCommandBuffer_renderCommandEncoder"),
+        "blit present must not create render command encoders: {blit_log}"
+    );
 
     // Matching BGRA8 with gamma disables can_blit and draws via fs_present_d3d9_sdr_gamma.
     let gamma_args = d3d9_args(Some(Arc::new([0_u16; 1024])), 1.0);
@@ -1799,6 +1810,58 @@ fn d3d9_encode_returns_none_when_backbuffer_is_zero() {
         !log.contains("MTLCommandBuffer_renderCommandEncoder"),
         "{log}"
     );
+}
+
+#[test]
+fn blit_present_emits_zero_render_encoders_and_passes_blit_fence_encoder() {
+    let _serial = serial();
+    reset();
+    fake().layer = layer_props(1920.0, 1080.0, 1.0);
+    fake().source = (1920, 1080);
+    fake().drawable_pixel_format = Some(WMT_PIXEL_FORMAT_BGRA8_UNORM);
+    let p = new_presenter(1.0, 1);
+    let _ = p.change_layer_properties(
+        WMT_PIXEL_FORMAT_BGRA8_UNORM,
+        WMT_COLOR_SPACE_SRGB,
+        1920.0,
+        1080.0,
+        1,
+    );
+    let (frame_id, metadata) = p.synchronize();
+    take();
+
+    let events = std::cell::RefCell::new(Vec::new());
+    // SAFETY: the fakes' objects.
+    let drawable = unsafe {
+        p.encode(
+            CMDBUF,
+            BACKBUFFER,
+            &metadata,
+            |enc| match enc {
+                PresentFenceEncoder::Blit(h) => events.borrow_mut().push(("wait_blit", h)),
+                PresentFenceEncoder::Render(h) => events.borrow_mut().push(("wait_render", h)),
+            },
+            |enc| match enc {
+                PresentFenceEncoder::Blit(h) => events.borrow_mut().push(("update_blit", h)),
+                PresentFenceEncoder::Render(h) => events.borrow_mut().push(("update_render", h)),
+            },
+        )
+    };
+    assert!(drawable.is_some());
+    let log = take();
+    assert!(
+        !log.contains("MTLCommandBuffer_renderCommandEncoder"),
+        "blit present must emit zero MTLCommandBuffer_renderCommandEncoder calls:\n{log}"
+    );
+    let events = events.into_inner();
+    assert_eq!(events.len(), 2);
+    assert_eq!(events[0].0, "wait_blit");
+    assert_eq!(events[1].0, "update_blit");
+    assert_ne!(events[0].1, 0);
+    assert_eq!(events[0].1, events[1].1);
+
+    p.frame_done(frame_id);
+    drop(drawable);
 }
 
 #[test]
@@ -1971,4 +2034,64 @@ fn d3d9_bt2446_matrix_inverses_round_trip() {
             }
         }
     }
+}
+
+#[test]
+fn fast_blit_allows_sdr_zero_hdr_metadata_and_unscaled_scrgb() {
+    let _serial = serial();
+    let p = presenter();
+    p.frame_done(1);
+
+    // 1. Display version > 0 with SDR colorspace and all-zero `NO_HDR_METADATA` keeps fast_blit.
+    fake().display = (
+        1,
+        WMT_COLOR_SPACE_SRGB,
+        NO_HDR_METADATA,
+        WMTEDRValue {
+            maximum_edr_color_component_value: 1.0,
+            maximum_potential_edr_color_component_value: 1.0,
+        },
+    );
+    let (frame, _meta) = p.synchronize();
+    assert!(
+        p.state().fast_blit,
+        "SDR with zeroed HDR metadata must keep fast_blit enabled"
+    );
+    p.frame_done(frame);
+
+    // 2. scRGB with `edr_scale == 1.0` (`(cur/pot) * 0.8 == 1.0`) enables fast_blit.
+    fake().display = (
+        2,
+        WMT_COLOR_SPACE_HDR_SC_RGB,
+        NO_HDR_METADATA,
+        WMTEDRValue {
+            maximum_edr_color_component_value: 5.0,
+            maximum_potential_edr_color_component_value: 4.0,
+        },
+    );
+    let (frame2, meta2) = p.synchronize();
+    assert!(
+        (meta2.edr_scale - 1.0).abs() < 1e-5,
+        "edr_scale={}",
+        meta2.edr_scale
+    );
+    assert!(
+        p.state().fast_blit,
+        "unscaled scRGB (edr_scale == 1.0) must enable fast_blit"
+    );
+    p.frame_done(frame2);
+
+    // 3. HDR_PQ must NOT enable fast_blit even if edr_scale == 1.0.
+    fake().display = (
+        3,
+        WMT_COLOR_SPACE_HDR_PQ,
+        NO_HDR_METADATA,
+        WMTEDRValue {
+            maximum_edr_color_component_value: 1.0,
+            maximum_potential_edr_color_component_value: 1.0,
+        },
+    );
+    let (frame3, _meta3) = p.synchronize();
+    assert!(!p.state().fast_blit, "HDR_PQ must not enable fast_blit");
+    p.frame_done(frame3);
 }

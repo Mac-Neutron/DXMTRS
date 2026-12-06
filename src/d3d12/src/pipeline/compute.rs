@@ -6,15 +6,20 @@ use core::{
     mem::zeroed,
     ptr,
 };
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use dxmt_core::library;
+use dxmt_core::{
+    library,
+    settings::{Flags, settings},
+};
 use dxmt_util::{
     com::ComObject,
     private_data::{self, HasPrivateData, PrivateData},
     sync::lock,
 };
 use rustc_hash::FxHasher;
+#[cfg(not(windows))]
+use winemetal_sys::wmt_native_new_compute_pipeline_state;
 use winemetal_sys::{
     MTLDevice_newComputePipelineState, Obj,
     sm50::{
@@ -48,6 +53,13 @@ use crate::{
     shader_cache::{CachedShader, CompileTarget, FunctionKind, Sha1Digest, compile_function},
 };
 
+/// Retained Metal compute pipeline descriptor and function for lazy ICB PSO compilation.
+pub struct ComputeIcbRecipe {
+    pub info: WMTComputePipelineInfo,
+    pub cs_func: Obj,
+    pub icb_pso: OnceLock<Option<Obj>>,
+}
+
 /// `MTLD3D12ComputePipelineState` (`d3d12_device.hpp:276-283`).
 #[repr(C)]
 pub struct Compute {
@@ -59,6 +71,56 @@ pub struct Compute {
     pub desc_hash: u64,
     pub pso: Option<Obj>,
     pub threadgroup_size: WMTSize,
+    pub icb_recipe: Option<Arc<ComputeIcbRecipe>>,
+}
+
+impl Compute {
+    /// Returns (compiling on first use) a `MTLComputePipelineState` with
+    ///
+    /// `support_indirect_command_buffers = 1`, falling back to `self.pso` if compilation fails
+    /// or no Metal device is attached.
+    #[must_use]
+    pub fn icb_pso_handle(&self) -> u64 {
+        let fallback = self.pso.as_ref().map_or(0, Obj::handle);
+        let Some(recipe) = self.icb_recipe.as_ref() else {
+            return fallback;
+        };
+        if self.device.is_null() {
+            return fallback;
+        }
+        // SAFETY: `self.device` is non-null and kept alive by `self`.
+        let dev = unsafe { &*self.device };
+        let Some(metal) = dev.mtl.as_ref() else {
+            return fallback;
+        };
+        let compiled = recipe.icb_pso.get_or_init(|| {
+            let mut info = recipe.info;
+            info.support_indirect_command_buffers = 1;
+            let mut err_handle = 0u64;
+            // SAFETY: `metal` is a live `MTLDevice`; `recipe.cs_func` retains the compute
+            // function referenced by `info`; `err_handle` is a stack out-pointer.
+            let pso_handle = unsafe {
+                create_compute_pipeline_state_with_hint(
+                    metal.handle(),
+                    &raw const info,
+                    self.threadgroup_size,
+                    &raw mut err_handle,
+                )
+            };
+            // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
+            let err_obj = unsafe { Obj::adopt(err_handle) };
+            // SAFETY: `pso_handle` is 0 or a newly retained `MTLComputePipelineState` handle.
+            let pso = unsafe { Obj::adopt(pso_handle) };
+            if pso.is_none() {
+                let msg = err_obj
+                    .as_ref()
+                    .map_or_else(String::new, library::description);
+                crate::err!("Failed to create ICB compute PSO: {msg}");
+            }
+            pso
+        });
+        compiled.as_ref().map_or(fallback, Obj::handle)
+    }
 }
 
 impl ComRefCounted for Compute {
@@ -190,10 +252,74 @@ pub unsafe fn hash_compute_desc(desc: *const c_void) -> u64 {
     hasher.finish() | 1
 }
 
+pub(super) fn max_threads_hint(threadgroup_size: WMTSize, enabled: bool) -> u32 {
+    if !enabled {
+        return 0;
+    }
+    let total = threadgroup_size
+        .width
+        .saturating_mul(threadgroup_size.height)
+        .saturating_mul(threadgroup_size.depth);
+    if (1..=1024).contains(&total) {
+        u32::try_from(total).unwrap_or(0)
+    } else {
+        0
+    }
+}
+
+/// # Safety
+///
+/// `device` must be a live `MTLDevice`, `info` must point to a valid `WMTComputePipelineInfo`,
+/// and `err_out` must point to writable `u64` storage.
+unsafe fn create_compute_pipeline_state_with_hint(
+    device: u64,
+    info: *const WMTComputePipelineInfo,
+    threadgroup_size: WMTSize,
+    err_out: *mut u64,
+) -> u64 {
+    let hint = max_threads_hint(
+        threadgroup_size,
+        settings().enabled(Flags::MAX_THREADS_HINT),
+    );
+    #[cfg(not(windows))]
+    if hint != 0 {
+        // SAFETY: Caller contract guarantees `device`, `info`, and `err_out` are valid.
+        return unsafe { wmt_native_new_compute_pipeline_state(device, info, hint, err_out) };
+    }
+    let _ = hint;
+    // SAFETY: Caller contract guarantees `device`, `info`, and `err_out` are valid.
+    unsafe { MTLDevice_newComputePipelineState(device, info, err_out) }
+}
+
+pub(super) const fn compute_pipeline_info(
+    compute_function: u64,
+    threadgroup_size: WMTSize,
+) -> WMTComputePipelineInfo {
+    let total_tg = threadgroup_size
+        .width
+        .saturating_mul(threadgroup_size.height)
+        .saturating_mul(threadgroup_size.depth);
+    WMTComputePipelineInfo {
+        compute_function,
+        binary_archives_for_lookup: MemPtr::NULL,
+        binary_archive_for_serialization: 0,
+        num_binary_archives_for_lookup: 0,
+        fail_on_binary_archive_miss: 0,
+        support_indirect_command_buffers: 0,
+        tgsize_is_multiple_of_sgwidth: if total_tg != 0 && total_tg.is_multiple_of(32) {
+            1
+        } else {
+            0
+        },
+        immutable_buffers: (1 << SM50_BINDING_INDEX_ROOT_ARGUMENTS)
+            | (1 << SM50_BINDING_INDEX_STATIC_SAMPLERS),
+    }
+}
+
 unsafe fn initialize_compute(
     dev: &Device,
     desc: &ComputePipelineStateDesc,
-) -> Result<(Obj, WMTSize, Sha1Digest), Hresult> {
+) -> Result<(Obj, WMTSize, Sha1Digest, Arc<ComputeIcbRecipe>), Hresult> {
     if desc.cs.shader_bytecode.is_null() || desc.cs.bytecode_length == 0 {
         return Err(E_INVALIDARG);
     }
@@ -276,25 +402,16 @@ unsafe fn initialize_compute(
     }?;
     let digest_cs = *cs_mut.digest();
 
-    let total_tg = threadgroup_size
-        .width
-        .saturating_mul(threadgroup_size.height)
-        .saturating_mul(threadgroup_size.depth);
-    let info = WMTComputePipelineInfo {
-        compute_function: cs_func.handle(),
-        binary_archives_for_lookup: MemPtr::NULL,
-        binary_archive_for_serialization: 0,
-        num_binary_archives_for_lookup: 0,
-        fail_on_binary_archive_miss: 0,
-        support_indirect_command_buffers: 1,
-        tgsize_is_multiple_of_sgwidth: u8::from(total_tg != 0 && total_tg.is_multiple_of(32)),
-        immutable_buffers: (1 << SM50_BINDING_INDEX_ROOT_ARGUMENTS)
-            | (1 << SM50_BINDING_INDEX_STATIC_SAMPLERS),
-    };
+    let info = compute_pipeline_info(cs_func.handle(), threadgroup_size);
     let mut err_handle = 0u64;
     // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
     let pso_handle = unsafe {
-        MTLDevice_newComputePipelineState(metal.handle(), &raw const info, &raw mut err_handle)
+        create_compute_pipeline_state_with_hint(
+            metal.handle(),
+            &raw const info,
+            threadgroup_size,
+            &raw mut err_handle,
+        )
     };
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
@@ -306,7 +423,12 @@ unsafe fn initialize_compute(
         crate::err!("Failed to create compute PSO: {msg}");
         return Err(E_FAIL);
     };
-    Ok((pso, threadgroup_size, digest_cs))
+    let icb_recipe = Arc::new(ComputeIcbRecipe {
+        info,
+        cs_func,
+        icb_pso: OnceLock::new(),
+    });
+    Ok((pso, threadgroup_size, digest_cs, icb_recipe))
 }
 
 /// `ID3D12Device::CreateComputePipelineState` (`d3d12_device.cpp:638`,
@@ -318,6 +440,7 @@ pub struct CachedComputePso {
     pub pso: Obj,
     pub threadgroup_size: WMTSize,
     pub digest: Sha1Digest,
+    pub icb_recipe: Option<Arc<ComputeIcbRecipe>>,
 }
 
 /// # Safety
@@ -347,30 +470,38 @@ pub unsafe fn create_compute_pipeline_state(
         cache.get(&desc_hash).map(|cached| {
             // SAFETY: the cached `Obj` holds a live Metal pipeline.
             let pso = unsafe { Obj::retain(cached.pso.handle()) };
-            (pso, cached.threadgroup_size, cached.digest)
+            (
+                pso,
+                cached.threadgroup_size,
+                cached.digest,
+                cached.icb_recipe.clone(),
+            )
         })
     };
-    let (mtl_pso, threadgroup_size, digest_cs) = if let Some((Some(pso), tg, digest)) = cached {
-        (pso, tg, digest)
-    } else {
-        // SAFETY: `dev` and `d` are valid.
-        let (pso, tg, digest) = match unsafe { initialize_compute(dev, d) } {
-            Ok(res) => res,
-            Err(hr) => return hr,
+    let (mtl_pso, threadgroup_size, digest_cs, icb_recipe) =
+        if let Some((Some(pso), tg, digest, icb_recipe)) = cached {
+            (pso, tg, digest, icb_recipe)
+        } else {
+            // SAFETY: `dev` and `d` are valid.
+            let (pso, tg, digest, icb_recipe) = match unsafe { initialize_compute(dev, d) } {
+                Ok(res) => res,
+                Err(hr) => return hr,
+            };
+            let icb_recipe = Some(icb_recipe);
+            // SAFETY: `pso` is live; the cache takes a reference of its own.
+            if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
+                lock(&dev.compute_psos).insert(
+                    desc_hash,
+                    CachedComputePso {
+                        pso: cached_pso,
+                        threadgroup_size: tg,
+                        digest,
+                        icb_recipe: icb_recipe.clone(),
+                    },
+                );
+            }
+            (pso, tg, digest, icb_recipe)
         };
-        // SAFETY: `pso` is live; the cache takes a reference of its own.
-        if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
-            lock(&dev.compute_psos).insert(
-                desc_hash,
-                CachedComputePso {
-                    pso: cached_pso,
-                    threadgroup_size: tg,
-                    digest,
-                },
-            );
-        }
-        (pso, tg, digest)
-    };
     if recording_on() {
         // SAFETY: `d.root_signature` is null or a valid `ID3D12RootSignature`.
         let root_rec = unsafe { root_blob(d.root_signature) };
@@ -390,6 +521,7 @@ pub unsafe fn create_compute_pipeline_state(
         desc_hash,
         pso: Some(mtl_pso),
         threadgroup_size,
+        icb_recipe,
     }));
     // SAFETY: `raw` is a freshly allocated `Compute` with 1 initial public ref.
     let hr = unsafe { (VTBL.query_interface)(raw.cast::<c_void>(), riid, pso) };

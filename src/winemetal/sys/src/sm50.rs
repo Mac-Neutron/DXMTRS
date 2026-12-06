@@ -16,7 +16,7 @@ use core::{
 mod abi;
 
 /// Cache-key translator format version (`AIRCONV_VERSION` in `airconv_public.h`).
-pub const AIRCONV_VERSION: u32 = 26;
+pub const AIRCONV_VERSION: u32 = 27;
 
 /// Buffer length for the emulated 64-bit atomic lock array (`ATOMIC64_LOCKS`).
 pub const ATOMIC64_LOCKS: u32 = 1 << 16;

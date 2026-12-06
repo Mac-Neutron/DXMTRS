@@ -557,10 +557,15 @@ extern "system" fn adapter_set_video_memory_reservation(
     S_OK
 }
 
-/// Slot 16: a cookie of 0; a null cookie is `E_INVALIDARG` (the C++ writes through it).
-const extern "system" fn adapter_register_video_memory_budget_change_notification_event(
+#[cfg(windows)]
+unsafe extern "system" {
+    fn SetEvent(event: *mut c_void) -> i32;
+}
+
+/// Slot 16: a cookie of 0 and signals `event` when non-null; a null cookie is `E_INVALIDARG`.
+extern "system" fn adapter_register_video_memory_budget_change_notification_event(
     _this: *mut c_void,
-    _event: *mut c_void,
+    event: *mut c_void,
     cookie: *mut u32,
 ) -> Hresult {
     if cookie.is_null() {
@@ -568,6 +573,18 @@ const extern "system" fn adapter_register_video_memory_budget_change_notificatio
     }
     // SAFETY: the application's cookie slot, non-null; the write assumes no alignment.
     unsafe { cookie.write_unaligned(0) };
+    if !event.is_null() {
+        #[cfg(windows)]
+        // SAFETY: `event` is a caller-supplied non-null Win32 event handle.
+        unsafe {
+            SetEvent(event);
+        }
+        #[cfg(not(windows))]
+        // SAFETY: `event` is a caller-supplied non-null native Win32 event handle.
+        unsafe {
+            ffi::wmt_native_set_event(event);
+        }
+    }
     S_OK
 }
 

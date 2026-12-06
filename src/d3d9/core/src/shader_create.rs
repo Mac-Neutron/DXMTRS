@@ -7,8 +7,9 @@ use mtld3d_shared::shader_create::{ShaderInputSemantic, ShaderStage, ShaderUsage
 
 use crate::{
     dxso::{
-        Declaration, DxsoError, DxsoProgram, LinkInputs, RegKind, SemanticSet, ShaderType,
-        color_out_mask, declared_ps_samplers, link_inputs, parse,
+        ConstRegisterViolation, Declaration, DxsoError, DxsoProgram, LinkInputs, RegKind,
+        SemanticSet, ShaderType, color_out_mask, constant_register_violation, declared_ps_samplers,
+        link_inputs, parse,
     },
     ids::ProgramId,
 };
@@ -29,7 +30,23 @@ pub enum ShaderCreateError {
     Parse(DxsoError),
     WrongStage,
     InvalidPixelInput,
-    ConstantRegisterLimit,
+    /// A constant register past the shader model's file, in the program `id` names.
+    ConstantRegisterLimit {
+        id: ProgramId,
+        violation: ConstRegisterViolation,
+    },
+}
+
+/// File name `debug.bytecodeDumpDir` gives a program: `vs_<id>.dxso` or `ps_<id>.dxso`.
+///
+/// The id is the program's `ProgramId` in lower-case hex, so a log line that
+/// names the file names the dump of the same token stream.
+#[must_use]
+pub fn dump_file_name(stage: &ShaderStage, id: ProgramId) -> String {
+    format!(
+        "{}_{id:x}.dxso",
+        crate::dxso::shader_type_prefix(shader_type(stage))
+    )
 }
 
 /// Parse once, validate the requested stage, and extract synchronous API metadata.
@@ -47,18 +64,18 @@ pub fn parse_shader(
     tokens: &[u32],
 ) -> Result<ParsedShader, ShaderCreateError> {
     let program = parse(tokens).map_err(ShaderCreateError::Parse)?;
-    let expected = match stage {
-        ShaderStage::Vertex => ShaderType::Vertex,
-        ShaderStage::Pixel => ShaderType::Pixel,
-    };
+    let expected = shader_type(stage);
     if program.shader_type != expected {
         return Err(ShaderCreateError::WrongStage);
     }
     if expected == ShaderType::Pixel && program.has_invalid_pixel_input_decl() {
         return Err(ShaderCreateError::InvalidPixelInput);
     }
-    if program.violates_constant_register_limits() {
-        return Err(ShaderCreateError::ConstantRegisterLimit);
+    if let Some(violation) = constant_register_violation(&program) {
+        return Err(ShaderCreateError::ConstantRegisterLimit {
+            id: ProgramId::from_tokens(tokens),
+            violation,
+        });
     }
     let max_const_used = program.max_const_reg().map_or(0, |m| u32::from(m) + 1);
     let mut usage = ShaderUsage::empty();
@@ -111,6 +128,14 @@ pub fn parse_shader(
         color_out_mask,
         input_semantics,
     })
+}
+
+/// The DXSO shader type a creation stage accepts.
+const fn shader_type(stage: &ShaderStage) -> ShaderType {
+    match stage {
+        ShaderStage::Vertex => ShaderType::Vertex,
+        ShaderStage::Pixel => ShaderType::Pixel,
+    }
 }
 
 /// What the core runtime's draws need of a program, derived once at creation.

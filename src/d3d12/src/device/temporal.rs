@@ -10,7 +10,7 @@ use dxmt_core::{
     },
     presenter::framegen::TemporalScaler,
     resource::{Texture, TextureAllocationFlags},
-    settings::{Compression, settings},
+    settings::{Compression, Flags, settings},
 };
 use dxmt_util::{
     com::ComObject,
@@ -68,6 +68,7 @@ pub enum Scratch {
     Depth,
     Motion,
     Output,
+    Reactive,
 }
 
 /// Which extra input scratch slot a denoised temporal upscale needs (`DLSSD`).
@@ -155,6 +156,7 @@ pub struct TemporalScalerObject {
     pub depth_scratch: Mutex<Option<Arc<Texture>>>,
     pub motion_scratch: Mutex<Option<Arc<Texture>>>,
     pub output_scratch: Mutex<Option<Arc<Texture>>>,
+    pub reactive_scratch: Mutex<Option<Arc<Texture>>>,
     pub denoised_scratches: [Mutex<Option<Arc<Texture>>>; 8],
 }
 
@@ -242,6 +244,7 @@ impl TemporalScalerObject {
             Scratch::Depth => (&self.depth_scratch, self.info.depth_format),
             Scratch::Motion => (&self.motion_scratch, self.info.motion_format),
             Scratch::Output => (&self.output_scratch, self.info.output_format),
+            Scratch::Reactive => (&self.reactive_scratch, self.info.reactive_mask_format),
         };
         let is_output = which == Scratch::Output;
         Some(get_or_create_scratch(
@@ -364,17 +367,27 @@ pub unsafe fn get_temporal_scaler_scale_range(
     S_OK
 }
 
-fn depth_pixel_format(dxgi_format: u32) -> u32 {
+/// Resolves `(primary, fallback)` Metal pixel formats for a scaler depth texture.
+#[must_use]
+pub fn preferred_depth_pixel_format(dxgi_format: u32, upscale_fast: bool) -> (u32, Option<u32>) {
     let (hr, depth_f) = query_dxgi(dxgi_format);
     if hr < 0 {
-        return WMT_PIXEL_FORMAT_INVALID;
+        return (WMT_PIXEL_FORMAT_INVALID, None);
     }
     match depth_f.pixel_format {
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 if upscale_fast => (
+            WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
+            Some(WMT_PIXEL_FORMAT_DEPTH32_FLOAT),
+        ),
+        WMT_PIXEL_FORMAT_R32_FLOAT if upscale_fast => (
+            WMT_PIXEL_FORMAT_R32_FLOAT,
+            Some(WMT_PIXEL_FORMAT_DEPTH32_FLOAT),
+        ),
         WMT_PIXEL_FORMAT_DEPTH32_FLOAT
         | WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
         | WMT_PIXEL_FORMAT_R32_FLOAT
-        | WMT_PIXEL_FORMAT_R32_UINT => WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
-        _ => WMT_PIXEL_FORMAT_INVALID,
+        | WMT_PIXEL_FORMAT_R32_UINT => (WMT_PIXEL_FORMAT_DEPTH32_FLOAT, None),
+        _ => (WMT_PIXEL_FORMAT_INVALID, None),
     }
 }
 
@@ -557,7 +570,8 @@ pub unsafe fn create_temporal_scaler(
         return E_INVALIDARG;
     }
 
-    let depth = depth_pixel_format(d.depth_format);
+    let (depth, depth_fallback) =
+        preferred_depth_pixel_format(d.depth_format, settings().enabled(Flags::UPSCALE_FAST));
     let motion = motion_pixel_format(d.motion_format);
 
     let color_format = colour_pixel_format(typed_dxgi_format(d.color_format));
@@ -578,7 +592,7 @@ pub unsafe fn create_temporal_scaler(
         return E_INVALIDARG;
     }
 
-    let info = WMTFXTemporalScalerInfo {
+    let mut info = WMTFXTemporalScalerInfo {
         color_format,
         output_format,
         depth_format: depth,
@@ -590,7 +604,10 @@ pub unsafe fn create_temporal_scaler(
         input_content_min_scale: min,
         input_content_max_scale: max,
         auto_exposure: u8::from(d.auto_exposure != 0),
-        input_content_properties_enabled: 1,
+        input_content_properties_enabled: u8::from(
+            !(d.input_content_min_scale > 0.0
+                && d.input_content_min_scale.to_bits() == d.input_content_max_scale.to_bits()),
+        ),
         requires_synchronous_initialization: 0,
         reactive_mask_enabled,
         reactive_mask_format,
@@ -598,7 +615,12 @@ pub unsafe fn create_temporal_scaler(
         jittered_motion_vectors: u8::from(d.jittered_motion_vectors != 0),
     };
 
-    let Some(fx) = acquire_temporal_scaler(dev, &info) else {
+    let fx = acquire_temporal_scaler(dev, &info).or_else(|| {
+        let fb = depth_fallback?;
+        info.depth_format = fb;
+        acquire_temporal_scaler(dev, &info)
+    });
+    let Some(fx) = fx else {
         crate::err!(
             "CreateTemporalScaler: MetalFX made no upscaler for {}x{} to {}x{}",
             d.input_width,
@@ -627,6 +649,7 @@ pub unsafe fn create_temporal_scaler(
         depth_scratch: Mutex::new(None),
         motion_scratch: Mutex::new(None),
         output_scratch: Mutex::new(None),
+        reactive_scratch: Mutex::new(None),
         denoised_scratches: Default::default(),
     });
     // SAFETY: `scaler` was validated non-null above.
@@ -740,7 +763,8 @@ pub unsafe fn create_temporal_denoised_scaler(
 
     let color_format = colour_pixel_format(typed_dxgi_format(d.color_format));
     let output_format = colour_pixel_format(typed_dxgi_format(d.output_format));
-    let depth_format = depth_pixel_format(d.depth_format);
+    let (depth_format, depth_fallback) =
+        preferred_depth_pixel_format(d.depth_format, settings().enabled(Flags::UPSCALE_FAST));
     let motion_format = motion_pixel_format(d.motion_format);
     let diffuse_albedo_format = colour_pixel_format(typed_dxgi_format(d.diffuse_albedo_format));
     let specular_albedo_format = colour_pixel_format(typed_dxgi_format(d.specular_albedo_format));
@@ -789,7 +813,7 @@ pub unsafe fn create_temporal_denoised_scaler(
         return E_INVALIDARG;
     };
 
-    let info = WMTFXTemporalDenoisedScalerInfo {
+    let mut info = WMTFXTemporalDenoisedScalerInfo {
         color_format,
         depth_format,
         motion_format,
@@ -815,7 +839,12 @@ pub unsafe fn create_temporal_denoised_scaler(
         pad: [0; 2],
     };
 
-    let Some(fx) = acquire_temporal_denoised_scaler(dev, &info) else {
+    let fx = acquire_temporal_denoised_scaler(dev, &info).or_else(|| {
+        let fb = depth_fallback?;
+        info.depth_format = fb;
+        acquire_temporal_denoised_scaler(dev, &info)
+    });
+    let Some(fx) = fx else {
         crate::err!(
             "CreateTemporalDenoisedScaler: MetalFX made no denoised upscaler for {}x{} to {}x{}",
             d.input_width,
@@ -865,6 +894,7 @@ pub unsafe fn create_temporal_denoised_scaler(
         depth_scratch: Mutex::new(None),
         motion_scratch: Mutex::new(None),
         output_scratch: Mutex::new(None),
+        reactive_scratch: Mutex::new(None),
         denoised_scratches: Default::default(),
     });
     // SAFETY: `scaler` was validated non-null above.

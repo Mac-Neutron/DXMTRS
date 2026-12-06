@@ -3,17 +3,21 @@
 use core::{ffi::c_void, ptr, slice};
 use std::sync::Arc;
 
+use dxmt_core::settings::{Flags, settings};
+use winemetal_wire::{WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES};
+
 use crate::{
     abi::{
         barrier::{
             BarrierGroup, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
-            D3D12_BARRIER_TYPE_TEXTURE, D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
-            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY, D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
-            D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, D3D12_RESOURCE_BARRIER_TYPE_UAV,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
-            D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_DEPTH_READ,
-            D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_INDEX_BUFFER,
-            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_BARRIER_TYPE_TEXTURE, D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_DEPTH_READ, D3D12_RESOURCE_STATE_DEPTH_WRITE,
+            D3D12_RESOURCE_STATE_INDEX_BUFFER, D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
             D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
@@ -21,7 +25,11 @@ use crate::{
         },
         resource::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
     },
-    encoder::BarrierOpacity,
+    allocator::Allocator,
+    encoder::{
+        AliasingBarrier, BarrierEvent, BarrierEventKind, BarrierOpacity, EncoderData, EncoderType,
+        PlacedRange,
+    },
     list::List,
     resource::Resource,
 };
@@ -47,6 +55,46 @@ const fn write_ends(state: u32) -> bool {
         || state == D3D12_RESOURCE_STATE_RESOLVE_DEST
 }
 
+const COMPUTE_RELEVANT_STATES: u32 = D3D12_RESOURCE_STATE_UNORDERED_ACCESS
+    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
+    | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT
+    | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER;
+
+const fn state_needs_compute_barrier(before: u32, after: u32) -> bool {
+    before == D3D12_RESOURCE_STATE_COMMON
+        || after == D3D12_RESOURCE_STATE_COMMON
+        || ((before | after) & COMPUTE_RELEVANT_STATES) != 0
+}
+
+/// Returns the Metal compute barrier scope bitmask for `raw` (`Resource` or null).
+///
+/// # Safety
+///
+/// If non-null, `raw` must point to a valid [`Resource`].
+unsafe fn resource_compute_scope(raw: *const c_void) -> u8 {
+    if raw.is_null() {
+        return WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
+    }
+    // SAFETY: `raw` is non-null and points to a valid `Resource`.
+    let r = unsafe { &*raw.cast::<Resource>() };
+    r.buffer.as_ref().map_or_else(
+        || {
+            if r.texture.is_some() {
+                WMT_BARRIER_SCOPE_TEXTURES
+            } else {
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES
+            }
+        },
+        |buf| {
+            if buf.has_texel_views() {
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES
+            } else {
+                WMT_BARRIER_SCOPE_BUFFERS
+            }
+        },
+    )
+}
+
 /// `ResourceKey` (`d3d12_command_list.cpp:138-146`).
 ///
 /// # Safety
@@ -65,6 +113,43 @@ unsafe fn resource_key(raw: *const c_void) -> *const c_void {
         return Arc::as_ptr(buf).cast::<c_void>();
     }
     ptr::null()
+}
+
+/// Returns `true` when `alloc` has already recorded at least one non-null, non-timestamp encoder.
+fn has_real_encoder_recorded(alloc: &Allocator) -> bool {
+    let is_real = |enc: *mut EncoderData| -> bool {
+        if enc.is_null() {
+            return false;
+        }
+        // SAFETY: `enc` is a live `EncoderData` node on `alloc`.
+        let e = unsafe { &*enc };
+        e.kind != EncoderType::Null && !(e.kind == EncoderType::Blit && e.timestamp_only)
+    };
+    if is_real(alloc.encoder_current) {
+        return true;
+    }
+    let mut cur = alloc.encoder_first;
+    while !cur.is_null() {
+        if is_real(cur) {
+            return true;
+        }
+        // SAFETY: `cur` is a live `EncoderData` node on `alloc`.
+        cur = unsafe { (*cur).next };
+    }
+    false
+}
+
+/// Placed-heap byte range of `raw` (`PlacedRange::EMPTY` for null or committed resources).
+///
+/// # Safety
+///
+/// If non-null, `raw` must point to a valid [`Resource`].
+const unsafe fn resource_placed_range(raw: *const c_void) -> PlacedRange {
+    if raw.is_null() {
+        return PlacedRange::EMPTY;
+    }
+    // SAFETY: `raw` is non-null and points to a valid `Resource`.
+    unsafe { &*raw.cast::<Resource>() }.placed_range()
 }
 
 /// `ID3D12GraphicsCommandList::ResourceBarrier` (`d3d12_command_list.cpp:1352`).
@@ -87,12 +172,33 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         unsafe { slice::from_raw_parts(barriers.cast::<ResourceBarrier>(), num_barriers as usize) }
     };
 
+    let precise = settings().enabled(Flags::BARRIER_PRECISE);
     let mut join = false;
     let mut opaque: Option<BarrierOpacity> = None;
+    let mut compute_scope: u8 = 0;
     list.barrier_scratch.clear();
+    let open_compute = if precise && !list.allocator.is_null() {
+        // SAFETY: `list.allocator` is a valid `Allocator` while recording.
+        let alloc = unsafe { &*list.allocator };
+        if !alloc.encoder_current.is_null()
+            // SAFETY: `alloc.encoder_current` is a live `EncoderData` node on `alloc`.
+            && unsafe { (*alloc.encoder_current).kind } == EncoderType::Compute
+        {
+            // SAFETY: `alloc.encoder_current` remains live for the read-only loop below.
+            Some(unsafe { &*alloc.encoder_current })
+        } else {
+            None
+        }
+    } else {
+        None
+    };
 
     for b in slice {
-        if join && opaque.is_some_and(|o| o >= BarrierOpacity::ALWAYS) {
+        if join
+            && opaque.is_some_and(|o| o >= BarrierOpacity::ALWAYS)
+            && (!precise
+                || compute_scope == (WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES))
+        {
             break;
         }
         if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) != 0 {
@@ -118,14 +224,47 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         };
         if key.is_null() || (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0 || simultaneous {
             join = true;
-            let activates = b.r#type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && {
+            if precise {
+                compute_scope |= match b.r#type {
+                    D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
+                        // SAFETY: `b.r#type == TRANSITION` selects `transition`.
+                        let tr = unsafe { &*b.barrier.transition };
+                        if state_needs_compute_barrier(tr.state_before, tr.state_after) {
+                            // SAFETY: `tr.resource` is null or a valid `Resource`.
+                            unsafe { resource_compute_scope(tr.resource.cast_const()) }
+                        } else {
+                            0
+                        }
+                    }
+                    D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                        // SAFETY: `b.r#type == UAV` selects `uav`.
+                        let uav = unsafe { &*b.barrier.uav };
+                        // SAFETY: `uav.resource` is null or a valid `Resource`.
+                        unsafe { resource_compute_scope(uav.resource.cast_const()) }
+                    }
+                    _ => {
+                        // SAFETY: `b.r#type == ALIASING` selects `aliasing`.
+                        let al = unsafe { &*b.barrier.aliasing };
+                        // SAFETY: `al.resource_before` is null or a valid `Resource`.
+                        let scope_before =
+                            unsafe { resource_compute_scope(al.resource_before.cast_const()) };
+                        // SAFETY: `al.resource_after` is null or a valid `Resource`.
+                        let scope_after =
+                            unsafe { resource_compute_scope(al.resource_after.cast_const()) };
+                        scope_before | scope_after
+                    }
+                };
+            } else {
+                compute_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
+            }
+            let aliasing_with_after = b.r#type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING && {
                 // SAFETY: `b.r#type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING` selects `aliasing`.
                 let al = unsafe { &*b.barrier.aliasing };
                 !al.resource_after.is_null()
             };
             let why = if b.r#type == D3D12_RESOURCE_BARRIER_TYPE_UAV {
                 BarrierOpacity::UavBarrier
-            } else if activates {
+            } else if aliasing_with_after {
                 BarrierOpacity::Aliasing
             } else if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0 {
                 BarrierOpacity::SplitEnd
@@ -144,15 +283,35 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         if read_only(before) && read_only(after) {
             continue;
         }
+        if !precise {
+            compute_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
+        } else if state_needs_compute_barrier(before, after) {
+            let written_in_compute = open_compute.is_none_or(|enc| {
+                (before & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0
+                    || before == D3D12_RESOURCE_STATE_COMMON
+                    || enc.writes_unknown
+                    || enc.writes[..usize::from(enc.write_count)].contains(&key)
+            });
+            if written_in_compute {
+                // SAFETY: `tr.resource` is a non-null `Resource`.
+                compute_scope |= unsafe { resource_compute_scope(tr.resource.cast_const()) };
+            }
+        }
         if ((before | after) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0 {
             opaque = Some(opaque.map_or(BarrierOpacity::UavState, |prev| {
                 prev.max(BarrierOpacity::UavState)
             }));
         }
-        if before == D3D12_RESOURCE_STATE_COMMON || after == D3D12_RESOURCE_STATE_COMMON {
+        if (before == D3D12_RESOURCE_STATE_COMMON || after == D3D12_RESOURCE_STATE_COMMON)
+            && !precise
+        {
             opaque = Some(opaque.map_or(BarrierOpacity::Common, |prev| {
                 prev.max(BarrierOpacity::Common)
             }));
+        }
+        if write_ends(before) && after == D3D12_RESOURCE_STATE_COMMON && precise {
+            list.barrier_scratch.push(key);
+            continue;
         }
         if !write_ends(before) || after == D3D12_RESOURCE_STATE_COMMON {
             join = true;
@@ -168,11 +327,18 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         // SAFETY: `list.allocator` is a valid `Allocator` while recording.
         let alloc = unsafe { &mut *list.allocator };
         alloc.barrier(join, &list.barrier_scratch);
+        if alloc.encoder_current.is_null() {
+            list.inside_render_pass = false;
+        }
+        if compute_scope != 0 && settings().enabled(Flags::CONCURRENT_COMPUTE) {
+            alloc.compute_memory_barrier(compute_scope);
+        }
         alloc.barrier_calls()
     };
     if let Some(why) = opaque {
         list.submission.barrier_opaque.push((call, why));
     }
+    let mut clear_discardable_render = false;
     for b in slice {
         match b.r#type {
             D3D12_RESOURCE_BARRIER_TYPE_TRANSITION => {
@@ -180,7 +346,58 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 let tr = unsafe { &*b.barrier.transition };
                 // SAFETY: `tr.resource` is null or a valid `Resource`.
                 let key = unsafe { resource_key(tr.resource.cast_const()) };
+                let split_flags =
+                    D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
+                let is_split = (b.flags & split_flags) != 0;
+                let simultaneous = if key.is_null() || is_split {
+                    false
+                } else {
+                    // SAFETY: `key` is non-null, so `tr.resource` is a non-null `Resource`.
+                    let res = unsafe { &*tr.resource.cast::<Resource>() };
+                    (res.desc_scoped().flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0
+                };
                 list.submission.barrier_names.push((call, key));
+                if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) == 0 {
+                    if tr.state_after == D3D12_RESOURCE_STATE_COMMON
+                        || (tr.state_after
+                            & (READ_ONLY_STATES | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                            != 0
+                    {
+                        clear_discardable_render = true;
+                    }
+                    list.submission.barrier_transitions.push((
+                        call,
+                        key,
+                        tr.state_before,
+                        tr.state_after,
+                    ));
+                    let end_only = (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0;
+                    let kind = if end_only {
+                        BarrierEventKind::Opaque {
+                            opacity: BarrierOpacity::SplitEnd,
+                        }
+                    } else if key.is_null() {
+                        BarrierEventKind::Opaque {
+                            opacity: BarrierOpacity::Unknown,
+                        }
+                    } else if simultaneous {
+                        BarrierEventKind::Opaque {
+                            opacity: BarrierOpacity::Simultaneous,
+                        }
+                    } else {
+                        BarrierEventKind::Transition {
+                            key,
+                            before: tr.state_before,
+                            after: tr.state_after,
+                            all_subresources: tr.subresource
+                                == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                        }
+                    };
+                    list.submission.barrier_events.push(BarrierEvent {
+                        barrier_id: call,
+                        kind,
+                    });
+                }
                 if key.is_null() {
                     list.discarded_resources.clear();
                 } else {
@@ -188,14 +405,26 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 }
             }
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
+                clear_discardable_render = true;
                 // SAFETY: `b.r#type == D3D12_RESOURCE_BARRIER_TYPE_UAV` selects `uav`.
                 let uav = unsafe { &*b.barrier.uav };
                 // SAFETY: `uav.resource` is null or a valid `Resource`.
                 let key = unsafe { resource_key(uav.resource.cast_const()) };
-                list.submission.barrier_names.push((call, key));
-                list.discarded_resources.clear();
+                if !key.is_null() {
+                    list.submission.barrier_names.push((call, key));
+                }
+                list.submission.barrier_events.push(BarrierEvent {
+                    barrier_id: call,
+                    kind: BarrierEventKind::Uav { key },
+                });
+                if key.is_null() {
+                    list.discarded_resources.clear();
+                } else {
+                    list.discarded_resources.retain(|d| d.tex_ptr != key);
+                }
             }
             _ => {
+                clear_discardable_render = true;
                 // SAFETY: `b.r#type == D3D12_RESOURCE_BARRIER_TYPE_ALIASING` selects `aliasing`.
                 let al = unsafe { &*b.barrier.aliasing };
                 let before_key = if al.resource_before.is_null() {
@@ -210,10 +439,63 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                     // SAFETY: `al.resource_after` is a non-null `Resource`.
                     unsafe { resource_key(al.resource_after.cast_const()) }
                 };
-                list.submission.barrier_names.push((call, before_key));
-                list.submission.barrier_names.push((call, after_key));
-                list.discarded_resources.clear();
+                // SAFETY: `al.resource_before` and `al.resource_after` are null or valid `Resource`s.
+                let before_range =
+                    unsafe { resource_placed_range(al.resource_before.cast_const()) };
+                // SAFETY: `al.resource_after` is null or a valid `Resource`.
+                let after_range = unsafe { resource_placed_range(al.resource_after.cast_const()) };
+
+                if before_key.is_null() || after_key.is_null() {
+                    list.discarded_resources.clear();
+                } else {
+                    list.discarded_resources
+                        .retain(|d| d.tex_ptr != before_key && d.tex_ptr != after_key);
+                }
+
+                if before_key.is_null() && after_key.is_null() {
+                    list.submission.barrier_names.push((call, ptr::null()));
+                    list.submission.barrier_events.push(BarrierEvent {
+                        barrier_id: call,
+                        kind: BarrierEventKind::Opaque {
+                            opacity: BarrierOpacity::Unknown,
+                        },
+                    });
+                } else {
+                    list.submission.barrier_aliasing.push(AliasingBarrier {
+                        call,
+                        before: before_key,
+                        after: after_key,
+                        before_range,
+                        after_range,
+                    });
+                    let opacity = if after_key.is_null() {
+                        BarrierOpacity::Unknown
+                    } else {
+                        BarrierOpacity::Aliasing
+                    };
+                    list.submission.barrier_events.push(BarrierEvent {
+                        barrier_id: call,
+                        kind: BarrierEventKind::Opaque { opacity },
+                    });
+                }
             }
+        }
+    }
+    if clear_discardable_render {
+        let no_real_encoder = if list.allocator.is_null() {
+            list.submission.entry.is_null()
+        } else {
+            // SAFETY: `list.allocator` is a valid `Allocator` while recording.
+            let alloc = unsafe { &mut *list.allocator };
+            alloc.last_discardable_render = ptr::null_mut();
+            alloc.open_render_hazard = !alloc.encoder_current.is_null();
+            !has_real_encoder_recorded(alloc)
+        };
+        if no_real_encoder {
+            list.submission.had_boundary_hazard_barrier = true;
+            list.submission
+                .leading_hazard_before_first_pass
+                .get_or_insert(call);
         }
     }
     if !list.allocator.is_null() && list.discarded_resources.is_empty() {
@@ -304,9 +586,27 @@ pub unsafe fn barrier(this: *mut c_void, num_barrier_groups: u32, barrier_groups
             &mut legacy,
         );
     }
-    for b in &legacy {
-        // SAFETY: `this` is valid and `b` is a valid `ResourceBarrier`.
-        unsafe { resource_barrier(this, 1, (&raw const *b).cast()) };
+    if !legacy.is_empty() {
+        // SAFETY: `this` is valid and `legacy` holds `legacy.len()` contiguous `ResourceBarrier`
+        // entries.
+        unsafe {
+            resource_barrier(
+                this,
+                u32::try_from(legacy.len()).unwrap_or(u32::MAX),
+                legacy.as_ptr().cast(),
+            );
+        }
+    } else if !list.allocator.is_null() {
+        // SAFETY: `list.allocator` is a valid `Allocator` while recording.
+        let alloc = unsafe { &mut *list.allocator };
+        alloc.last_discardable_render = ptr::null_mut();
+        alloc.open_render_hazard = !alloc.encoder_current.is_null();
+        if !has_real_encoder_recorded(alloc) {
+            list.submission.had_boundary_hazard_barrier = true;
+            list.submission
+                .leading_hazard_before_first_pass
+                .get_or_insert_with(|| alloc.barrier_calls());
+        }
     }
     // SAFETY: `barrier_groups` points to `num_barrier_groups` contiguous `BarrierGroup` items.
     let groups = unsafe {

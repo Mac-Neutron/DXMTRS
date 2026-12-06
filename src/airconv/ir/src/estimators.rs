@@ -105,14 +105,17 @@ pub fn integer_factor(factor: f32, partition: u32) -> u32 {
 /// its end.
 #[must_use]
 pub fn max_potential_workload_count(max_tess_factor: u32, domain: u32) -> u32 {
-    let per_side = match domain {
-        tessellator::DOMAIN_TRI => 3.0,
-        tessellator::DOMAIN_QUAD => 4.0,
-        _ => return 0,
-    };
-    let quarters = (f64::from(max_tess_factor.wrapping_sub(1)) / 4.0).ceil();
-    // The values are integers below 2^53, so fused or not the sum is exact.
-    f64_to_u32(quarters.mul_add(per_side, f64::from(max_tess_factor & 1)))
+    match domain {
+        tessellator::DOMAIN_TRI => {
+            let quarters = (f64::from(max_tess_factor.wrapping_sub(1)) / 4.0).ceil();
+            // The values are integers below 2^53, so fused or not the sum is exact.
+            f64_to_u32(quarters.mul_add(3.0, f64::from(max_tess_factor & 1)))
+        }
+        tessellator::DOMAIN_QUAD => {
+            max_tess_factor.wrapping_add(u32::from((max_tess_factor & 1) == 0))
+        }
+        _ => 0,
+    }
 }
 
 /// `estimate_payload_size`: the bytes a threadgroup of `patch_per_group` patches needs.

@@ -23,6 +23,7 @@ use core::{
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use block2::RcBlock;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr};
 use objc2::{AnyThread, rc::Retained};
 use objc2_core_foundation::{
     CFRetained, CFRunLoop, CFRunLoopMode, CFRunLoopSource, CFRunLoopSourceContext, CFType,
@@ -48,6 +49,17 @@ impl Listener {
     /// Slot 108: a new listener, unstarted, owned by its handle and by its start.
     #[must_use]
     pub fn create() -> u64 {
+        let attr = DispatchQueueAttr::with_qos_class(
+            DispatchQueueAttr::SERIAL,
+            DispatchQoS::UserInteractive,
+            0,
+        );
+        let queue = DispatchQueue::new("dxmt.shared-event-listener", Some(&attr));
+        // SAFETY: `queue` is a serial `DispatchQueue` with `UserInteractive` QoS; Metal retains
+        // it for the listener's lifetime, and `queue` drops its `DispatchRetained` here.
+        let events = unsafe {
+            MTLSharedEventListener::initWithDispatchQueue(MTLSharedEventListener::alloc(), &queue)
+        };
         let listener = Box::new(Self {
             first_word: AtomicPtr::new(ptr::null_mut()),
             state: Mutex::new(State {
@@ -55,7 +67,7 @@ impl Listener {
                 owners: 2,
                 run_loop: None,
             }),
-            events: MTLSharedEventListener::init(MTLSharedEventListener::alloc()),
+            events,
         });
         Box::into_raw(listener).expose_provenance() as u64
     }
@@ -219,6 +231,12 @@ impl Owner {
                     spin_loop();
                 }
                 Phase::Running => {
+                    #[cfg(feature = "native")]
+                    {
+                        drop(state);
+                        set();
+                    }
+                    #[cfg(not(feature = "native"))]
                     if let Some(run_loop) = &state.run_loop {
                         perform(run_loop, &RcBlock::new(set));
                     }

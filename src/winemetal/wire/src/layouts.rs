@@ -7426,7 +7426,7 @@ const _: () = {
 compile_error!("winemetal-wire: no layout facts for this target");
 
 const _: () = {
-    assert!(crate::AIRCONV_VERSION == 26);
+    assert!(crate::AIRCONV_VERSION == 27);
     assert!(crate::encode_format_swizzle(crate::WMT_PIXEL_FORMAT_RGBA8_UNORM, crate::WMT_TEXTURE_SWIZZLE_ALPHA, crate::WMT_TEXTURE_SWIZZLE_ALPHA, crate::WMT_TEXTURE_SWIZZLE_ALPHA, crate::WMT_TEXTURE_SWIZZLE_ALPHA) == 6_848_582);
     assert!(crate::encode_format_swizzle(crate::WMT_PIXEL_FORMAT_RGBA8_UNORM, crate::WMT_TEXTURE_SWIZZLE_BLUE, crate::WMT_TEXTURE_SWIZZLE_BLUE, crate::WMT_TEXTURE_SWIZZLE_BLUE, crate::WMT_TEXTURE_SWIZZLE_BLUE) == 4_476_998);
     assert!(crate::encode_format_swizzle(crate::WMT_PIXEL_FORMAT_RGBA8_UNORM, crate::WMT_TEXTURE_SWIZZLE_GREEN, crate::WMT_TEXTURE_SWIZZLE_GREEN, crate::WMT_TEXTURE_SWIZZLE_GREEN, crate::WMT_TEXTURE_SWIZZLE_GREEN) == 2_277_446);

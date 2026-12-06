@@ -1,4 +1,7 @@
-use super::{name_of, not_implemented, table};
+use super::{
+    UNNAMED_IDS, d3d::REFLEX_IDS, name_of, not_implemented, nvapi_QueryInterface,
+    should_log_missing, table,
+};
 use crate::nv::{HDR_CAPABILITIES_VER3, HdrCapabilitiesV3, version};
 
 #[test]
@@ -37,4 +40,20 @@ fn an_unprovided_function_is_logged_by_name_or_id() {
         not_implemented(0x1234_5678),
         "nvapi: function id 305419896 not implemented"
     );
+}
+
+#[test]
+fn reflex_and_async_marker_query_interface_silently_guarded() {
+    assert!(UNNAMED_IDS.contains(&0x13c9_8f73));
+    assert!(nvapi_QueryInterface(0x13c9_8f73).is_null());
+
+    for &id in &REFLEX_IDS {
+        assert!(
+            !should_log_missing(id),
+            "suppressed Reflex ID 0x{id:08x} must not log not-implemented"
+        );
+        // On non-Windows host tests, `d3d::query` returns the function pointer.
+        assert!(!nvapi_QueryInterface(id).is_null());
+    }
+    assert!(should_log_missing(0xe364_0a56));
 }

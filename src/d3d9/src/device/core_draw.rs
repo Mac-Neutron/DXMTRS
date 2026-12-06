@@ -36,7 +36,9 @@ use mtld3d_core::{
         TEXTURE_LOD_SLOT, VertexLodTable, description_from_snapshot, key_from_snapshot, lod_table,
         sample_unfiltered, snapshot_from_state, srgb_texture_enabled, vertex_lod_table,
     },
-    shader_create::{CoreShaderMeta, ParsedShader, core_meta, parse_shader},
+    shader_create::{
+        CoreShaderMeta, ParsedShader, ShaderCreateError, core_meta, dump_file_name, parse_shader,
+    },
     streams::{is_instance_data, offset_shift, stream_step},
     vs_draw::clip_plane_count,
 };
@@ -91,13 +93,45 @@ pub fn create_core_shader(
     bytecode: &[u32],
     stage: &ShaderStage,
 ) -> Result<(ParsedShader, CoreShaderMeta, ShaderCode), i32> {
-    let parsed = parse_shader(stage, bytecode).map_err(|e| {
-        log::debug!(target: crate::LOG_TARGET, "d3d9 core: shader creation: {e:?}");
+    let parsed = parse_shader(stage, bytecode).map_err(|error| {
+        report_shader_creation_error(stage, &error);
         D3DERR_INVALIDCALL
     })?;
     let meta = core_meta(&parsed.program);
     let code = ShaderCode::intern(&mut dev.programs, bytecode);
     Ok((parsed, meta, code))
+}
+
+/// Logs the reason `parse_shader` rejected a shader at creation.
+fn report_shader_creation_error(stage: &ShaderStage, error: &ShaderCreateError) {
+    let operation = match stage {
+        ShaderStage::Vertex => "CreateVertexShader",
+        ShaderStage::Pixel => "CreatePixelShader",
+    };
+    match error {
+        ShaderCreateError::Parse(error) => {
+            log::warn!(target: crate::LOG_TARGET, "{operation} parse failed: {error:?}");
+        }
+        ShaderCreateError::WrongStage => {
+            mtld3d_shared::log_once_warn!(
+                target: crate::LOG_TARGET,
+                "reject {operation}: wrong shader stage -> INVALIDCALL"
+            );
+        }
+        ShaderCreateError::InvalidPixelInput => {
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "reject {operation}: POSITION0 on a pixel-shader input register -> INVALIDCALL"
+            );
+        }
+        ShaderCreateError::ConstantRegisterLimit { id, violation } => {
+            let dump = dump_file_name(stage, *id);
+            log::warn!(
+                target: crate::LOG_TARGET,
+                "reject {operation}: {violation} ({dump}) -> INVALIDCALL"
+            );
+        }
+    }
 }
 
 /// What a core draw binds.

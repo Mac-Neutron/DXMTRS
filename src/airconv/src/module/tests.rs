@@ -10,8 +10,8 @@ use airconv_ir::{
 };
 
 use super::{
-    Layout, MSAD, PIPELINE, SAMPLEPOS, TESSELLATION, initialize, link_helpers, optimize, parse,
-    passes,
+    Layout, MSAD, PIPELINE, PIPELINE_WAVE3, SAMPLEPOS, TESSELLATION, initialize, link_helpers,
+    optimize, parse, passes, wave3_opt_enabled,
 };
 use crate::{
     api::Error,
@@ -709,4 +709,171 @@ fn a_set_up_module_carries_sdk_version_15_0() {
         printed.contains("!{i32 2, !\"SDK Version\", [2 x i32] [i32 15, i32 0]}"),
         "{printed}"
     );
+}
+
+#[test]
+fn pipeline_wave3_parses_and_hoists_loop_invariant_load() {
+    assert!(wave3_opt_enabled());
+    let printed_pipe = printed_pipeline(PIPELINE_WAVE3);
+    assert!(printed_pipe.contains("gvn"), "{printed_pipe}");
+    assert!(printed_pipe.contains("licm"), "{printed_pipe}");
+    assert!(printed_pipe.contains("adce"), "{printed_pipe}");
+
+    let ir = c"
+@const_buf = internal addrspace(2) constant i32 42, align 4
+
+define i32 @hoist_loop_load(ptr addrspace(2) readonly %p, i32 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi i32 [ 0, %entry ], [ %sum, %loop ]
+  %inv = load i32, ptr addrspace(2) %p, align 4, !invariant.load !0
+  %c = load i32, ptr addrspace(2) @const_buf, align 4
+  %v = add i32 %inv, %c
+  %sum = add i32 %acc, %v
+  %next = add i32 %i, 1
+  %cond = icmp slt i32 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  ret i32 %sum
+}
+
+!0 = !{}
+";
+    let printed = optimized(ir);
+    let (_, body) = printed.split_once("define i32 @hoist_loop_load").unwrap();
+    let (pre_loop, after_loop) = body.split_once("loop:").expect(body);
+    assert!(
+        pre_loop.contains("load i32, ptr addrspace(2) %p"),
+        "expected invariant load hoisted to preheader:\n{printed}"
+    );
+    let (loop_body, _) = after_loop.split_once("exit:").expect(after_loop);
+    assert!(
+        !loop_body.contains("load i32"),
+        "expected no load remaining inside loop body:\n{printed}"
+    );
+}
+
+#[test]
+fn pipeline_wave3_unrolls_bounded_loop_and_promotes_alloca() {
+    assert!(wave3_opt_enabled());
+    let printed_pipe = printed_pipeline(PIPELINE_WAVE3);
+    assert!(printed_pipe.contains("loop-unroll"), "{printed_pipe}");
+    assert!(printed_pipe.contains("sroa"), "{printed_pipe}");
+
+    let ir = c"
+define float @sum_arr(float %x) {
+entry:
+  %arr = alloca [8 x float], align 4
+  br label %init
+
+init:
+  %i = phi i32 [ 0, %entry ], [ %i.next, %init ]
+  %fi = sitofp i32 %i to float
+  %v = fadd float %x, %fi
+  %p0 = getelementptr [8 x float], ptr %arr, i32 0, i32 %i
+  store float %v, ptr %p0, align 4
+  %i.next = add nuw nsw i32 %i, 1
+  %cond0 = icmp ult i32 %i.next, 8
+  br i1 %cond0, label %init, label %sum_loop
+
+sum_loop:
+  %j = phi i32 [ 0, %init ], [ %j.next, %sum_loop ]
+  %acc = phi float [ 0.0, %init ], [ %acc.next, %sum_loop ]
+  %p1 = getelementptr [8 x float], ptr %arr, i32 0, i32 %j
+  %el = load float, ptr %p1, align 4
+  %acc.next = fadd float %acc, %el
+  %j.next = add nuw nsw i32 %j, 1
+  %cond1 = icmp ult i32 %j.next, 8
+  br i1 %cond1, label %sum_loop, label %exit
+
+exit:
+  ret float %acc.next
+}
+";
+    let printed = optimized(ir);
+    let (_, body) = printed.split_once("define float @sum_arr").unwrap();
+    assert!(
+        !body.contains("alloca"),
+        "expected bounded loop unroll + post-unroll sroa to eliminate stack alloca:\n{printed}"
+    );
+}
+
+#[test]
+fn pipeline_wave3_cse_invariant_addrspace2_load_across_uav_store() {
+    let ir = c"
+define float @cse_across_uav_store(ptr addrspace(2) readonly %cb, ptr addrspace(1) %uav) {
+entry:
+  %a = load float, ptr addrspace(2) %cb, align 4, !invariant.load !0
+  store float %a, ptr addrspace(1) %uav, align 4
+  %b = load float, ptr addrspace(2) %cb, align 4, !invariant.load !0
+  %sum = fadd float %a, %b
+  ret float %sum
+}
+
+!0 = !{}
+";
+    let printed = optimized(ir);
+    let (_, body) = printed
+        .split_once("define float @cse_across_uav_store")
+        .unwrap();
+    assert_eq!(
+        body.matches("load float, ptr addrspace(2) %cb").count(),
+        1,
+        "expected GVN to deduplicate !invariant.load across addrspace(1) store:\n{printed}"
+    );
+}
+
+#[test]
+fn optimize_strips_post_opt_hint_intrinsics_and_passes_air_writer() {
+    let cx = Context::new();
+    let ir = c"
+declare void @llvm.assume(i1 noundef)
+declare void @llvm.experimental.noalias.scope.decl(metadata)
+declare void @llvm.unused.hint()
+
+define float @unrolled_with_unreachable_exit(ptr addrspace(1) %buf, i32 %n) {
+entry:
+  br label %loop
+
+loop:
+  %i = phi i32 [ 0, %entry ], [ %next, %cont ]
+  %acc = phi float [ 0.0, %entry ], [ %sum, %cont ]
+  call void @llvm.experimental.noalias.scope.decl(metadata !0)
+  %ok = icmp ult i32 %i, %n
+  br i1 %ok, label %cont, label %dead
+
+cont:
+  %p = getelementptr float, ptr addrspace(1) %buf, i32 %i
+  %v = load float, ptr addrspace(1) %p, align 4
+  %sum = fadd float %acc, %v
+  %next = add nuw nsw i32 %i, 1
+  %more = icmp ult i32 %next, 4
+  br i1 %more, label %loop, label %exit
+
+dead:
+  unreachable
+
+exit:
+  ret float %sum
+}
+
+!0 = !{!1}
+!1 = distinct !{!1, !2}
+!2 = distinct !{!2}
+";
+    let m = parse_ir(&cx, ir);
+    super::set_up(&m);
+    ok(optimize(&m));
+    let printed = String::from_utf8(m.print()).unwrap();
+    assert!(!printed.contains("llvm.assume"), "{printed}");
+    assert!(
+        !printed.contains("llvm.experimental.noalias.scope.decl"),
+        "{printed}"
+    );
+    assert!(!printed.contains("llvm.unused.hint"), "{printed}");
+    let _written = ok(crate::writer::write(&m, &[]));
 }

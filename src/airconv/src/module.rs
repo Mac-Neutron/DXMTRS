@@ -10,6 +10,7 @@ use core::{
     ffi::{CStr, c_char, c_void},
     ptr, slice,
 };
+use std::sync::LazyLock;
 
 use crate::{
     api::Error,
@@ -46,6 +47,44 @@ const PIPELINE: &str = concat!(
     "air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
     ")"
 );
+
+/// The Wave 3 pass pipeline (`gvn`, `licm`, 2-iter `instcombine`, `adce`, no `slp-vectorizer`).
+const PIPELINE_WAVE3: &str = concat!(
+    "annotation2metadata,forceattrs,inferattrs,",
+    "function<eager-inv>(",
+    "lower-expect,",
+    "simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;no-switch-range-to-icmp;",
+    "no-switch-to-arithmetic;no-switch-to-lookup;keep-loops;no-hoist-common-insts;",
+    "no-hoist-loads-stores-with-cond-faulting;no-sink-common-insts;speculate-blocks;",
+    "simplify-cond-branch;no-speculate-unpredictables>,",
+    "sroa<modify-cfg>,",
+    "early-cse<>",
+    "),",
+    "always-inline,ipsccp,globalopt,function(mem2reg),deadargelim,",
+    "function<eager-inv>(",
+    "instcombine<max-iterations=2;no-verify-fixpoint>,",
+    "gvn,",
+    "loop-mssa(licm<allowspeculation>),",
+    "loop-unroll<O2;upperbound>,",
+    "sroa<modify-cfg>,",
+    "instcombine<max-iterations=1;no-verify-fixpoint>,",
+    "gvn,",
+    "adce,",
+    "simplifycfg<bonus-inst-threshold=1;no-forward-switch-cond;switch-range-to-icmp;",
+    "no-switch-to-arithmetic;no-switch-to-lookup;keep-loops;no-hoist-common-insts;",
+    "no-hoist-loads-stores-with-cond-faulting;no-sink-common-insts;speculate-blocks;",
+    "simplify-cond-branch;no-speculate-unpredictables>,",
+    "air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
+    ")"
+);
+
+/// Whether Wave 3 `airconv` optimizations are enabled (`DXMT_AIRCONV_WAVE3 != "0"`).
+#[must_use]
+pub fn wave3_opt_enabled() -> bool {
+    static ENABLED: LazyLock<bool> =
+        LazyLock::new(|| std::env::var("DXMT_AIRCONV_WAVE3").as_deref() != Ok("0"));
+    *ENABLED
+}
 
 /// The Metal helpers as AIR bitcode, `shaders/*.metal` compiled by `build.rs`.
 const MSAD: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/air_msad.air"));
@@ -292,6 +331,11 @@ pub fn link_helpers(
 /// `LLVM error: …` if LLVM does not parse the pipeline's text, which its tests pin.
 pub fn optimize(m: &Module<'_>) -> Result<(), Error> {
     let passes = passes::table();
+    let pipeline = if wave3_opt_enabled() {
+        PIPELINE_WAVE3
+    } else {
+        PIPELINE
+    };
     let mut message = ptr::null_mut();
     let mut len = 0;
     // SAFETY: a live module; the text and the table hold their lengths, and the table's names
@@ -299,8 +343,8 @@ pub fn optimize(m: &Module<'_>) -> Result<(), Error> {
     let failed = unsafe {
         sys::air_run_passes(
             m.raw(),
-            PIPELINE.as_ptr().cast(),
-            PIPELINE.len(),
+            pipeline.as_ptr().cast(),
+            pipeline.len(),
             passes.as_ptr(),
             passes.len(),
             &raw mut message,
@@ -308,6 +352,7 @@ pub fn optimize(m: &Module<'_>) -> Result<(), Error> {
         )
     } != 0;
     if !failed {
+        strip_post_opt_hint_intrinsics(m);
         return Ok(());
     }
     let mut text = b"LLVM error: ".to_vec();
@@ -318,6 +363,60 @@ pub fn optimize(m: &Module<'_>) -> Result<(), Error> {
         unsafe { sys::dispose_message(message) };
     }
     Err(Error::new(&text))
+}
+
+/// Drops post-optimization LLVM hint intrinsics and unused `llvm.*` declarations.
+///
+/// LLVM 23's `LoopUnroll` + `SimplifyCFG` can synthesize `@llvm.assume` (and leave unused
+/// `llvm.*` declarations behind), which `LLVMWriteAIRBitcode`'s LLVM 15 intrinsic table rejects.
+fn strip_post_opt_hint_intrinsics(m: &Module<'_>) {
+    // SAFETY: `m` is a live module.
+    let mut cur = unsafe { sys::get_first_function(m.raw()) };
+    while !cur.is_null() {
+        // SAFETY: `cur` is a live function of `m`; advance before deleting `cur`.
+        let next = unsafe { sys::get_next_function(cur) };
+        // SAFETY: `cur` is a live function of `m`.
+        if unsafe { sys::is_declaration(cur) } != 0 {
+            let mut len = 0;
+            // SAFETY: `cur` is a live value and `len` is writable.
+            let ptr = unsafe { sys::get_value_name2(cur, &raw mut len) };
+            let name = if ptr.is_null() || len == 0 {
+                b""
+            } else {
+                // SAFETY: `get_value_name2` returns `len` valid bytes of the function's name.
+                unsafe { slice::from_raw_parts(ptr.cast::<u8>(), len) }
+            };
+            if name.starts_with(b"llvm.") {
+                if name.starts_with(b"llvm.assume")
+                    || name.starts_with(b"llvm.experimental.noalias.scope.decl")
+                {
+                    let mut calls = Vec::new();
+                    // SAFETY: `cur` is a live value.
+                    let mut u = unsafe { sys::get_first_use(cur) };
+                    while !u.is_null() {
+                        // SAFETY: `u` is a live use of `cur`.
+                        let user = unsafe { sys::get_user(u) };
+                        // SAFETY: `u` is a live use of `cur`; advance before mutating uses.
+                        u = unsafe { sys::get_next_use(u) };
+                        // SAFETY: `user` is a live value.
+                        if !unsafe { sys::is_a_call_inst(user) }.is_null() {
+                            calls.push(user);
+                        }
+                    }
+                    for call in calls {
+                        // SAFETY: `call` is a dead `void` hint-intrinsic `CallInst`.
+                        unsafe { sys::instruction_erase_from_parent(call) };
+                    }
+                }
+                // SAFETY: `cur` is a declaration in `m`.
+                if unsafe { sys::get_first_use(cur) }.is_null() {
+                    // SAFETY: `cur` is an unused declaration in `m`.
+                    unsafe { sys::delete_function(cur) };
+                }
+            }
+        }
+        cur = next;
+    }
 }
 
 fn link_helper(m: &Module<'_>, air: &[u8]) -> Result<(), Error> {

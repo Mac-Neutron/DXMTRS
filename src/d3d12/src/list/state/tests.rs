@@ -190,6 +190,9 @@ fn om_set_render_targets_readonly_dsv_sets_dont_care_and_skips_write() {
             depth_plane: 0,
             render_target_array_length: 1,
             flags: 3,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         },
         // Index 1: depth read-only, stencil writable (`flags = 1`).
         RenderTargetDesc {
@@ -200,6 +203,9 @@ fn om_set_render_targets_readonly_dsv_sets_dont_care_and_skips_write() {
             depth_plane: 0,
             render_target_array_length: 1,
             flags: 1,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         },
     ]);
 
@@ -243,7 +249,8 @@ fn om_set_render_targets_readonly_dsv_sets_dont_care_and_skips_write() {
     );
     assert_eq!(list.render_pass.dsv_readonly_flags, 1);
     let writes = &list.render_pass.base.writes[..usize::from(list.render_pass.base.write_count)];
-    assert!(writes.contains(&tex_ptr));
+    assert!(!writes.contains(&tex_ptr));
+    assert_eq!(list.render_pass.dsv_read, tex_ptr);
 }
 
 #[test]
@@ -363,6 +370,99 @@ fn ext_and_ext1_qi_return_companion_pointer() {
     assert_eq!(unsafe { ext_release(ext0) }, 1);
 
     drop(list);
-    // SAFETY: `dev_ptr` was allocated by `Box::into_raw` with refcount 1.
+    // SAFETY: `dev_ptr` was was allocated by `Box::into_raw` with refcount 1.
     unsafe { release_com(dev_ptr) };
+}
+
+#[test]
+fn pre_draw_d32s8_ro_depth_skips_false_write_until_stencil_writes() {
+    use crate::{
+        abi::vtbl::ID3D12PipelineStateVtbl,
+        allocator::{Allocator, create_command_allocator},
+        encoder::RenderEncoderData,
+        list::{DrawCallStatus, draw::pre_draw},
+        pipeline::graphics::Graphics,
+    };
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12PipelineStateVtbl` and non-null; never dispatched.
+    let vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12PipelineStateVtbl>() };
+
+    let mut list = List::new_closed(ptr::null_mut());
+    let iid = crate::com::IID_ID3D12_COMMAND_ALLOCATOR;
+    let mut alloc: *mut c_void = ptr::null_mut();
+    // SAFETY: `create_command_allocator` writes into `alloc`.
+    let alloc_hr = unsafe {
+        create_command_allocator(ptr::null_mut(), 0, (&raw const iid).cast(), &raw mut alloc)
+    };
+    assert_eq!(alloc_hr, S_OK);
+    let alloc_ptr = alloc.cast::<Allocator>();
+    // SAFETY: `alloc_ptr` is uniquely held in this test.
+    unsafe { (*alloc_ptr).start_record() }.expect("start_record");
+    list.allocator = alloc_ptr;
+
+    let dsv_tex = make_test_texture(260, 1);
+    let view = TextureViewDescriptor {
+        format: 260,
+        texture_type: WMT_TEXTURE_TYPE2D,
+        first_mip: 0,
+        mip_count: 1,
+        first_slice: 0,
+        array_size: 1,
+    }
+    .key();
+    let tex_ptr = Arc::as_ptr(&dsv_tex).cast::<c_void>();
+    let heap = make_render_target_heap(vec![RenderTargetDesc {
+        texture: Some(dsv_tex),
+        view,
+        width: 64,
+        height: 64,
+        depth_plane: 0,
+        render_target_array_length: 1,
+        flags: 1,
+        placed_heap: ptr::null(),
+        placed_offset: 0,
+        placed_size: 0,
+    }]);
+    let dsv_ro_depth: D3d12CpuDescriptorHandle =
+        EmbeddedDescriptorHandle::pack(&raw const *heap, 0);
+    let list_ptr: *mut c_void = (&raw mut *list).cast();
+    // SAFETY: `list_ptr` and `&dsv_ro_depth` are valid test pointers.
+    unsafe {
+        om_set_render_targets(
+            list_ptr,
+            0,
+            ptr::null(),
+            0,
+            (&raw const dsv_ro_depth).cast(),
+        );
+    }
+
+    let mut gfx = Graphics::dummy_for_test(vtbl, (true, true), (false, false));
+    list.pso_graphics = &raw mut gfx;
+    assert_eq!(pre_draw(&mut list), DrawCallStatus::Valid);
+    // SAFETY: `alloc_ptr` is live while recording.
+    let enc_ptr = unsafe { (*alloc_ptr).encoder_current };
+    // SAFETY: `enc_ptr` is a live `RenderEncoderData`.
+    let render = unsafe { &*enc_ptr.cast::<RenderEncoderData>() };
+    assert_eq!(
+        render.base.write_count, 0,
+        "ro=1 depth-writing PSO without stencil writes must not record a DSV write"
+    );
+    assert_eq!(render.dsv_read, tex_ptr);
+
+    // Enabling stencil writes on a writable stencil plane MUST record the DSV write.
+    gfx.stencil_writes = true;
+    assert_eq!(pre_draw(&mut list), DrawCallStatus::Valid);
+    let writes = &render.base.writes[..usize::from(render.base.write_count)];
+    assert!(writes.contains(&tex_ptr));
+
+    // SAFETY: `alloc_ptr` is uniquely held in this test.
+    unsafe { (*alloc_ptr).invalidate_current_pass() };
+    // SAFETY: `alloc_ptr` is uniquely held in this test.
+    let _ = unsafe { (*alloc_ptr).end_record() };
+    list.allocator = ptr::null_mut();
+    list.pso_graphics = ptr::null_mut();
+    drop(list);
+    // SAFETY: `alloc_ptr` has refcount 1.
+    unsafe { release_com(alloc_ptr) };
 }

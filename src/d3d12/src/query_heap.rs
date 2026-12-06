@@ -1,7 +1,12 @@
 //! `ID3D12QueryHeap` (`d3d12_query_heap.cpp`): occlusion, timestamp, and statistics query heaps.
 
-use core::{ffi::c_void, mem::size_of, ptr};
-use std::sync::Mutex;
+use core::{
+    ffi::c_void,
+    mem::size_of,
+    ptr,
+    sync::atomic::{AtomicU64, AtomicUsize, Ordering},
+};
+use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use dxmt_core::settings::{Flags, settings};
 use dxmt_util::{
@@ -36,6 +41,129 @@ use crate::{
 /// Metal counter sample buffer capacity (`kTimestampsPerBuffer`, `d3d12_device.hpp:238`).
 pub const TIMESTAMPS_PER_BUFFER: u32 = 4096;
 
+const MULTI_POOL: usize = usize::MAX;
+
+/// Thread-safe timestamp store shared between query heaps and in-flight command buffers.
+pub struct QueryValues {
+    slots: Box<[AtomicU64]>,
+    first_pool: AtomicUsize,
+    writers: Mutex<Vec<(usize, u64, u64)>>,
+    cv: Condvar,
+}
+
+impl QueryValues {
+    /// Allocates `len` zero-initialized atomic timestamp slots.
+    #[must_use]
+    pub fn new(len: usize) -> Arc<Self> {
+        let slots = (0..len)
+            .map(|_| AtomicU64::new(0))
+            .collect::<Vec<_>>()
+            .into_boxed_slice();
+        Arc::new(Self {
+            slots,
+            first_pool: AtomicUsize::new(0),
+            writers: Mutex::new(Vec::new()),
+            cv: Condvar::new(),
+        })
+    }
+
+    /// Number of timestamp slots in this heap store.
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.slots.len()
+    }
+
+    /// Returns whether this store has zero timestamp slots.
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Stores resolved timestamp `value` at `index` with release ordering.
+    pub fn store(&self, index: usize, value: u64) {
+        if let Some(slot) = self.slots.get(index) {
+            slot.store(value, Ordering::Release);
+        }
+    }
+
+    /// Loads resolved timestamp at `index` with acquire ordering.
+    #[must_use]
+    pub fn load(&self, index: usize) -> u64 {
+        self.slots
+            .get(index)
+            .map_or(0, |slot| slot.load(Ordering::Acquire))
+    }
+
+    /// Records that `pool_id` submitted ring-sampled command buffer `seq` writing this store.
+    pub fn mark_submitted(&self, pool_id: usize, seq: u64) {
+        let mut writers = lock(&self.writers);
+        if let Some((_, sub, _)) = writers.iter_mut().find(|(pid, _, _)| *pid == pool_id) {
+            *sub = (*sub).max(seq);
+        } else {
+            writers.push((pool_id, seq, 0));
+        }
+        match self
+            .first_pool
+            .compare_exchange(0, pool_id, Ordering::Release, Ordering::Acquire)
+        {
+            Ok(_) => {}
+            Err(existing) if existing == pool_id || existing == MULTI_POOL => {}
+            Err(_) => {
+                self.first_pool.store(MULTI_POOL, Ordering::Release);
+            }
+        }
+        drop(writers);
+    }
+
+    /// Marks `pool_id` sequence `seq` retired and wakes any waiting cross-queue resolver.
+    pub fn mark_retired(&self, pool_id: usize, seq: u64) {
+        {
+            let mut writers = lock(&self.writers);
+            if let Some((_, _, ret)) = writers.iter_mut().find(|(pid, _, _)| *pid == pool_id) {
+                *ret = (*ret).max(seq);
+            } else {
+                writers.push((pool_id, seq, seq));
+            }
+        }
+        self.cv.notify_all();
+    }
+
+    /// Snapshots `(pool_id, submitted_seq)` for other queues with unretired writes.
+    #[must_use]
+    pub fn snapshot_other_queues(&self, my_pool_id: usize) -> Vec<(usize, u64)> {
+        let fp = self.first_pool.load(Ordering::Acquire);
+        if fp == 0 || fp == my_pool_id {
+            return Vec::new();
+        }
+        let writers = lock(&self.writers);
+        writers
+            .iter()
+            .filter_map(|&(pid, sub_seq, ret_seq)| {
+                (pid != my_pool_id && sub_seq > ret_seq).then_some((pid, sub_seq))
+            })
+            .collect()
+    }
+
+    /// Blocks until every `(pool_id, target_seq)` dependency in `deps` has retired.
+    pub fn wait_retired(&self, deps: &[(usize, u64)]) {
+        if deps.is_empty() {
+            return;
+        }
+        let mut writers = lock(&self.writers);
+        while !deps.iter().all(|&(pid, target)| {
+            writers
+                .iter()
+                .any(|&(wpid, _, ret_seq)| wpid == pid && ret_seq >= target)
+        }) {
+            writers = self
+                .cv
+                .wait(writers)
+                .unwrap_or_else(PoisonError::into_inner);
+        }
+        drop(writers);
+    }
+}
+
 /// `MTLD3D12QueryHeapImpl` (`d3d12_query_heap.cpp:28`, `d3d12_device.hpp:222-236`).
 #[repr(C)]
 pub struct QueryHeap {
@@ -44,10 +172,12 @@ pub struct QueryHeap {
     pub private_data: PrivateData,
     pub device: *mut Device,
     pub results: Option<Obj>,
+    pub results_gpu_address: u64,
+    pub count: u32,
     pub stride: u32,
     pub counters: Vec<Obj>,
     pub aliases: Mutex<Vec<u32>>,
-    pub values: Vec<u64>,
+    pub values: Arc<QueryValues>,
 }
 
 impl ComRefCounted for QueryHeap {
@@ -232,9 +362,10 @@ pub unsafe fn create_query_heap(
     let mtl = unsafe { device.as_ref().and_then(|dev| dev.mtl.as_ref()) };
 
     let mut results = None;
+    let mut results_gpu_address = 0u64;
     let mut counters = Vec::new();
     let mut aliases = Vec::new();
-    let mut values = Vec::new();
+    let mut values_len = 0usize;
 
     if let Some(mtl_dev) = mtl {
         let byte_len = u64::from(d.count.max(1)) * u64::from(stride);
@@ -257,30 +388,37 @@ pub unsafe fn create_query_heap(
             // SAFETY: `mapped` points to `len` writable bytes owned by `buf_obj`.
             unsafe { ptr::write_bytes(mapped, 0, len) };
         }
+        results_gpu_address = info.gpu_address;
         results = Some(buf_obj);
 
         if d.r#type == D3D12_QUERY_HEAP_TYPE_TIMESTAMP {
-            let mut first = 0u32;
-            while first < d.count {
-                let sample_count = TIMESTAMPS_PER_BUFFER.min(d.count - first);
-                // SAFETY: `mtl_dev` is a live `MTLDevice`.
-                let csb_handle = unsafe {
-                    MTLCounterSampleBuffer_newTimestampBuffer(mtl_dev.handle(), sample_count, true)
-                };
-                // SAFETY: `newTimestampBuffer` returns a +1 handle or 0.
-                let Some(csb_obj) = (unsafe { Obj::adopt(csb_handle) }) else {
-                    counters.clear();
-                    break;
-                };
-                counters.push(csb_obj);
-                first += TIMESTAMPS_PER_BUFFER;
+            if timestamp_blits() {
+                let mut first = 0u32;
+                while first < d.count {
+                    let sample_count = TIMESTAMPS_PER_BUFFER.min(d.count - first);
+                    // SAFETY: `mtl_dev` is a live `MTLDevice`.
+                    let csb_handle = unsafe {
+                        MTLCounterSampleBuffer_newTimestampBuffer(
+                            mtl_dev.handle(),
+                            sample_count,
+                            true,
+                        )
+                    };
+                    // SAFETY: `newTimestampBuffer` returns a +1 handle or 0.
+                    let Some(csb_obj) = (unsafe { Obj::adopt(csb_handle) }) else {
+                        counters.clear();
+                        break;
+                    };
+                    counters.push(csb_obj);
+                    first += TIMESTAMPS_PER_BUFFER;
+                }
+            } else {
+                values_len = d.count as usize;
             }
             aliases = vec![u32::MAX; d.count as usize];
-            if !counters.is_empty() && !timestamp_blits() {
-                values = vec![0u64; d.count as usize];
-            }
         }
     }
+    let values = QueryValues::new(values_len);
 
     if !device.is_null() {
         // SAFETY: `device` is a live `Device`.
@@ -292,6 +430,8 @@ pub unsafe fn create_query_heap(
         private_data: PrivateData::default(),
         device,
         results,
+        results_gpu_address,
+        count: d.count,
         stride,
         counters,
         aliases: Mutex::new(aliases),

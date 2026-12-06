@@ -55,6 +55,20 @@ unsafe extern "C-unwind" {
     pub fn MTLD3DNotImplemented() -> bool;
     /// Reference count of a native Win32 handle (`0` when `handle` is null or not a handle).
     pub fn wmt_native_handle_count(handle: *mut c_void) -> u32;
+    /// Native compute pipeline creation with `maxTotalThreadsPerThreadgroup` hint.
+    pub fn wmt_native_new_compute_pipeline_state(
+        device: u64,
+        info: *const wire::WMTComputePipelineInfo,
+        max_threads: u32,
+        err_out: *mut u64,
+    ) -> u64;
+    /// Native one-shot callback on `shared` reaching `value` on a `UserInteractive` queue.
+    pub fn wmt_native_notify_shared_event(
+        shared: u64,
+        value: u64,
+        cb: extern "C" fn(*mut c_void),
+        ctx: *mut c_void,
+    );
 }
 
 pub use decls::*;

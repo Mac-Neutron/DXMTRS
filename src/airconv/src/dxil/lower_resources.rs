@@ -7,17 +7,21 @@
 //! Converter's form: one that straddles its view's end reads zeros); `DXMT_DXIL_BOUNDS`
 //! ([`super::bounds`]) checks each component, or nothing.
 
+use std::collections::VecDeque;
+
 use airconv_ir::binding::TextureKind as Kind;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     bounds,
     lower::{Handle, Lowering, const_arg, primitive_bits, unsupported},
-    types::{op, resource_class, resource_kind, shader_kind},
+    metadata::{self, arg as raw_arg, op_code, resolve_handle},
+    types::{EntryInfo, ResourceFlags, op, resource_class, resource_kind, shader_kind},
 };
 use crate::{
     air::builder::{
-        FpBinOp, FpUnOp, Gradient, IntBinOp, Lod, MemFlags, MemoryAccess, Query, SampleAt, TexelAt,
-        Texture, ThreadScope,
+        FpBinOp, FpUnOp, Gradient, IntBinOp, Lod, MemFlags, MemoryAccess, Query, SampleAt,
+        SampleType, TexelAt, Texture, ThreadScope,
     },
     api::Error,
     dxbc::converter::{BufferDescriptor, TextureDescriptor, air_kind, req},
@@ -30,6 +34,8 @@ use crate::{
 const ATOMIC64_LOCKS: u32 = 1 << 16;
 /// The device address space.
 const DEVICE: u32 = 1;
+/// Same-element `StructuredBuffer` cached pointer metadata attachment.
+const MD_STRUCT_ELEM: &[u8] = b"dxmt.struct_elem";
 
 impl<'cx> Lowering<'_, 'cx> {
     /// The resource operations (`LowerResource`).
@@ -73,7 +79,10 @@ impl<'cx> Lowering<'_, 'cx> {
                     return Ok(Some(cx.null(ty)));
                 };
                 let row_ty = air.int_ty(4);
-                let row = b.load(row_ty, b.gep(row_ty, d.pointer, &[arg(2)?]));
+                let row = b.aligned_load(row_ty, b.gep(row_ty, d.pointer, &[arg(2)?]), 16);
+                if tcx.addrspace(d.pointer.ty()) == Some(2) {
+                    b.mark_invariant_load(row);
+                }
                 let elem = tcx.field(ty, 0).ok_or_else(|| unsupported(call))?;
                 let count = tcx.fields(ty).map_or(0, |f| f.len());
                 let bits = primitive_bits(tcx, elem);
@@ -117,27 +126,50 @@ impl<'cx> Lowering<'_, 'cx> {
                 let space = tcx.addrspace(d.pointer.ty()).unwrap_or(0);
                 let i8_ty = tcx.int(8);
                 let bytes = b.pointer_cast(d.pointer, tcx.ptr(i8_ty, space));
-                let offset_ptr = b.gep(i8_ty, bytes, &[arg(2)?]);
+                let offset64 = b.zext(arg(2)?, tcx.int(64));
+                let offset_ptr = b.gep(i8_ty, bytes, &[offset64]);
                 let ptr = b.pointer_cast(offset_ptr, tcx.ptr(ty, space));
-                Ok(Some(b.aligned_load(ty, ptr, align.max(1))))
+                let load = b.aligned_load(ty, ptr, align.max(1));
+                if space == 2 {
+                    b.mark_invariant_load(load);
+                }
+                Ok(Some(load))
             }
             // (139, handle, i32 index, i32 elementOffset, i8 mask, i32 alignment)
             op::RAW_BUFFER_LOAD => {
+                let mask = const_arg(call, 4, 0xf);
+                let align = Some(const_arg(call, 5, 1));
+                if let Some(shared) =
+                    self.try_shared_struct_buffer_load(call, &view, mask, align)?
+                {
+                    return Ok(Some(shared));
+                }
                 let offset = byte_offset(2)?;
-                self.buffer_load(call, &view, offset, const_arg(call, 4, 0xf))
+                self.buffer_load(call, &view, offset, mask, align)
             }
             // (140, handle, i32 index, i32 elementOffset, v0..v3, i8 mask, i32 alignment)
             op::RAW_BUFFER_STORE => {
                 let offset = byte_offset(2)?;
-                self.buffer_store(call, &view, offset, 4, const_arg(call, 8, 0xf))
+                self.buffer_store(
+                    call,
+                    &view,
+                    offset,
+                    4,
+                    const_arg(call, 8, 0xf),
+                    Some(const_arg(call, 9, 1)),
+                )
             }
             // (68, handle, i32 index, i32 offset)
             op::BUFFER_LOAD => {
                 if kind == resource_kind::TYPED_BUFFER {
                     return self.typed_buffer_load(call, &view, arg(2)?);
                 }
+                let mask = extracted_components(call);
+                if let Some(shared) = self.try_shared_struct_buffer_load(call, &view, mask, None)? {
+                    return Ok(Some(shared));
+                }
                 let offset = byte_offset(2)?;
-                self.buffer_load(call, &view, offset, extracted_components(call))
+                self.buffer_load(call, &view, offset, mask, None)
             }
             // (69, handle, i32 index, i32 offset, v0..v3, i8 mask)
             op::BUFFER_STORE => {
@@ -145,7 +177,7 @@ impl<'cx> Lowering<'_, 'cx> {
                     return self.typed_buffer_store(call, &view, arg(2)?);
                 }
                 let offset = byte_offset(2)?;
-                self.buffer_store(call, &view, offset, 4, const_arg(call, 8, 0xf))
+                self.buffer_store(call, &view, offset, 4, const_arg(call, 8, 0xf), None)
             }
             // (72, handle, i32 mipLevel)
             op::GET_DIMENSIONS => self.dimensions(call, &view),
@@ -258,11 +290,14 @@ impl<'cx> Lowering<'_, 'cx> {
         let tcx = self.tcx();
         let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(0);
         let bytes = b.bitcast(buffer.pointer, tcx.ptr(tcx.int(8), space));
-        let ptr = b.bitcast(b.gep(tcx.int(8), bytes, &[byte_offset]), tcx.ptr(ty, space));
+        let offset64 = b.zext(byte_offset, tcx.int(64));
+        let ptr = b.bitcast(b.gep(tcx.int(8), bytes, &[offset64]), tcx.ptr(ty, space));
         let Some(metadata) = buffer.metadata else {
             return ptr;
         };
-        if bounds::off() {
+        if bounds::off()
+            || (crate::module::wave3_opt_enabled() && metadata.const_u64() == Some(0xffff_ffff))
+        {
             return ptr;
         }
         let size = count.wrapping_mul(primitive_bits(tcx, ty) / 8);
@@ -300,12 +335,13 @@ impl<'cx> Lowering<'_, 'cx> {
         buffer: &BufferDescriptor<'cx>,
         byte_offset: Val<'cx>,
         ty: crate::llvm::Ty,
+        align: u32,
     ) -> Result<Val<'cx>, Error> {
         let ptr = self.element_pointer(buffer, byte_offset, ty);
         if buffer.global_coherent {
             self.air().create_device_coherent_load(ty, ptr)
         } else {
-            Ok(self.b().load(ty, ptr))
+            Ok(self.b().aligned_load(ty, ptr, align))
         }
     }
 
@@ -315,12 +351,13 @@ impl<'cx> Lowering<'_, 'cx> {
         buffer: &BufferDescriptor<'cx>,
         byte_offset: Val<'cx>,
         value: Val<'cx>,
+        align: u32,
     ) -> Result<(), Error> {
         let ptr = self.element_pointer(buffer, byte_offset, value.ty());
         if buffer.global_coherent {
             self.air().create_device_coherent_store(value, ptr)?;
         } else {
-            self.b().store(value, ptr);
+            self.b().aligned_store(value, ptr, align);
         }
         Ok(())
     }
@@ -334,42 +371,309 @@ impl<'cx> Lowering<'_, 'cx> {
         view: &Handle<'_, 'cx>,
         byte_offset: Val<'cx>,
         mask: u32,
+        alignment: Option<u32>,
     ) -> Result<Option<Val<'cx>>, Error> {
+        let Some(buffer) = self.buffer(view)? else {
+            return Ok(Some(self.cx().null(call.ty())));
+        };
+        Ok(Some(self.buffer_load_with_descriptor(
+            call,
+            &buffer,
+            byte_offset,
+            mask,
+            alignment,
+        )?))
+    }
+
+    /// Lowers a raw or structured buffer load against an already-resolved `buffer` descriptor.
+    fn buffer_load_with_descriptor(
+        &self,
+        call: Val<'cx>,
+        buffer: &BufferDescriptor<'cx>,
+        byte_offset: Val<'cx>,
+        mask: u32,
+        alignment: Option<u32>,
+    ) -> Result<Val<'cx>, Error> {
         let b = self.b();
         let tcx = self.tcx();
-        let buffer = self.buffer(view)?;
         let ty = call.ty();
         let elem = tcx.field(ty, 0).ok_or_else(|| unsupported(call))?;
-        let Some(buffer) = buffer else {
-            return Ok(Some(self.cx().null(ty)));
-        };
         let mut fields = [None; 5];
         let size = primitive_bits(tcx, elem) / 8;
+        let raw_align = alignment.unwrap_or(size);
+        let align = sanitize_buffer_alignment(raw_align);
+        let scalar_align = align.clamp(1, size.max(1));
         if bounds::per_component() {
             for (c, field) in (0..4_u32).zip(&mut fields) {
                 if mask & (1 << c) != 0 {
                     let offset = b.add(byte_offset, self.int(c.wrapping_mul(size)));
-                    *field = Some(self.load_element(&buffer, offset, elem)?);
+                    *field = Some(self.load_element(buffer, offset, elem, scalar_align)?);
                 }
             }
+            fields[4] = Some(self.int(1));
+            return Ok(self.aggregate(ty, &fields));
+        }
+        // One check for every component loaded: all of them or none (E5).
+        let count = if mask == 0 {
+            0
         } else {
-            // One check for every component loaded: all of them or none (E5).
-            let count = 32 - mask.leading_zeros();
-            let base = self.access_pointer(&buffer, byte_offset, elem, count);
+            32 - mask.leading_zeros()
+        };
+        let base = self.access_pointer(buffer, byte_offset, elem, count);
+        self.load_from_base(ty, elem, base, mask, align, buffer.global_coherent)
+    }
+
+    /// Shares a single bounds check across multiple loads of the same `StructuredBuffer` element.
+    fn try_shared_struct_buffer_load(
+        &self,
+        call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        mask: u32,
+        alignment: Option<u32>,
+    ) -> Result<Option<Val<'cx>>, Error> {
+        if !crate::module::wave3_opt_enabled() || bounds::off() || bounds::per_component() {
+            return Ok(None);
+        }
+        let cx = self.cx();
+        let b = self.b();
+        let tcx = self.tcx();
+        let ty = call.ty();
+        let elem = tcx.field(ty, 0).ok_or_else(|| unsupported(call))?;
+        let size = primitive_bits(tcx, elem) / 8;
+        if size == 0 {
+            return Ok(None);
+        }
+        let raw_align = alignment.unwrap_or(size);
+        let align = sanitize_buffer_alignment(raw_align);
+
+        // Reuse an already bounds-checked same-element StructuredBuffer base pointer if present.
+        if let Some(elem_ptr_i8) = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)? {
+            let c_eoff = const_i32_val(metadata::arg(call.raw(), 3)).unwrap_or(0);
+            let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
+            let off64 = cx.const_int(tcx.int(64), u64::from(c_eoff), false);
+            let ptr_i8 = if c_eoff == 0 {
+                elem_ptr_i8
+            } else {
+                b.gep(tcx.int(8), elem_ptr_i8, &[off64])
+            };
+            let base = b.bitcast(ptr_i8, tcx.ptr(elem, space));
+            return Ok(Some(
+                self.load_from_base(ty, elem, base, mask, align, false)?,
+            ));
+        }
+
+        if view.resource.kind != resource_kind::STRUCTURED_BUFFER {
+            return Ok(None);
+        }
+        let stride = view.resource.stride;
+        if stride <= 16
+            || stride > 4096
+            || view
+                .resource
+                .flags
+                .contains(ResourceFlags::GLOBALLY_COHERENT)
+            || mask == 0
+        {
+            return Ok(None);
+        }
+        let Some(c_eoff) = const_i32_val(metadata::arg(call.raw(), 3)) else {
+            return Ok(None);
+        };
+        let count = 32 - mask.leading_zeros();
+        let Some(access_bytes) = count.checked_mul(size) else {
+            return Ok(None);
+        };
+        if c_eoff
+            .checked_add(access_bytes)
+            .is_some_and(|end| end <= stride)
+        {
+            let raw_index_arg = self.arg(call, 2)?;
+            let peers = self.scan_same_element_peers(call, view, raw_index_arg, stride);
+            if !peers.is_empty() {
+                return self.emit_struct_elem_shared(
+                    call,
+                    view,
+                    &StructElemLoad {
+                        ty,
+                        elem,
+                        mask,
+                        align,
+                        raw_index_arg,
+                        c_eoff,
+                    },
+                    stride,
+                    &peers,
+                );
+            }
+        }
+
+        Ok(None)
+    }
+
+    /// Scans forward in `call`'s basic block for matching same-element `StructuredBuffer` loads.
+    fn scan_same_element_peers(
+        &self,
+        first_call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        index_val: Val<'cx>,
+        stride: u32,
+    ) -> Vec<Val<'cx>> {
+        let mut peers = Vec::new();
+        let cx = self.cx();
+        let tcx = self.tcx();
+        let kind_struct = md_kind(cx, MD_STRUCT_ELEM);
+        // SAFETY: `first_call` is a live instruction in a basic block.
+        let mut cur = unsafe { sys::get_next_instruction(first_call.raw()) };
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let next = unsafe { sys::get_next_instruction(cur) };
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
+            if is_call {
+                let op = op_code(cur);
+                if (op == op::RAW_BUFFER_LOAD || op == op::BUFFER_LOAD)
+                    && !has_md(cur, kind_struct)
+                    && let Ok(other_call) = super::lower::lift(cx, cur)
+                    && let Ok(other_view) = self.handle(other_call, 1)
+                    && other_view.cls == view.cls
+                    && other_view.range == view.range
+                    && other_view.index.raw() == view.index.raw()
+                    && other_view.resource.kind == resource_kind::STRUCTURED_BUFFER
+                    && other_view.resource.stride == stride
+                    && metadata::arg(cur, 2) == index_val.raw()
+                    && let Some(eoff) = const_i32_val(metadata::arg(cur, 3))
+                {
+                    let mask = if op == op::RAW_BUFFER_LOAD {
+                        const_arg(other_call, 4, 0xf)
+                    } else {
+                        extracted_components(other_call)
+                    };
+                    if mask != 0
+                        && let Some(elem) = tcx.field(other_call.ty(), 0)
+                    {
+                        let size = primitive_bits(tcx, elem) / 8;
+                        let count = 32 - mask.leading_zeros();
+                        if size > 0
+                            && let Some(bytes) = count.checked_mul(size)
+                            && eoff.checked_add(bytes).is_some_and(|end| end <= stride)
+                        {
+                            peers.push(other_call);
+                        }
+                    }
+                }
+            }
+            cur = next;
+        }
+        peers
+    }
+
+    /// Emits a single bounds-checked `elem_ptr_i8` for `first_call` and tags `peers`.
+    fn emit_struct_elem_shared(
+        &self,
+        first_call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        spec: &StructElemLoad<'cx>,
+        stride: u32,
+        peers: &[Val<'cx>],
+    ) -> Result<Option<Val<'cx>>, Error> {
+        let Some(buffer) = self.buffer(view)? else {
+            return Ok(Some(self.cx().null(spec.ty)));
+        };
+        let b = self.b();
+        let tcx = self.tcx();
+        let cx = self.cx();
+        let elem_base = b.mul(spec.raw_index_arg, self.int(stride));
+        if buffer.global_coherent
+            || buffer
+                .metadata
+                .is_none_or(|m| m.const_u64() == Some(0xffff_ffff))
+        {
+            let offset = if spec.c_eoff == 0 {
+                elem_base
+            } else {
+                b.add(elem_base, self.int(spec.c_eoff))
+            };
+            return Ok(Some(
+                self.buffer_load_with_descriptor(
+                    first_call,
+                    &buffer,
+                    offset,
+                    spec.mask,
+                    (op_code(first_call.raw()) == op::RAW_BUFFER_LOAD)
+                        .then(|| const_arg(first_call, 5, 1)),
+                )?,
+            ));
+        }
+
+        let i8_ty = tcx.int(8);
+        let elem_ptr_i8 = self.access_pointer(&buffer, elem_base, i8_ty, stride);
+        let kind_struct = md_kind(cx, MD_STRUCT_ELEM);
+        for &peer in peers {
+            attach_value_md(cx, peer.raw(), kind_struct, elem_ptr_i8);
+        }
+        let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
+        let ptr_i8 = if spec.c_eoff == 0 {
+            elem_ptr_i8
+        } else {
+            b.gep(
+                i8_ty,
+                elem_ptr_i8,
+                &[cx.const_int(tcx.int(64), u64::from(spec.c_eoff), false)],
+            )
+        };
+        let base = b.bitcast(ptr_i8, tcx.ptr(spec.elem, space));
+        Ok(Some(self.load_from_base(
+            spec.ty, spec.elem, base, spec.mask, spec.align, false,
+        )?))
+    }
+
+    /// Loads `mask` components from an already bounds-checked base pointer `base`.
+    fn load_from_base(
+        &self,
+        ty: crate::llvm::Ty,
+        elem: crate::llvm::Ty,
+        base: Val<'cx>,
+        mask: u32,
+        align: u32,
+        global_coherent: bool,
+    ) -> Result<Val<'cx>, Error> {
+        let b = self.b();
+        let tcx = self.tcx();
+        let mut fields = [None; 5];
+        let elem_bits = primitive_bits(tcx, elem);
+        let size = elem_bits / 8;
+        let scalar_align = align.clamp(1, size.max(1));
+        if crate::module::wave3_opt_enabled()
+            && !global_coherent
+            && let Some(vec_count) = raw_vector_lanes(mask, size, align, elem_bits)
+        {
+            let vec_ty = tcx.vector(elem, vec_count);
+            let space = tcx.addrspace(base.ty()).unwrap_or(0);
+            let vptr = b.bitcast(base, tcx.ptr(vec_ty, space));
+            let load_align = if vec_count == 3 {
+                scalar_align
+            } else {
+                align.max(1)
+            };
+            let vec_val = b.aligned_load(vec_ty, vptr, load_align);
+            for (c, field) in (0..vec_count).zip(&mut fields) {
+                *field = Some(b.extract_element_u64(vec_val, u64::from(c)));
+            }
+        } else {
             for (c, field) in (0..4_u32).zip(&mut fields) {
                 if mask & (1 << c) != 0 {
                     let ptr = b.const_gep1_32(elem, base, c);
-                    *field = Some(if buffer.global_coherent {
+                    *field = Some(if global_coherent {
                         self.air().create_device_coherent_load(elem, ptr)?
                     } else {
-                        b.load(elem, ptr)
+                        b.aligned_load(elem, ptr, scalar_align)
                     });
                 }
             }
         }
         // Status: fully mapped.
         fields[4] = Some(self.int(1));
-        Ok(Some(self.aggregate(ty, &fields)))
+        Ok(self.aggregate(ty, &fields))
     }
 
     /// The `mask` values from argument `first_value` stored, each bound-checked.
@@ -382,14 +686,65 @@ impl<'cx> Lowering<'_, 'cx> {
         byte_offset: Val<'cx>,
         first_value: u32,
         mask: u32,
+        alignment: Option<u32>,
     ) -> Result<Option<Val<'cx>>, Error> {
-        if let Some(buffer) = self.buffer(view)? {
-            let elem = self.arg(call, first_value)?.ty();
-            let size = primitive_bits(self.tcx(), elem) / 8;
+        let Some(buffer) = self.buffer(view)? else {
+            return Ok(None);
+        };
+        if mask == 0 {
+            return Ok(None);
+        }
+        let b = self.b();
+        let tcx = self.tcx();
+        let elem = self.arg(call, first_value)?.ty();
+        let size = primitive_bits(tcx, elem) / 8;
+        let raw_align = alignment.unwrap_or(size);
+        let align = sanitize_buffer_alignment(raw_align);
+        let scalar_align = align.clamp(1, size.max(1));
+        if bounds::per_component() || !crate::module::wave3_opt_enabled() {
             for c in 0..4_u32 {
                 if mask & (1 << c) != 0 {
-                    let offset = self.b().add(byte_offset, self.int(c.wrapping_mul(size)));
-                    self.store_element(&buffer, offset, self.arg(call, first_value + c)?)?;
+                    let offset = b.add(byte_offset, self.int(c.wrapping_mul(size)));
+                    self.store_element(
+                        &buffer,
+                        offset,
+                        self.arg(call, first_value + c)?,
+                        scalar_align,
+                    )?;
+                }
+            }
+        } else {
+            let count = 32 - mask.leading_zeros();
+            let base = self.access_pointer(&buffer, byte_offset, elem, count);
+            let elem_bits = primitive_bits(tcx, elem);
+            if !buffer.global_coherent
+                && let Some(vec_count) = raw_vector_lanes(mask, size, align, elem_bits)
+            {
+                let vec_ty = tcx.vector(elem, vec_count);
+                let space = tcx.addrspace(base.ty()).unwrap_or(0);
+                let vptr = b.bitcast(base, tcx.ptr(vec_ty, space));
+                let mut vec_val = self.cx().undef(vec_ty);
+                for c in 0..vec_count {
+                    vec_val =
+                        b.insert_element_u64(vec_val, self.arg(call, first_value + c)?, c.into());
+                }
+                let store_align = if vec_count == 3 {
+                    scalar_align
+                } else {
+                    align.max(1)
+                };
+                b.aligned_store(vec_val, vptr, store_align);
+            } else {
+                for c in 0..4_u32 {
+                    if mask & (1 << c) != 0 {
+                        let ptr = b.const_gep1_32(elem, base, c);
+                        let value = self.arg(call, first_value + c)?;
+                        if buffer.global_coherent {
+                            self.air().create_device_coherent_store(value, ptr)?;
+                        } else {
+                            b.aligned_store(value, ptr, scalar_align);
+                        }
+                    }
                 }
             }
         }
@@ -414,7 +769,7 @@ impl<'cx> Lowering<'_, 'cx> {
         };
         let (tex, handle, metadata, coherent, _) = parts(d);
         let address = self.typed_buffer_address(index, metadata);
-        if matches!(tex.memory_access, MemoryAccess::ReadWrite) {
+        if matches!(tex.memory_access, MemoryAccess::ReadWrite) && self.uav_load_needs_fence(call) {
             // As the DXBC typed UAV load: see earlier writes.
             air.create_texture_fence(&tex, handle)?;
         }
@@ -451,8 +806,10 @@ impl<'cx> Lowering<'_, 'cx> {
                 .element(texel_ty)
                 .ok_or_else(|| unsupported(call))?;
             let mut texel = self.cx().undef(texel_ty);
+            let signed_int = matches!(tex.sample_type, SampleType::Int);
             for c in 0..4_u32 {
-                let value = self.cast(self.arg(call, 4 + c)?, element);
+                let value =
+                    self.widen_uav_store_component(self.arg(call, 4 + c)?, element, signed_int);
                 texel = b.insert_element_u64(texel, value, c.into());
             }
             let address = self.typed_buffer_address(index, metadata);
@@ -607,7 +964,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 }
                 let pos = b.add(pos, offset);
                 let ms = is_multisampled(logical);
-                if matches!(tex.memory_access, MemoryAccess::ReadWrite) {
+                if matches!(tex.memory_access, MemoryAccess::ReadWrite)
+                    && self.uav_load_needs_fence(call)
+                {
                     // See earlier writes, as the DXBC typed UAV load.
                     air.create_texture_fence(&tex, handle)?;
                 }
@@ -625,8 +984,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 let texel_ty = air.texel_type(&tex);
                 let element = tcx.element(texel_ty).ok_or_else(|| unsupported(call))?;
                 let mut texel = cx.undef(texel_ty);
+                let signed_int = matches!(tex.sample_type, SampleType::Int);
                 for c in 0..4_u32 {
-                    let value = self.cast(arg(5 + c)?, element);
+                    let value = self.widen_uav_store_component(arg(5 + c)?, element, signed_int);
                     texel = b.insert_element_u64(texel, value, c.into());
                 }
                 let at = TexelAt {
@@ -687,8 +1047,36 @@ impl<'cx> Lowering<'_, 'cx> {
         } else {
             samplers.sampler
         };
-        // The sampler's LOD bias.
-        let bias = b.bitcast(b.trunc(samplers.metadata, i32_ty), tcx.float());
+        // The sampler's LOD bias (fold exact +0.0f to skip runtime add/exp2/splat/fmul).
+        let zero_bias = samplers
+            .metadata
+            .const_u64()
+            .is_some_and(|bits| bits.trailing_zeros() >= 32);
+        let bias = if zero_bias {
+            cx.const_real(tcx.float(), 0.0)
+        } else {
+            b.bitcast(b.trunc(samplers.metadata, i32_ty), tcx.float())
+        };
+        let is_pos_zero = |v: Val<'cx>| -> bool {
+            // SAFETY: a live value of the module.
+            if unsafe { sys::is_a_constant_fp(v.raw()) }.is_null() {
+                return false;
+            }
+            let mut loses_info = 0;
+            // SAFETY: a constant float; `loses_info` is writable.
+            let value = unsafe { sys::const_real_get_double(v.raw(), &raw mut loses_info) };
+            loses_info == 0 && value.to_bits() == 0
+        };
+        let precise = self.precise(call);
+        let bias_is_zero = zero_bias || is_pos_zero(bias);
+        let add_bias = |v: Val<'cx>| {
+            if bias_is_zero {
+                v
+            } else {
+                let _fmf = self.safe_fast_math_guard(call);
+                b.fadd(v, bias)
+            }
+        };
         let coord = vector(3, tcx.float())?;
         let array = array_index(3)?;
         let at = |offset| SampleAt {
@@ -711,8 +1099,12 @@ impl<'cx> Lowering<'_, 'cx> {
         // gradient sample takes no bias. Gradients scaled by 2^bias move the LOD by bias, also
         // past the anisotropy cap.
         let scaled = |(dx, dy): (Val<'cx>, Val<'cx>), lod_bias| -> Result<_, Error> {
-            let factor = air.create_fp_un_op(FpUnOp::Exp2, lod_bias, false)?;
+            if is_pos_zero(lod_bias) {
+                return Ok((dx, dy));
+            }
+            let factor = air.create_fp_un_op(FpUnOp::Exp2, lod_bias, !precise)?;
             let scale = b.vector_splat(dims, factor, c"");
+            let _fmf = self.safe_fast_math_guard(call);
             let ddx = b.fmul(dx, scale);
             Ok((ddx, b.fmul(dy, scale)))
         };
@@ -769,18 +1161,18 @@ impl<'cx> Lowering<'_, 'cx> {
             }
             // (61, ..., bias, clamp)
             op::SAMPLE_BIAS => {
+                let lod_bias = add_bias(arg(10)?);
                 if compute {
-                    return coarse(b.fadd(arg(10)?, bias), arg(11)?, None);
+                    return coarse(lod_bias, arg(11)?, None);
                 }
                 let at = at(sample_offset()?);
-                let lod_bias = b.fadd(arg(10)?, bias);
                 let lod = Lod::BiasMin(lod_bias, min_lod(arg(11)?)?);
                 result(air.create_sample(&tex, handle, sampler, &at, &lod))
             }
             // (62, ..., lod)
             op::SAMPLE_LEVEL => {
                 let at = at(sample_offset()?);
-                let lod = Lod::Level(b.fadd(arg(10)?, bias));
+                let lod = Lod::Level(add_bias(arg(10)?));
                 result(air.create_sample(&tex, handle, sampler, &at, &lod))
             }
             // (63, ..., ddx0..2, ddy0..2, clamp)
@@ -810,11 +1202,11 @@ impl<'cx> Lowering<'_, 'cx> {
             }
             // (255, ..., compare, bias, clamp)
             op::SAMPLE_CMP_BIAS => {
+                let lod_bias = add_bias(arg(11)?);
                 if compute {
-                    return coarse(b.fadd(arg(11)?, bias), arg(12)?, Some(arg(10)?));
+                    return coarse(lod_bias, arg(12)?, Some(arg(10)?));
                 }
                 let at = at(sample_offset()?);
-                let lod_bias = b.fadd(arg(11)?, bias);
                 let lod = Lod::BiasMin(lod_bias, min_lod(arg(12)?)?);
                 result(air.create_sample_cmp(&tex, handle, sampler, &at, arg(10)?, &lod))
             }
@@ -858,13 +1250,19 @@ impl<'cx> Lowering<'_, 'cx> {
                     size = b.insert_element_u64(size, b.uitofp(n, tcx.float()), i.into());
                 }
                 let texels2 = |g| {
-                    let t = b.fmul(g, size);
+                    let t = {
+                        let _fmf = self.safe_fast_math_guard(call);
+                        b.fmul(g, size)
+                    };
                     air.create_dot_product(t, t)
                 };
                 let x2 = texels2(ddx)?;
                 let larger = air.create_fp_bin_op(FpBinOp::Fmax, x2, texels2(ddy)?, true)?;
-                let log = air.create_fp_un_op(FpUnOp::Log2, larger, false)?;
-                let mut lod = b.fmul(cx.const_real(tcx.float(), 0.5), log);
+                let log = air.create_fp_un_op(FpUnOp::Log2, larger, !precise)?;
+                let mut lod = {
+                    let _fmf = self.safe_fast_math_guard(call);
+                    b.fmul(cx.const_real(tcx.float(), 0.5), log)
+                };
                 if clamped {
                     let mips = air.create_texture_query(
                         &tex,
@@ -1192,6 +1590,220 @@ impl<'cx> Lowering<'_, 'cx> {
         self.b()
             .bitcast(self.decode_low(metadata), self.tcx().float())
     }
+
+    fn uav_load_needs_fence(&self, call: Val<'cx>) -> bool {
+        if !crate::module::wave3_opt_enabled() {
+            return true;
+        }
+        self.uav_fences
+            .as_ref()
+            .is_none_or(|fences| fences.contains(&call.raw()))
+    }
+
+    fn widen_uav_store_component(
+        &self,
+        val: Val<'cx>,
+        element: crate::llvm::Ty,
+        signed_int: bool,
+    ) -> Val<'cx> {
+        let tcx = self.tcx();
+        if signed_int
+            && matches!(tcx.kind(val.ty()), TyKind::Int(w) if w < primitive_bits(tcx, element))
+        {
+            return self.b().sext(val, element);
+        }
+        self.cast(val, element)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+enum UavTarget {
+    Static(usize, u32),
+    DynamicRange(usize),
+    Any,
+}
+
+impl UavTarget {
+    const fn aliases(self, other: Self) -> bool {
+        match (self, other) {
+            (Self::Any, _) | (_, Self::Any) => true,
+            (Self::DynamicRange(a), Self::DynamicRange(b) | Self::Static(b, _))
+            | (Self::Static(a, _), Self::DynamicRange(b)) => a == b,
+            (Self::Static(a, ia), Self::Static(b, ib)) => a == b && ia == ib,
+        }
+    }
+}
+
+fn classify_uav_handle(
+    entry: &EntryInfo,
+    handle: sys::ValueRef,
+    typed_or_texture_only: bool,
+) -> Option<UavTarget> {
+    let Ok(info) = resolve_handle(entry, handle) else {
+        return Some(UavTarget::Any);
+    };
+    if info.cls != resource_class::UAV {
+        return None;
+    }
+    let Some(res) = entry.resources.get(info.resource) else {
+        return Some(UavTarget::Any);
+    };
+    if typed_or_texture_only
+        && matches!(
+            res.kind,
+            resource_kind::RAW_BUFFER | resource_kind::STRUCTURED_BUFFER
+        )
+    {
+        return None;
+    }
+    if res.flags.contains(ResourceFlags::HEAP) {
+        return Some(UavTarget::Any);
+    }
+    // SAFETY: `info.index` is null or a live LLVM value of the module.
+    if info.index.is_null() || unsafe { sys::is_a_constant_int(info.index) }.is_null() {
+        Some(UavTarget::DynamicRange(info.resource))
+    } else {
+        Some(UavTarget::Static(
+            info.resource,
+            metadata::const_u32(info.index, 0),
+        ))
+    }
+}
+
+/// Computes `ReadWrite` UAV loads whose CFG entry or prior block ops reach a UAV write.
+#[must_use]
+pub fn compute_uav_fences(
+    entry: &EntryInfo,
+    blocks: &[sys::BasicBlockRef],
+) -> FxHashSet<sys::ValueRef> {
+    let mut block_index = FxHashMap::default();
+    for (idx, &bb) in blocks.iter().enumerate() {
+        block_index.insert(bb, idx);
+    }
+
+    let mut targets: Vec<UavTarget> = Vec::new();
+    let mut target_ids: FxHashMap<UavTarget, usize> = FxHashMap::default();
+    let mut intern_target = |t: UavTarget| -> usize {
+        if let Some(&id) = target_ids.get(&t) {
+            return id;
+        }
+        let id = targets.len();
+        targets.push(t);
+        target_ids.insert(t, id);
+        id
+    };
+
+    let mut block_writes: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut candidate_loads: Vec<(usize, sys::ValueRef, UavTarget)> = Vec::new();
+    let mut fences = FxHashSet::default();
+
+    for (bb_idx, &bb) in blocks.iter().enumerate() {
+        let mut seen_in_block: Vec<UavTarget> = Vec::new();
+        // SAFETY: `bb` is a basic block of the function being lowered.
+        let mut inst = unsafe { sys::get_first_instruction(bb) };
+        while !inst.is_null() {
+            if metadata::is_call(inst) {
+                match op_code(inst) {
+                    op::TEXTURE_STORE
+                    | op::BUFFER_STORE
+                    | op::ATOMIC_BIN_OP
+                    | op::ATOMIC_COMPARE_EXCHANGE => {
+                        if let Some(target) = classify_uav_handle(entry, raw_arg(inst, 1), true) {
+                            if !seen_in_block.contains(&target) {
+                                seen_in_block.push(target);
+                            }
+                            let tid = intern_target(target);
+                            if let Some(writes) = block_writes.get_mut(bb_idx)
+                                && !writes.contains(&tid)
+                            {
+                                writes.push(tid);
+                            }
+                        }
+                    }
+                    op::TEXTURE_LOAD | op::BUFFER_LOAD => {
+                        if let Some(target) = classify_uav_handle(entry, raw_arg(inst, 1), true) {
+                            if seen_in_block.iter().any(|w| w.aliases(target)) {
+                                fences.insert(inst);
+                            } else {
+                                candidate_loads.push((bb_idx, inst, target));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            // SAFETY: `inst` is a live instruction in `bb`.
+            inst = unsafe { sys::get_next_instruction(inst) };
+        }
+    }
+
+    if targets.is_empty() || candidate_loads.is_empty() {
+        return fences;
+    }
+
+    // Standard CFG BFS from every write block's successors so straight-line load-then-store stays
+    // unfenced while loop back-edges carry writes back to block entry.
+    let mut succs: Vec<Vec<usize>> = Vec::with_capacity(blocks.len());
+    for &bb in blocks {
+        let mut s = Vec::new();
+        // SAFETY: `bb` is a live basic block of the function.
+        let term = unsafe { sys::get_basic_block_terminator(bb) };
+        if !term.is_null() {
+            // SAFETY: `term` is a terminator instruction.
+            let n = unsafe { sys::get_num_successors(term) };
+            for i in 0..n {
+                // SAFETY: `i < n`.
+                let succ_bb = unsafe { sys::get_successor(term, i) };
+                if let Some(&idx) = block_index.get(&succ_bb) {
+                    s.push(idx);
+                }
+            }
+        }
+        succs.push(s);
+    }
+
+    let num_targets = targets.len();
+    let mut reachable = vec![false; blocks.len() * num_targets];
+    let mut queue = VecDeque::new();
+    for tid in 0..num_targets {
+        for (bb_idx, writes) in block_writes.iter().enumerate() {
+            if writes.contains(&tid)
+                && let Some(edges) = succs.get(bb_idx)
+            {
+                for &s in edges {
+                    if let Some(slot) = reachable.get_mut(s * num_targets + tid)
+                        && !*slot
+                    {
+                        *slot = true;
+                        queue.push_back(s);
+                    }
+                }
+            }
+        }
+        while let Some(cur) = queue.pop_front() {
+            if let Some(edges) = succs.get(cur) {
+                for &s in edges {
+                    if let Some(slot) = reachable.get_mut(s * num_targets + tid)
+                        && !*slot
+                    {
+                        *slot = true;
+                        queue.push_back(s);
+                    }
+                }
+            }
+        }
+    }
+
+    for (bb_idx, inst, load_target) in candidate_loads {
+        let base = bb_idx * num_targets;
+        if targets.iter().enumerate().any(|(tid, target)| {
+            reachable.get(base + tid).copied().unwrap_or(false) && target.aliases(load_target)
+        }) {
+            fences.insert(inst);
+        }
+    }
+
+    fences
 }
 
 /// A texture descriptor's AIR description, handle, metadata, coherence and declared kind.
@@ -1286,6 +1898,30 @@ const fn atomic_op(code: u32) -> sys::AtomicRMWBinOp {
     }
 }
 
+/// Clamps/rejects DXIL buffer alignment exceeding LLVM's `Value::MaximumAlignment` (`1 << 29`).
+const fn sanitize_buffer_alignment(raw_align: u32) -> u32 {
+    if raw_align.is_power_of_two() && raw_align <= (1 << 29) {
+        raw_align
+    } else {
+        1
+    }
+}
+
+/// Vector lane count for a raw/structured buffer load or store.
+///
+/// Returns `Some(lanes)` when alignment and element size permit a single wide vector access.
+const fn raw_vector_lanes(mask: u32, size: u32, align: u32, elem_bits: u32) -> Option<u32> {
+    if align < size || size == 0 || elem_bits > 32 {
+        return None;
+    }
+    match mask {
+        0b1111 => Some(4),
+        0b0111 if size == 4 && align >= 4 => Some(3),
+        0b0011 => Some(2),
+        _ => None,
+    }
+}
+
 /// The components of a `ResRet` the shader reads (`ExtractedComponents`).
 ///
 /// SM 6.0/6.1 `BufferLoad` names all four: one bounds check covering all of them would zero a
@@ -1314,6 +1950,85 @@ fn extracted_components(call: Val<'_>) -> u32 {
         }
     }
     if mask == 0 { 1 } else { mask }
+}
+
+/// Candidate same-element `StructuredBuffer` load metadata.
+struct StructElemLoad<'cx> {
+    ty: crate::llvm::Ty,
+    elem: crate::llvm::Ty,
+    mask: u32,
+    align: u32,
+    raw_index_arg: Val<'cx>,
+    c_eoff: u32,
+}
+
+/// Returns the LLVM metadata kind ID for `name` in `cx`.
+fn md_kind(cx: &crate::llvm::Context, name: &[u8]) -> u32 {
+    let len = u32::try_from(name.len()).unwrap_or(0);
+    // SAFETY: `cx` is live; `name` holds `len` bytes.
+    unsafe { sys::get_md_kind_id_in_context(cx.raw(), name.as_ptr().cast(), len) }
+}
+
+/// Returns whether `inst` currently carries metadata attachment `kind`.
+fn has_md(inst: sys::ValueRef, kind: u32) -> bool {
+    // SAFETY: `inst` is a live instruction of the module.
+    !unsafe { sys::get_metadata(inst, kind) }.is_null()
+}
+
+/// Attaches a single-operand `ValueAsMetadata` node `!{val}` to `target`.
+fn attach_value_md(cx: &crate::llvm::Context, target: sys::ValueRef, kind: u32, val: Val<'_>) {
+    let md = cx.md_node(&[val.as_metadata()]);
+    // SAFETY: `cx` is live and `md` is a valid metadata node of `cx`.
+    let md_val = unsafe { sys::metadata_as_value(cx.raw(), md) };
+    // SAFETY: `target` is a live instruction of `cx` and `md_val` wraps `!{val}`.
+    unsafe { sys::set_metadata(target, kind, md_val) };
+}
+
+/// Reads and clears a single-operand `ValueAsMetadata` node from `target`.
+fn take_value_md<'cx>(
+    cx: &'cx crate::llvm::Context,
+    target: sys::ValueRef,
+    kind_name: &[u8],
+) -> Result<Option<Val<'cx>>, Error> {
+    let kind = md_kind(cx, kind_name);
+    // SAFETY: `target` is a live instruction of `cx`.
+    let md_val = unsafe { sys::get_metadata(target, kind) };
+    if md_val.is_null() {
+        return Ok(None);
+    }
+    // SAFETY: `md_val` is an `MDNode` metadata value attached to `target`.
+    let count = unsafe { sys::get_md_node_num_operands(md_val) };
+    let mut md_operand = core::ptr::null_mut();
+    if count == 1 {
+        // SAFETY: `md_val` has 1 operand and `md_operand` is writable.
+        unsafe { sys::get_md_node_operands(md_val, &raw mut md_operand) };
+    }
+    // SAFETY: clearing metadata attachment `kind` on live `target`.
+    unsafe { sys::set_metadata(target, kind, core::ptr::null_mut()) };
+    if md_operand.is_null() {
+        return Ok(None);
+    }
+    let mut val = core::ptr::null_mut();
+    // SAFETY: `md_operand` is `MetadataAsValue(ValueAsMetadata)`; `get_md_node_operands` unwraps it.
+    unsafe { sys::get_md_node_operands(md_operand, &raw mut val) };
+    if val.is_null() {
+        return Ok(None);
+    }
+    Ok(Some(super::lower::lift(cx, val)?))
+}
+
+/// Extracts a `u32` value when `v` is an `i32`-compatible `ConstantInt`.
+fn const_i32_val(v: sys::ValueRef) -> Option<u32> {
+    if v.is_null() {
+        return None;
+    }
+    // SAFETY: `v` is a live value of the module.
+    if unsafe { sys::is_a_constant_int(v) }.is_null() {
+        return None;
+    }
+    // SAFETY: `v` is verified to be a `ConstantInt`.
+    let z = unsafe { sys::const_int_get_z_ext_value(v) };
+    u32::try_from(z).ok()
 }
 
 #[cfg(test)]

@@ -65,6 +65,8 @@ bitflags! {
         const VISIBILITY_BUFFER = 1 << 12;
         const DEPTH_BOUNDS = 1 << 13;
         const RASTERIZER = 1 << 14;
+        const FRAGMENT_ROOT_ARGS = 1 << 15;
+        const FRAGMENT_STATIC_SAMPLERS = 1 << 16;
     }
 }
 
@@ -143,13 +145,7 @@ impl Default for RenderPassState {
 }
 
 /// Discarded subresource entry awaiting its next render-pass load.
-pub struct DiscardedSubresource {
-    pub tex_ptr: *const c_void,
-    pub mip: u32,
-    pub slice: u32,
-    pub plane: u32,
-    pub all: bool,
-}
+pub use crate::encoder::DiscardedSubresource;
 
 /// Retained COM object pointer and its private release thunk (`retained_objects_`).
 pub type RetainedObject = (*mut c_void, unsafe fn(*mut c_void));
@@ -248,12 +244,26 @@ impl List {
             cmd_tail: ptr::null_mut(),
             dsv_planar_flags: 0,
             dsv_readonly_flags: 0,
+            dsv_explicit_discard: 0,
             render_target_count: 0,
             use_visibility_result: false,
+            visibility_active: false,
             visibility_buffer: 0,
+            visibility_buffer_key: ptr::null(),
             use_tessellation: false,
             use_geometry: false,
+            has_non_adaptable_pso: false,
+            has_ps: false,
+            simultaneous_color_mask: 0,
+            simultaneous_dsv: false,
             uav_writes: false,
+            depth_read: false,
+            depth_written: false,
+            stencil_read: false,
+            stencil_written: false,
+            suspending_or_resuming: false,
+            dsv_read: ptr::null(),
+            pso_sets: Vec::new(),
             // SAFETY: `WmtcmdComputeNop` is a `#[repr(C)]` plain-old-data wire struct valid when zeroed.
             pre_head: unsafe { core::mem::zeroed() },
             pre_tail: ptr::null_mut(),

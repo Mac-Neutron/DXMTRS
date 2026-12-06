@@ -21,6 +21,7 @@ use crate::{
             D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
             D3D12_RESOURCE_BARRIER_TYPE_UAV, D3D12_RESOURCE_STATE_COMMON,
             D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE,
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS, GlobalBarrier, ResourceAliasingBarrier,
             ResourceBarrier, ResourceBarrierBody, ResourceTransitionBarrier, ResourceUavBarrier,
@@ -55,6 +56,9 @@ fn dummy_resource() -> Box<Resource> {
         texture: None,
         buffer: None,
         placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
         desc: ResourceDesc {
             dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
             alignment: 0,
@@ -201,7 +205,6 @@ fn barrier_classification_as_cpp() {
         list.submission.barrier_opaque[3],
         (5, BarrierOpacity::Unknown)
     );
-    let _ = key_b;
 
     // 5. Transitions: each call records its single strongest opacity (`Common` > `Simultaneous` > `Unknown` > `UavState`).
     let transitions = [
@@ -248,9 +251,14 @@ fn barrier_classification_as_cpp() {
             (6, BarrierOpacity::Unknown),
             (7, BarrierOpacity::Simultaneous),
             (9, BarrierOpacity::UavState),
-            (10, BarrierOpacity::Common),
         ]
     );
+    assert!(list.submission.barrier_transitions.contains(&(
+        10,
+        key_b,
+        D3D12_RESOURCE_STATE_COMMON,
+        D3D12_RESOURCE_STATE_COPY_DEST
+    )));
     assert_eq!(list.submission.barrier_count, 10);
 
     // 6. Pure write-ends transition (RENDER_TARGET -> PIXEL_SHADER_RESOURCE) on non-simultaneous
@@ -263,7 +271,7 @@ fn barrier_classification_as_cpp() {
     );
     // SAFETY: `list` and `b_write_ends` are valid.
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_write_ends).cast()) };
-    assert_eq!(list.submission.barrier_opaque.len(), 8);
+    assert_eq!(list.submission.barrier_opaque.len(), 7);
     assert_eq!(list.submission.barrier_count, 11);
 }
 
@@ -288,16 +296,23 @@ fn barrier_purges_and_clears_discarded_resources() {
     let tex_b = Arc::new(Texture::new(info, &dev));
     let alloc_b = tex_b.allocate(TextureAllocationFlags::SHARED);
     let _ = tex_b.rename(alloc_b);
+    let tex_c = Arc::new(Texture::new(info, &dev));
+    let alloc_c = tex_c.allocate(TextureAllocationFlags::SHARED);
+    let _ = tex_c.rename(alloc_c);
 
     let key_a = Arc::as_ptr(&tex_a).cast::<c_void>();
     let key_b = Arc::as_ptr(&tex_b).cast::<c_void>();
+    let key_c = Arc::as_ptr(&tex_c).cast::<c_void>();
 
     let mut res_a = dummy_resource();
     res_a.texture = Some(tex_a);
     let mut res_b = dummy_resource();
     res_b.texture = Some(tex_b);
+    let mut res_c = dummy_resource();
+    res_c.texture = Some(tex_c);
     let ptr_a = (&raw mut *res_a).cast::<c_void>();
     let ptr_b = (&raw mut *res_b).cast::<c_void>();
+    let _keep_c = &res_c;
 
     let mut list = List::new_closed(ptr::null_mut());
     list.discarded_resources = vec![
@@ -307,6 +322,7 @@ fn barrier_purges_and_clears_discarded_resources() {
             slice: 0,
             plane: 0,
             all: true,
+            allow_uav: false,
         },
         DiscardedSubresource {
             tex_ptr: key_b,
@@ -314,10 +330,11 @@ fn barrier_purges_and_clears_discarded_resources() {
             slice: 0,
             plane: 0,
             all: true,
+            allow_uav: false,
         },
     ];
 
-    // Transition on `res_a` purges `key_a` only, leaving `key_b`.
+    // Transition on `res_a` purges `key_a` even when `Flags::DISCARD_STORE` is enabled.
     let b_tr_a = transition_barrier(
         D3D12_RESOURCE_BARRIER_FLAG_NONE,
         ptr_a,
@@ -329,7 +346,7 @@ fn barrier_purges_and_clears_discarded_resources() {
     assert_eq!(list.discarded_resources.len(), 1);
     assert_eq!(list.discarded_resources[0].tex_ptr, key_b);
 
-    // UAV barrier clears all remaining discard entries.
+    // Keyed UAV barrier on `ptr_b` purges `key_b`.
     let b_uav = ResourceBarrier {
         r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
         flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -341,14 +358,65 @@ fn barrier_purges_and_clears_discarded_resources() {
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_uav).cast()) };
     assert!(list.discarded_resources.is_empty());
 
-    // Aliasing barrier clears all discard entries.
-    list.discarded_resources.push(DiscardedSubresource {
-        tex_ptr: key_a,
-        mip: 0,
-        slice: 0,
-        plane: 0,
-        all: true,
-    });
+    // Global null UAV barrier (`resource == null`) clears all discarded resources.
+    list.discarded_resources = vec![
+        DiscardedSubresource {
+            tex_ptr: key_a,
+            mip: 0,
+            slice: 0,
+            plane: 0,
+            all: true,
+            allow_uav: false,
+        },
+        DiscardedSubresource {
+            tex_ptr: key_b,
+            mip: 0,
+            slice: 0,
+            plane: 0,
+            all: true,
+            allow_uav: false,
+        },
+    ];
+    let b_uav_null = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier {
+                resource: ptr::null_mut(),
+            }),
+        },
+    };
+    // SAFETY: `list` and `b_uav_null` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_uav_null).cast()) };
+    assert!(list.discarded_resources.is_empty());
+
+    // Aliasing barrier purges matching `before_key` / `after_key`, leaving unrelated `key_c`.
+    list.discarded_resources = vec![
+        DiscardedSubresource {
+            tex_ptr: key_a,
+            mip: 0,
+            slice: 0,
+            plane: 0,
+            all: true,
+            allow_uav: false,
+        },
+        DiscardedSubresource {
+            tex_ptr: key_b,
+            mip: 0,
+            slice: 0,
+            plane: 0,
+            all: true,
+            allow_uav: false,
+        },
+        DiscardedSubresource {
+            tex_ptr: key_c,
+            mip: 0,
+            slice: 0,
+            plane: 0,
+            all: true,
+            allow_uav: false,
+        },
+    ];
     let b_alias = ResourceBarrier {
         r#type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
         flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -361,9 +429,25 @@ fn barrier_purges_and_clears_discarded_resources() {
     };
     // SAFETY: `list` and `b_alias` are valid.
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_alias).cast()) };
+    assert_eq!(list.discarded_resources.len(), 1);
+    assert_eq!(list.discarded_resources[0].tex_ptr, key_c);
+
+    // Null aliasing barrier clears all remaining discard entries (even unrelated `key_c`).
+    let b_alias_null = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            aliasing: ManuallyDrop::new(ResourceAliasingBarrier {
+                resource_before: ptr_a,
+                resource_after: ptr::null_mut(),
+            }),
+        },
+    };
+    // SAFETY: `list` and `b_alias_null` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_alias_null).cast()) };
     assert!(list.discarded_resources.is_empty());
 
-    // Enhanced `Barrier` with `SYNC_NONE` texture barrier purges matching `key_a` only.
+    // Enhanced `Barrier` texture barrier purges `key_a` even under `DISCARD_STORE`.
     list.discarded_resources = vec![
         DiscardedSubresource {
             tex_ptr: key_a,
@@ -371,6 +455,7 @@ fn barrier_purges_and_clears_discarded_resources() {
             slice: 0,
             plane: 0,
             all: true,
+            allow_uav: false,
         },
         DiscardedSubresource {
             tex_ptr: key_b,
@@ -378,6 +463,7 @@ fn barrier_purges_and_clears_discarded_resources() {
             slice: 0,
             plane: 0,
             all: true,
+            allow_uav: false,
         },
     ];
     let tex_bar = TextureBarrier {
@@ -427,4 +513,630 @@ fn barrier_purges_and_clears_discarded_resources() {
     // SAFETY: `list` and `global_group` are valid.
     unsafe { barrier((&raw mut *list).cast(), 1, (&raw const global_group).cast()) };
     assert!(list.discarded_resources.is_empty());
+}
+
+unsafe fn attach_compute_encoder_for_barrier_test(
+    list: &mut List,
+) -> *mut crate::allocator::Allocator {
+    use winemetal_wire::{MemPtr, WMT_COMPUTE_COMMAND_NOP, WmtcmdBase, WmtcmdComputeNop};
+
+    use crate::{
+        allocator::{Allocator, create_command_allocator},
+        com::IID_ID3D12_COMMAND_ALLOCATOR,
+        encoder::{ComputeEncoderData, EncoderData, EncoderType},
+    };
+
+    let iid = IID_ID3D12_COMMAND_ALLOCATOR;
+    let mut raw_alloc: *mut c_void = ptr::null_mut();
+    // SAFETY: `iid` and `raw_alloc` are valid stack locals.
+    let hr = unsafe {
+        create_command_allocator(
+            ptr::null_mut(),
+            0,
+            (&raw const iid).cast(),
+            &raw mut raw_alloc,
+        )
+    };
+    assert_eq!(hr, crate::com::S_OK);
+    let alloc = raw_alloc.cast::<Allocator>();
+    // SAFETY: `alloc` is newly created and idle.
+    unsafe { (*alloc).start_record().expect("start_record") };
+    // SAFETY: `alloc` is valid and recording.
+    let compute_ptr = unsafe {
+        (*alloc)
+            .allocate_cpu_heap(
+                size_of::<ComputeEncoderData>(),
+                align_of::<ComputeEncoderData>(),
+            )
+            .cast::<c_void>()
+            .cast::<ComputeEncoderData>()
+    };
+    assert!(!compute_ptr.is_null());
+    let mut base = EncoderData::new(EncoderType::Compute, 0);
+    // SAFETY: `alloc` is valid.
+    base.barriers = unsafe { (*alloc).barrier_calls() };
+    base.barriers_last = base.barriers;
+    base.writes_unknown = false;
+    let init = ComputeEncoderData {
+        base,
+        cmd_head: WmtcmdComputeNop {
+            r#type: WMT_COMPUTE_COMMAND_NOP,
+            reserved: [0; 3],
+            next: MemPtr::NULL,
+        },
+        cmd_tail: ptr::null_mut(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    // SAFETY: `compute_ptr` points to aligned CPU heap storage.
+    unsafe { ptr::write(compute_ptr, init) };
+    // SAFETY: `compute_ptr` was just initialized.
+    let head_ptr = unsafe { &raw mut (*compute_ptr).cmd_head }.cast::<WmtcmdBase>();
+    // SAFETY: `compute_ptr` is valid for writes.
+    unsafe { (*compute_ptr).cmd_tail = head_ptr };
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    unsafe { (*alloc).encoder_current = compute_ptr.cast::<EncoderData>() };
+    list.allocator = alloc;
+    alloc
+}
+
+fn collect_compute_memory_barriers(alloc: *mut crate::allocator::Allocator) -> Vec<u8> {
+    use winemetal_wire::{
+        WMT_COMPUTE_COMMAND_MEMORY_BARRIER, WmtcmdBase, WmtcmdComputeMemoryBarrier,
+    };
+
+    // SAFETY: `alloc` is valid for the test's lifetime.
+    let current = unsafe { (*alloc).encoder_current };
+    assert!(!current.is_null());
+    // SAFETY: `current` points to `ComputeEncoderData`.
+    let compute = unsafe { &*current.cast::<crate::encoder::ComputeEncoderData>() };
+    let mut scopes = Vec::new();
+    let mut cur = ptr::with_exposed_provenance::<WmtcmdBase>(
+        usize::try_from(compute.cmd_head.next.ptr).unwrap_or(0),
+    );
+    while !cur.is_null() {
+        // SAFETY: `cur` walks valid command nodes in `alloc`'s CPU heap.
+        let hdr = unsafe { *cur };
+        if hdr.r#type == WMT_COMPUTE_COMMAND_MEMORY_BARRIER {
+            // SAFETY: `r#type == MEMORY_BARRIER` identifies `WmtcmdComputeMemoryBarrier`.
+            let mb = unsafe { &*cur.cast::<WmtcmdComputeMemoryBarrier>() };
+            scopes.push(mb.scope);
+        }
+        cur =
+            ptr::with_exposed_provenance::<WmtcmdBase>(usize::try_from(hdr.next.ptr).unwrap_or(0));
+    }
+    scopes
+}
+
+fn encode_test_compute_dispatch(alloc: *mut crate::allocator::Allocator) {
+    use winemetal_wire::{MemPtr, WMT_COMPUTE_COMMAND_DISPATCH, WMTSize, WmtcmdComputeDispatch};
+
+    // SAFETY: `alloc` is valid and has an open `ComputeEncoderData`.
+    unsafe {
+        crate::list::draw::encode_compute_cmd(
+            &mut *alloc,
+            WmtcmdComputeDispatch {
+                r#type: WMT_COMPUTE_COMMAND_DISPATCH,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+                size: WMTSize {
+                    width: 1,
+                    height: 1,
+                    depth: 1,
+                },
+            },
+        );
+    }
+}
+
+#[test]
+fn compute_barrier_skipped_on_readonly_transition_and_coalesced_across_enhanced_barriers() {
+    use winemetal_wire::{WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES};
+
+    use crate::abi::barrier::{
+        BufferBarrier, D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_LAYOUT_SHADER_RESOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_TYPE_BUFFER,
+    };
+
+    let dev = test_device();
+    let mut res = backed_resource(&dev, 0);
+    let mut tex = backed_texture_resource(&dev, 0);
+    let ptr_res = (&raw mut *res).cast::<c_void>();
+    let ptr_tex = (&raw mut *tex).cast::<c_void>();
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+
+    // 1. Compute-relevant read-only to read-only transition does NOT emit a compute memory barrier.
+    encode_test_compute_dispatch(alloc);
+    let b_ro = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_res,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_COPY_SOURCE,
+    );
+    // SAFETY: `list` and `b_ro` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_ro).cast()) };
+    assert_eq!(collect_compute_memory_barriers(alloc).len(), 0);
+
+    // 2. Enhanced Barrier() with texture sub-barriers before a buffer sub-barrier unions scope to
+    //    `BUFFERS | TEXTURES` and batches all 3 legacy sub-barriers into 1 `resource_barrier` call.
+    let tex_bars = [
+        TextureBarrier {
+            sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            layout_before: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            layout_after: D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
+            resource: ptr_tex,
+            subresources: BarrierSubresourceRange {
+                index_or_first_mip_level: 0,
+                num_mip_levels: 1,
+                first_array_slice: 0,
+                num_array_slices: 1,
+                first_plane: 0,
+                num_planes: 1,
+            },
+            flags: 0,
+        },
+        TextureBarrier {
+            sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            layout_before: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            layout_after: D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
+            resource: ptr_tex,
+            subresources: BarrierSubresourceRange {
+                index_or_first_mip_level: 0,
+                num_mip_levels: 1,
+                first_array_slice: 0,
+                num_array_slices: 1,
+                first_plane: 0,
+                num_planes: 1,
+            },
+            flags: 0,
+        },
+    ];
+    let buf_bar = BufferBarrier {
+        sync_before: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        sync_after: D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        access_before: D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        resource: ptr_res,
+        offset: 0,
+        size: u64::MAX,
+    };
+    let groups = [
+        BarrierGroup {
+            r#type: D3D12_BARRIER_TYPE_TEXTURE,
+            num_barriers: 2,
+            barriers: BarrierGroupBarriers {
+                texture_barriers: tex_bars.as_ptr(),
+            },
+        },
+        BarrierGroup {
+            r#type: D3D12_BARRIER_TYPE_BUFFER,
+            num_barriers: 1,
+            barriers: BarrierGroupBarriers {
+                buffer_barriers: &raw const buf_bar,
+            },
+        },
+    ];
+    // SAFETY: `list` and `groups` are valid.
+    unsafe { barrier((&raw mut *list).cast(), 2, groups.as_ptr().cast()) };
+    // SAFETY: `alloc` is valid (`b_ro` = call 1, batched enhanced `barrier` = call 2).
+    assert_eq!(unsafe { (*alloc).barrier_calls() }, 2);
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES]
+    );
+
+    // 3. Second UAV ResourceBarrier with no intervening dispatch does NOT emit another barrier.
+    let b_uav = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier { resource: ptr_res }),
+        },
+    };
+    // SAFETY: `list` and `b_uav` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_uav).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES]
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is valid and owned by this test.
+    unsafe { (*alloc).invalidate_current_pass() };
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` is owned by this test with refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}
+
+fn backed_texture_resource(dev: &Obj, flags: u32) -> Box<Resource> {
+    let mut res = dummy_resource();
+    res.desc.dimension = crate::abi::resource::D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+    res.desc.flags = flags;
+    let info = WMTTextureInfo {
+        pixel_format: 70,
+        width: 64,
+        height: 64,
+        depth: 1,
+        array_length: 1,
+        bits: (WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    res.texture = Some(Arc::new(Texture::new(info, dev)));
+    res
+}
+
+#[test]
+fn write_ends_to_common_records_key_dep_without_global_join() {
+    let dev = test_device();
+    let mut tex = backed_texture_resource(&dev, 0);
+    let ptr_tex = (&raw mut *tex).cast::<c_void>();
+    let key_tex = Arc::as_ptr(tex.texture.as_ref().expect("tex")).cast::<c_void>();
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+
+    let b = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_tex,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COMMON,
+    );
+    // SAFETY: `list` and `b` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b).cast()) };
+
+    // SAFETY: `alloc` is valid and owned by this test.
+    let joins = unsafe { (*alloc).joins.clone() };
+    // SAFETY: `alloc` is valid and owned by this test.
+    let transitions = unsafe { (*alloc).transitions.clone() };
+    assert_eq!(
+        joins.last().copied().unwrap_or(0),
+        0,
+        "write_ends -> COMMON must not force a global join"
+    );
+    assert_eq!(transitions, vec![(key_tex, 1)]);
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is valid and owned by this test.
+    unsafe { (*alloc).invalidate_current_pass() };
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` is owned by this test with refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn compute_barrier_scopes_buffer_vs_texture_and_skips_rt_to_ps_srv() {
+    use winemetal_wire::{WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES};
+
+    let dev = test_device();
+    let mut buf = backed_resource(&dev, 0);
+    let mut tex = backed_texture_resource(&dev, 0);
+    let ptr_buf = (&raw mut *buf).cast::<c_void>();
+    let ptr_tex = (&raw mut *tex).cast::<c_void>();
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+
+    // 1. Buffer UAV barrier -> WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES (typed buffer views).
+    encode_test_compute_dispatch(alloc);
+    let b_buf_uav = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier { resource: ptr_buf }),
+        },
+    };
+    // SAFETY: `list` and `b_buf_uav` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_buf_uav).cast()) };
+
+    // 2. Texture UAV barrier -> WMT_BARRIER_SCOPE_TEXTURES only.
+    encode_test_compute_dispatch(alloc);
+    let b_tex_uav = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier { resource: ptr_tex }),
+        },
+    };
+    // SAFETY: `list` and `b_tex_uav` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_tex_uav).cast()) };
+
+    // 3. Pure RENDER_TARGET -> PIXEL_SHADER_RESOURCE emits no compute memory barrier.
+    encode_test_compute_dispatch(alloc);
+    let b_rt_srv = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_tex,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and `b_rt_srv` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_rt_srv).cast()) };
+
+    // 4. Buffer UAV -> PIXEL_SHADER_RESOURCE write-exit transition emits BUFFERS | TEXTURES.
+    encode_test_compute_dispatch(alloc);
+    let b_buf_write = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_buf,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and `b_buf_write` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_buf_write).cast()) };
+
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![
+            WMT_BARRIER_SCOPE_BUFFERS,
+            WMT_BARRIER_SCOPE_TEXTURES,
+            WMT_BARRIER_SCOPE_BUFFERS,
+        ]
+    );
+
+    // 5. Creating a texel buffer view enables WMT_BARRIER_SCOPE_TEXTURES on subsequent buffer writes.
+    let buf_ref = buf.buffer.as_ref().expect("backed buffer");
+    buf_ref.mark_texel_view();
+    encode_test_compute_dispatch(alloc);
+    // SAFETY: `list` and `b_buf_uav` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_buf_uav).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc).last().copied(),
+        Some(WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES)
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is valid and owned by this test.
+    unsafe { (*alloc).invalidate_current_pass() };
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` is owned by this test with refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subresources() {
+    use crate::{abi::barrier::D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, encoder::BarrierEventKind};
+
+    let dev = test_device();
+    let mut res_normal = backed_resource(&dev, 0);
+    let mut res_sim = backed_resource(&dev, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    let mut res_unbacked = dummy_resource();
+
+    let ptr_normal = (&raw mut *res_normal).cast::<c_void>();
+    let ptr_sim = (&raw mut *res_sim).cast::<c_void>();
+    let ptr_unbacked = (&raw mut *res_unbacked).cast::<c_void>();
+    let key_normal = Arc::as_ptr(res_normal.buffer.as_ref().expect("backed")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+
+    let b_end_only = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+        ptr_normal,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let b_sim = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_sim,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let b_null = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_unbacked,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let b_sub0 = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_normal,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+    );
+    let b_all = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource: ptr_normal,
+                subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                state_before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                state_after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            }),
+        },
+    };
+    let bars = [b_end_only, b_sim, b_null, b_sub0, b_all];
+    // SAFETY: `list` and `bars` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 5, bars.as_ptr().cast()) };
+
+    assert_eq!(list.submission.barrier_events.len(), 5);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        BarrierEventKind::Opaque {
+            opacity: BarrierOpacity::SplitEnd,
+        }
+    );
+    assert_eq!(
+        list.submission.barrier_events[1].kind,
+        BarrierEventKind::Opaque {
+            opacity: BarrierOpacity::Simultaneous,
+        }
+    );
+    assert_eq!(
+        list.submission.barrier_events[2].kind,
+        BarrierEventKind::Opaque {
+            opacity: BarrierOpacity::Unknown,
+        }
+    );
+    assert_eq!(
+        list.submission.barrier_events[3].kind,
+        BarrierEventKind::Transition {
+            key: key_normal,
+            before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            all_subresources: false,
+        }
+    );
+    assert_eq!(
+        list.submission.barrier_events[4].kind,
+        BarrierEventKind::Transition {
+            key: key_normal,
+            before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            all_subresources: true,
+        }
+    );
+}
+
+#[test]
+fn intra_compute_barrier_skips_non_compute_write_transitions_unless_written_in_open_encoder() {
+    use winemetal_wire::WMT_BARRIER_SCOPE_TEXTURES;
+
+    use crate::abi::barrier::{
+        D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    };
+
+    let dev = test_device();
+    let mut tex_rt = backed_texture_resource(&dev, 0);
+    let mut tex_copy = backed_texture_resource(&dev, 0);
+    let mut tex_uav = backed_texture_resource(&dev, 0);
+    let ptr_rt = (&raw mut *tex_rt).cast::<c_void>();
+    let ptr_copy = (&raw mut *tex_copy).cast::<c_void>();
+    let ptr_uav = (&raw mut *tex_uav).cast::<c_void>();
+    let key_copy = Arc::as_ptr(tex_copy.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+
+    // 1. RENDER_TARGET -> NON_PIXEL_SHADER_RESOURCE and DEPTH_WRITE -> NON_PIXEL_SHADER_RESOURCE
+    //    and COPY_DEST -> NON_PIXEL_SHADER_RESOURCE (when NOT written by the open compute encoder)
+    //    must NOT emit an intra-compute memory barrier.
+    encode_test_compute_dispatch(alloc);
+    let b_rt = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_rt,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    let b_dsv = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_rt,
+        D3D12_RESOURCE_STATE_DEPTH_WRITE,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    let b_copy = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_copy,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and `b_rt` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_rt).cast()) };
+    // SAFETY: `list` and `b_dsv` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_dsv).cast()) };
+    // SAFETY: `list` and `b_copy` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_copy).cast()) };
+    assert!(
+        collect_compute_memory_barriers(alloc).is_empty(),
+        "prior non-compute writes must not emit mid-compute memory barriers"
+    );
+
+    // 2. If the open compute encoder wrote `key_copy`, COPY_DEST -> NON_PIXEL_SHADER_RESOURCE emits it.
+    // SAFETY: `alloc` is valid and has an open `ComputeEncoderData`.
+    unsafe { (*alloc).writes(key_copy) };
+    // SAFETY: `list` and `b_copy` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_copy).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_TEXTURES]
+    );
+
+    // 3. UNORDERED_ACCESS -> NON_PIXEL_SHADER_RESOURCE always emits an intra-compute barrier.
+    encode_test_compute_dispatch(alloc);
+    let b_uav = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_uav,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and `b_uav` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_uav).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_TEXTURES, WMT_BARRIER_SCOPE_TEXTURES]
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is valid and owned by this test.
+    unsafe { (*alloc).invalidate_current_pass() };
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` is owned by this test with refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn read_only_transition_records_submission_barriers_and_clears_discarded_render() {
+    use crate::abi::barrier::D3D12_RESOURCE_STATE_DEPTH_READ;
+
+    let dev = test_device();
+    let mut tex = backed_texture_resource(&dev, 0);
+    let ptr_tex = (&raw mut *tex).cast::<c_void>();
+    let key_tex = Arc::as_ptr(tex.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+    // Close active encoder so `last_discardable_render` can be seeded.
+    // SAFETY: `alloc` is valid.
+    unsafe { (*alloc).invalidate_current_pass() };
+    let mut fake_render = List::empty_render_pass();
+    // SAFETY: `alloc` is valid and `fake_render` outlives the barrier call.
+    unsafe { (*alloc).last_discardable_render = (&raw mut fake_render).cast() };
+    list.discarded_resources.push(DiscardedSubresource {
+        tex_ptr: key_tex,
+        mip: 0,
+        slice: 0,
+        plane: 0,
+        all: true,
+        allow_uav: false,
+    });
+
+    // READ -> READ transitions must still record barrier_names / transitions / events so
+    // `apply_intra_batch_store_elision` observes every read barrier, and must clear
+    // `last_discardable_render` and purge `list.discarded_resources`.
+    let b_ro = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_tex,
+        D3D12_RESOURCE_STATE_DEPTH_READ | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and `b_ro` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_ro).cast()) };
+    assert_eq!(list.submission.barrier_names.len(), 1);
+    assert_eq!(list.submission.barrier_transitions.len(), 1);
+    assert_eq!(list.submission.barrier_events.len(), 1);
+    assert_eq!(list.discarded_resources.len(), 0);
+    // SAFETY: `alloc` is valid.
+    let last_discardable = unsafe { (*alloc).last_discardable_render };
+    assert!(last_discardable.is_null());
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` has refcount 1.
+    unsafe { crate::com::release_com(alloc) };
 }

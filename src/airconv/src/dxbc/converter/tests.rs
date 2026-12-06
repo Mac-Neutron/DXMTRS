@@ -178,3 +178,165 @@ fn dynamic_control_point_input_and_output_lower_regid() {
         "{text}"
     );
 }
+
+#[test]
+fn store_uav_typed_texture_buffer_selects_all_ones_when_oob() {
+    use airconv_ir::ir::{AtomicDstOperandUav, InstStoreUavTyped};
+
+    struct UavTexBufBinding<'cx> {
+        handle: Val<'cx>,
+        metadata: Val<'cx>,
+    }
+
+    impl<'cx> BindingMap<'cx> for UavTexBufBinding<'cx> {
+        fn constant_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<ConstantBufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn sampler(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<SamplerDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn srv_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn uav_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(Some(TextureDescriptor {
+                handle: self.handle,
+                metadata: self.metadata,
+                global_coherent: false,
+                kind: Kind::TextureBuffer,
+                kind_logical: Kind::TextureBuffer,
+                memory_access: MemoryAccess::Write,
+                sample_type: SampleType::Float,
+                buffer_address: None,
+            }))
+        }
+        fn srv_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn uav_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn uav_counter(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<CounterDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"store_uav_tbuffer.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let fn_ty = tcx.function(tcx.void(), &[], false);
+    let function = ok(m.add_function(b"main", fn_ty));
+    let entry = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+
+    let tmp_alloca = b.alloca(tcx.array(types.int4, 2), c"tmp");
+    let res = Resources {
+        temp: RegisterFile {
+            ptr_int4: Some(tmp_alloca),
+            ptr_float4: None,
+        },
+        ..Resources::default()
+    };
+
+    let bindings = UavTexBufBinding {
+        handle: cx.undef(air.texture_handle_type(crate::air::builder::TextureKind::TextureBuffer)),
+        metadata: cx.const_int(tcx.int(64), (16_u64 << 32) | 4_u64, false),
+    };
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: program_type::COMPUTE,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+
+    let store = InstStoreUavTyped {
+        dst: AtomicDstOperandUav {
+            range_id: 0,
+            index: OperandIndex::Immediate(0),
+            mask: MASK_ALL,
+        },
+        src_address: SrcOperand::Temp {
+            common: SrcOperandCommon {
+                swizzle: SWIZZLE_IDENTITY,
+                abs: false,
+                neg: false,
+                read_type: OperandDataType::Integer,
+            },
+            phase: NO_PHASE,
+            regid: 0,
+        },
+        src: SrcOperand::Temp {
+            common: SrcOperandCommon {
+                swizzle: SWIZZLE_IDENTITY,
+                abs: false,
+                neg: false,
+                read_type: OperandDataType::Float,
+            },
+            phase: NO_PHASE,
+            regid: 1,
+        },
+    };
+    ok(conv.store_uav_typed(&store));
+    b.ret_void();
+
+    let text = String::from_utf8(m.print()).unwrap();
+    assert!(text.contains("icmp uge i32 "), "{text}");
+    assert!(text.contains("add i32 "), "{text}");
+    assert!(text.contains("select i1 "), "{text}");
+    assert!(text.contains(", i32 -1, "), "{text}");
+    assert!(
+        text.contains("@air.write_texture_buffer_1d.v4f32("),
+        "{text}"
+    );
+}

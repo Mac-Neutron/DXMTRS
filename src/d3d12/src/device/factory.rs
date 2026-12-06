@@ -2,7 +2,7 @@
 
 use core::{
     ffi::c_void,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
 use std::{
     sync::{Mutex, OnceLock, PoisonError},
@@ -190,6 +190,11 @@ pub unsafe fn create(
 
     let mut dev_residency = residency::Residency::new();
     dev_residency.set = Some(residency_set);
+    let mut cpu_ts = 0u64;
+    let mut gpu_ts = 0u64;
+    // SAFETY: `h` is a live `MTLDevice` handle and `cpu_ts`/`gpu_ts` are stack locals.
+    unsafe { MTLDevice_sampleTimestamps(h, &raw mut cpu_ts, &raw mut gpu_ts) };
+    let min_gpu_ts = gpu_ts.max(1);
 
     let dev = Box::new(Device {
         vtbl: &DEVICE_VTBL,
@@ -216,6 +221,11 @@ pub unsafe fn create(
         upscalers: Mutex::new(Vec::new()),
         denoised_upscalers: Mutex::new(Vec::new()),
         timestamp_frequency: OnceLock::new(),
+        min_gpu_ts,
+        last_gpu_ts: AtomicU64::new(min_gpu_ts),
+        scatter_timestamps_pso: OnceLock::new(),
+        dummy_timestamp_fill: OnceLock::new(),
+        deferred_present_copy: Mutex::new(None),
     });
     let raw = Box::into_raw(dev);
     // SAFETY: `raw` is a live `Device` and `riid`/`out` are caller-supplied pointers.

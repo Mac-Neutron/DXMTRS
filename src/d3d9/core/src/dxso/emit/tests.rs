@@ -1,7 +1,10 @@
 //! Unit tests for DXSO sampler and parser metadata helpers.
 
 use super::declared_ps_samplers;
-use crate::dxso::{DxsoWarning, VsSamplerKinds, ir::TextureType, parse};
+use crate::dxso::{
+    ConstFile, ConstRegisterViolation, DxsoWarning, ShaderType, VsSamplerKinds,
+    constant_register_violation, ir::TextureType, parse,
+};
 
 const VS_HEADER: u32 = 0xFFFE_0200;
 const PS3_HEADER: u32 = 0xFFFF_0300;
@@ -180,10 +183,9 @@ fn constant_register_limits_reject_out_of_range_files() {
         0x80E4_0000,
         0x0000_FFFF,
     ];
-    assert!(
-        !parse(&vs_float_in_range)
-            .expect("vs_float_in_range parse")
-            .violates_constant_register_limits(),
+    assert_eq!(
+        constant_register_violation(&parse(&vs_float_in_range).expect("vs_float_in_range parse")),
+        None,
         "c255 is the last in-range vertex float constant"
     );
 
@@ -208,12 +210,21 @@ fn constant_register_limits_reject_out_of_range_files() {
         0x80E4_0000,
         0x0000_FFFF,
     ];
-    assert!(
-        parse(&vs_float_over)
-            .expect("vs_float_over parse")
-            .violates_constant_register_limits(),
-        "c256 overflows the vertex float file"
+    let violation =
+        constant_register_violation(&parse(&vs_float_over).expect("vs_float_over parse"))
+            .expect("c256 overflows the vertex float file");
+    assert_eq!(
+        violation,
+        ConstRegisterViolation {
+            file: ConstFile::Float,
+            max_index: 256,
+            limit: 256,
+            shader_type: ShaderType::Vertex,
+            major: 1,
+            minor: 1,
+        }
     );
+    assert_eq!(violation.to_string(), "vs_1_1 uses c256, limit 256");
 
     // vs_3_0 { defi i16; rep i16; add r0,r0,v0; endrep; mov o0,r0 } - i16 is one
     // past the 16-entry integer file.
@@ -243,12 +254,50 @@ fn constant_register_limits_reject_out_of_range_files() {
         0x80E4_0000,
         0x0000_FFFF,
     ];
-    assert!(
-        parse(&vs_int_over)
-            .expect("vs_int_over parse")
-            .violates_constant_register_limits(),
-        "i16 overflows the integer constant file"
+    let violation = constant_register_violation(&parse(&vs_int_over).expect("vs_int_over parse"))
+        .expect("i16 overflows the integer constant file");
+    assert_eq!(
+        violation,
+        ConstRegisterViolation {
+            file: ConstFile::Int,
+            max_index: 16,
+            limit: 16,
+            shader_type: ShaderType::Vertex,
+            major: 3,
+            minor: 0,
+        }
     );
+    assert_eq!(violation.to_string(), "vs_3_0 uses i16, limit 16");
+
+    // vs_2_0 { dcl_position v0; if b16; endif; mov oPos, v0 }: b16 is one past
+    // the 16-entry boolean file.
+    let vs_bool_over = [
+        0xFFFE_0200_u32,
+        0x0200_001F,
+        0x8000_0000,
+        0x900F_0000,
+        0x0100_0028,
+        0xE0E4_0810,
+        0x0000_002B,
+        0x0200_0001,
+        0xC00F_0000,
+        0x90E4_0000,
+        0x0000_FFFF,
+    ];
+    let violation = constant_register_violation(&parse(&vs_bool_over).expect("vs_bool_over parse"))
+        .expect("b16 overflows the boolean constant file");
+    assert_eq!(
+        violation,
+        ConstRegisterViolation {
+            file: ConstFile::Bool,
+            max_index: 16,
+            limit: 16,
+            shader_type: ShaderType::Vertex,
+            major: 2,
+            minor: 0,
+        }
+    );
+    assert_eq!(violation.to_string(), "vs_2_0 uses b16, limit 16");
 }
 
 #[test]

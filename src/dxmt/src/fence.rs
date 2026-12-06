@@ -8,7 +8,8 @@
 
 use core::{
     ffi::c_void,
-    sync::atomic::{Ordering, fence},
+    ops::Deref,
+    sync::atomic::{AtomicU32, AtomicU64, Ordering, fence},
 };
 use std::{
     sync::{Arc, Mutex, MutexGuard},
@@ -27,6 +28,8 @@ use winemetal_sys::{
     SharedEventListener_destroy, SharedEventListener_start,
 };
 
+use crate::settings::{Flags, settings};
+
 /// A Win32 `HANDLE` passed to winemetal's shared-event notifications.
 pub type Handle = *mut c_void;
 
@@ -41,10 +44,32 @@ fn retain(object: &Obj) -> Obj {
     unsafe { Obj::retain(object.handle()) }.expect("a live object's handle is non-zero")
 }
 
-/// One generation of a [`Fence`]: its `MTLSharedEvent` and `MTLEvent` (`DXMTFence::Generation`).
-pub struct Generation {
+#[derive(Default)]
+struct TimelineAliasState {
+    entries: Vec<(u64, Arc<Obj>, u64, bool, bool)>,
+}
+
+/// Shared inner state of one [`Fence`] generation (`DXMTFence::Generation`).
+pub struct GenerationInner {
     pub shared: Obj,
+    pub gpu_shared: Obj,
     pub gpu: Obj,
+    signal_lock: Mutex<u64>,
+    gpu_signal_lock: Mutex<u64>,
+    gpu_shared_target: AtomicU64,
+    timeline_aliases: Mutex<TimelineAliasState>,
+}
+
+/// One generation of a [`Fence`]: its `MTLSharedEvent` and `MTLEvent` (`DXMTFence::Generation`).
+#[derive(Clone)]
+pub struct Generation(Arc<GenerationInner>);
+
+impl Deref for Generation {
+    type Target = GenerationInner;
+
+    fn deref(&self) -> &Self::Target {
+        &self.0
+    }
 }
 
 impl Generation {
@@ -54,19 +79,145 @@ impl Generation {
         // SAFETY: `newSharedEvent` returns a +1 object handle.
         let shared = unsafe { Obj::adopt(shared) }.expect("MTLDevice_newSharedEvent returned nil");
         // SAFETY: `device` is a live `MTLDevice`.
+        let gpu_shared = unsafe { MTLDevice_newSharedEvent(device.handle()) };
+        // SAFETY: `newSharedEvent` returns a +1 object handle.
+        let gpu_shared =
+            unsafe { Obj::adopt(gpu_shared) }.expect("MTLDevice_newSharedEvent returned nil");
+        // SAFETY: `device` is a live `MTLDevice`.
         let gpu = unsafe { MTLDevice_newEvent(device.handle()) };
         // SAFETY: `newEvent` returns a +1 object handle.
         let gpu = unsafe { Obj::adopt(gpu) }.expect("MTLDevice_newEvent returned nil");
-        Self { shared, gpu }
+        Self(Arc::new(GenerationInner {
+            shared,
+            gpu_shared,
+            gpu,
+            signal_lock: Mutex::new(0),
+            gpu_signal_lock: Mutex::new(0),
+            gpu_shared_target: AtomicU64::new(0),
+            timeline_aliases: Mutex::new(TimelineAliasState::default()),
+        }))
     }
-}
 
-impl Clone for Generation {
-    fn clone(&self) -> Self {
-        Self {
-            shared: retain(&self.shared),
-            gpu: retain(&self.gpu),
+    /// Monotonically advances only CPU-visible `self.shared` to at least `value`.
+    ///
+    /// Also prunes any timeline aliases whose fence value is now satisfied (`<= value`).
+    pub fn advance_cpu_shared(&self, value: u64) {
+        let mut guard = lock(&self.signal_lock);
+        // SAFETY: `self.shared` is a live `MTLSharedEvent`.
+        let current = (*guard).max(unsafe { MTLSharedEvent_signaledValue(self.shared.handle()) });
+        if value <= current {
+            *guard = current;
+            return;
         }
+        *guard = value;
+        // SAFETY: `self.shared` is a live `MTLSharedEvent`; keep `signal_lock` held across
+        // `signalValue` so monotonically increasing calls cannot reach Metal out of order.
+        unsafe { MTLSharedEvent_signalValue(self.shared.handle(), value) };
+        drop(guard);
+        let mut aliases = lock(&self.timeline_aliases);
+        aliases
+            .entries
+            .retain(|(alias_val, _, _, _, _)| *alias_val > value);
+    }
+
+    /// Monotonically advances `self.gpu_shared` to at least `value` under `gpu_signal_lock`.
+    #[expect(
+        clippy::significant_drop_tightening,
+        reason = "hold gpu_signal_lock across MTLSharedEvent_signalValue to preserve monotonic ordering"
+    )]
+    pub fn advance_gpu_shared(&self, value: u64) {
+        self.gpu_shared_target.fetch_max(value, Ordering::AcqRel);
+        let mut guard = lock(&self.gpu_signal_lock);
+        // SAFETY: `self.gpu_shared` is a live `MTLSharedEvent`.
+        let current =
+            (*guard).max(unsafe { MTLSharedEvent_signaledValue(self.gpu_shared.handle()) });
+        if value <= current {
+            *guard = current;
+            return;
+        }
+        *guard = value;
+        // SAFETY: `self.gpu_shared` is a live `MTLSharedEvent`; keep `gpu_signal_lock` held across
+        // `signalValue` so monotonically increasing calls cannot reach Metal out of order.
+        unsafe { MTLSharedEvent_signalValue(self.gpu_shared.handle(), value) };
+    }
+
+    /// Monotonically advances both `self.shared` and `self.gpu_shared` to at least `value`.
+    pub fn advance_shared(&self, value: u64) {
+        self.advance_cpu_shared(value);
+        self.advance_gpu_shared(value);
+    }
+
+    /// Records that a GPU command buffer has encoded a signal of `value` on `self.gpu_shared`.
+    pub fn record_gpu_shared_signal(&self, value: u64) {
+        self.gpu_shared_target.fetch_max(value, Ordering::AcqRel);
+    }
+
+    /// Returns whether `self.gpu_shared` has already been signaled or queued to `>= value`.
+    #[must_use]
+    pub fn has_gpu_shared_signal(&self, value: u64) -> bool {
+        if self.gpu_shared_target.load(Ordering::Acquire) >= value {
+            return true;
+        }
+        // SAFETY: `self.gpu_shared` is a live `MTLSharedEvent`.
+        unsafe { MTLSharedEvent_signaledValue(self.gpu_shared.handle()) >= value }
+    }
+
+    /// Records a queue-timeline alias `(fence_val -> (tl, target_t, gpu_safe, cpu_deferred))`.
+    pub fn record_timeline_alias(
+        &self,
+        fence_val: u64,
+        timeline: Arc<Obj>,
+        target_t: u64,
+        gpu_safe: bool,
+        cpu_deferred: bool,
+    ) {
+        let mut aliases = lock(&self.timeline_aliases);
+        // SAFETY: `self.shared` is a live `MTLSharedEvent`.
+        let shared_val = unsafe { MTLSharedEvent_signaledValue(self.shared.handle()) };
+        aliases
+            .entries
+            .retain(|(alias_val, _, _, _, _)| *alias_val > shared_val);
+        aliases
+            .entries
+            .push((fence_val, timeline, target_t, gpu_safe, cpu_deferred));
+    }
+
+    /// Looks up a single-queue timeline alias covering `wait_val`, or `None` if unsafe/absent.
+    ///
+    /// Returns `None` when two or more distinct queue timelines have pending signals on this
+    /// generation (single-signaler guard), forcing the caller to wait on `self.shared` instead.
+    #[must_use]
+    pub fn lookup_timeline_alias(&self, wait_val: u64) -> Option<(Arc<Obj>, u64, bool, bool)> {
+        let mut aliases = lock(&self.timeline_aliases);
+        if let Some((_, tl, t, gpu_safe, cpu_deferred)) =
+            aliases.entries.iter().find(|(alias_val, tl, t, _, _)| {
+                // SAFETY: `tl` is a live `MTLSharedEvent`.
+                *alias_val >= wait_val && unsafe { MTLSharedEvent_signaledValue(tl.handle()) >= *t }
+            })
+        {
+            return Some((Arc::clone(tl), *t, *gpu_safe, *cpu_deferred));
+        }
+        // SAFETY: `self.shared` is a live `MTLSharedEvent`.
+        let shared_val = unsafe { MTLSharedEvent_signaledValue(self.shared.handle()) };
+        aliases
+            .entries
+            .retain(|(alias_val, _, _, _, _)| *alias_val > shared_val);
+        let first_tl = aliases.entries.first()?.1.handle();
+        if aliases
+            .entries
+            .iter()
+            .any(|(_, tl, _, _, _)| tl.handle() != first_tl)
+        {
+            return None;
+        }
+        aliases
+            .entries
+            .iter()
+            .filter(|(alias_val, _, _, _, _)| *alias_val >= wait_val)
+            .min_by_key(|(alias_val, _, _, _, _)| *alias_val)
+            .map(|(_, tl, t, gpu_safe, cpu_deferred)| {
+                (Arc::clone(tl), *t, *gpu_safe, *cpu_deferred)
+            })
     }
 }
 
@@ -75,6 +226,8 @@ pub struct Fence {
     device: Obj,
     helper_queue: Obj,
     generation: Mutex<Generation>,
+    asked: AtomicU64,
+    cpu_pending: AtomicU32,
 }
 
 impl Fence {
@@ -86,6 +239,8 @@ impl Fence {
             device: retain(device),
             helper_queue: retain(helper_queue),
             generation: Mutex::new(generation),
+            asked: AtomicU64::new(0),
+            cpu_pending: AtomicU32::new(0),
         })
     }
 
@@ -93,6 +248,28 @@ impl Fence {
     #[must_use]
     pub fn current(&self) -> Generation {
         self.lock().clone()
+    }
+
+    /// Records an in-flight CPU-deferred signal on this fence before publishing `asked`.
+    pub fn add_cpu_pending(&self) {
+        self.cpu_pending.fetch_add(1, Ordering::Release);
+    }
+
+    /// Marks one CPU-deferred signal on this fence completed after signaling `shared`.
+    pub fn finish_cpu_pending(&self) {
+        self.cpu_pending.fetch_sub(1, Ordering::Release);
+    }
+
+    /// Returns the number of unresolved CPU-deferred signals on this fence.
+    #[must_use]
+    pub fn cpu_pending(&self) -> u32 {
+        self.cpu_pending.load(Ordering::Acquire)
+    }
+
+    /// Returns the highest fence value requested on this fence so far.
+    #[must_use]
+    pub fn asked_value(&self) -> u64 {
+        self.asked.load(Ordering::Acquire)
     }
 
     /// Returns a generation suitable for signaling `value`.
@@ -107,6 +284,7 @@ impl Fence {
         if value < signaled {
             *generation = Generation::new(&self.device);
         }
+        self.asked.store(value, Ordering::Release);
         generation.clone()
     }
 
@@ -124,12 +302,13 @@ impl Fence {
         unsafe { MTLSharedEvent_signaledValue(shared.handle()) }
     }
 
-    /// Signals `value` on the CPU and, when `value` is non-zero, forwards it to the GPU event.
+    /// Signals `value` on the CPU and, when `value` is non-zero and `SIGNAL_TIMELINE` is off,
+    ///
+    /// forwards it to the GPU event.
     pub fn signal(&self, value: u64) {
         let generation = self.ask(value);
-        // SAFETY: `generation.shared` is a live `MTLSharedEvent`.
-        unsafe { MTLSharedEvent_signalValue(generation.shared.handle(), value) };
-        if value != 0 {
+        generation.advance_shared(value);
+        if value != 0 && !settings().enabled(Flags::SIGNAL_TIMELINE) {
             self.forward(&generation, value);
         }
     }
@@ -183,6 +362,15 @@ impl EventListener {
             .stack_size(STACK)
             .spawn(move || {
                 let _guard = crate::ffi::AbortOnPanic;
+                #[cfg(target_os = "macos")]
+                // SAFETY: `QOS_CLASS_USER_INTERACTIVE` with relative priority `0` is valid for
+                // the calling thread.
+                unsafe {
+                    libc::pthread_set_qos_class_self_np(
+                        libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE,
+                        0,
+                    );
+                }
                 // SAFETY: `listener` was created above and `SharedEventListener_start` returns once
                 // `drop` calls `SharedEventListener_destroy(listener)`.
                 unsafe { SharedEventListener_start(listener) };

@@ -9,13 +9,15 @@
 //! [`strip_fast_math`] applies DXIL's float policy after the Metal helpers are linked.
 
 use airconv_ir::binding::{FunctionInput, FunctionOutput};
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     initialize::DxilShader,
     lower::{Lowering, erase_terminator, has_uses, lift, match_semantic_element, walk_blocks},
-    metadata::{op_code, value_name},
+    lower_resources::compute_uav_fences,
+    metadata::{arg as raw_arg, const_u32, is_call, op_code, value_name},
     probe,
-    types::{EntryInfo, ResourceFlags, resource_class, shader_kind},
+    types::{EntryInfo, ResourceFlags, op, resource_class, semantic_kind, shader_kind},
 };
 use crate::{
     abi::{
@@ -133,7 +135,7 @@ pub fn convert<'cx>(
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
     let types = AirTypes::new(tcx);
-    let air = AirBuilder::new(&b, &m, &types, shader_flags);
+    let air = AirBuilder::new(&b, &m, &types, shader_flags).with_fragment(pixel);
     set_metal_version(&m, metal_version);
 
     let mut res = Resources::default();
@@ -174,7 +176,7 @@ pub fn convert<'cx>(
         metal_version,
         geometry: None,
     };
-    let body = lower_body(shader, &conv, &m, dxil_main, epilogue_bb, None)?;
+    let body = lower_body(shader, &conv, &m, dxil_main, epilogue_bb, None, true)?;
     b.br(body);
 
     b.position_at_end(epilogue_bb);
@@ -232,7 +234,7 @@ pub fn convert_geometry_pipeline<'cx>(
     let (m, dxil_main) = load(stage, cx)?;
     let vertex_outputs = (!object).then_some(&vs.entry);
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(stage, conv, &m, dxil_main, epilogue, vertex_outputs)
+        lower_body(stage, conv, &m, dxil_main, epilogue, vertex_outputs, false)
     };
     if object {
         gs::convert_vertex(Stage::Dxil(vs), Stage::Dxil(gs), name, &m, args, body)?;
@@ -312,7 +314,7 @@ pub fn convert_tessellation_hull<'cx>(
     }
 
     let vertex_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(vs, conv, &m, vs_entry, epilogue, None)
+        lower_body(vs, conv, &m, vs_entry, epilogue, None, false)
     };
     let hull_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_hull_body(vs, hs, conv, &m, (hs_cp_entry, hs_pcf_entry), epilogue)
@@ -360,7 +362,7 @@ pub fn convert_tessellation_domain<'cx>(
     check_heap_flags(&ds.entry, args.root_signature)?;
     let (m, dxil_main) = load(ds, cx)?;
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(ds, conv, &m, dxil_main, epilogue, Some(&hs.entry))
+        lower_body(ds, conv, &m, dxil_main, epilogue, Some(&hs.entry), false)
     };
     ts::convert_domain(Stage::Dxil(ds), Stage::Dxil(hs), name, &m, args, body)?;
     finish(&m, &[dxil_main])?;
@@ -392,7 +394,7 @@ fn lower_hull_body<'cx>(
         .function
         .append_block(cx, c"hs_pcf_end")
         .ok_or_else(no_block)?;
-    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry))?;
+    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), false)?;
 
     let cp_start = conv
         .function
@@ -403,7 +405,7 @@ fn lower_hull_body<'cx>(
         .append_block(cx, c"hs_cp_end")
         .ok_or_else(no_block)?;
     let cp_entry = if let Some(cp_fn) = cp_fn {
-        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry))?
+        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), false)?
     } else {
         let cp_copy = conv
             .function
@@ -579,9 +581,12 @@ pub fn strip_fast_math(m: &Module<'_>, kind: u32) {
                 );
             }
         }
+        let strip_pre_raster = pre_raster(kind)
+            && !(kind == shader_kind::VERTEX && crate::module::wave3_opt_enabled());
         // SAFETY: a defined function.
-        for bb in walk_blocks(unsafe { sys::get_first_basic_block(function) }) {
-            for_each_instruction(bb, |inst| strip_fast_math_of(inst, pre_raster(kind)));
+        let first_bb = unsafe { sys::get_first_basic_block(function) };
+        for bb in walk_blocks(first_bb) {
+            for_each_instruction(bb, |inst| strip_fast_math_of(inst, strip_pre_raster));
         }
     }
 }
@@ -758,6 +763,7 @@ fn lower_body<'cx>(
     dxil_main: sys::ValueRef,
     epilogue: Block<'cx>,
     vertex_outputs: Option<&EntryInfo>,
+    standalone_vertex: bool,
 ) -> Result<Block<'cx>, Error> {
     let cx = m.cx();
     probe::apply(dxil, cx, dxil_main)?;
@@ -783,6 +789,20 @@ fn lower_body<'cx>(
     let mut calls = Vec::new();
     // 64-bit groupshared atomics (Task 14c).
     let mut gs64 = Vec::new();
+    let wave3 = crate::module::wave3_opt_enabled();
+    let position_slice = if wave3 && standalone_vertex && dxil.entry.kind == shader_kind::VERTEX {
+        let pos_ids: FxHashSet<u32> = dxil
+            .entry
+            .outputs
+            .iter()
+            .filter(|e| e.kind == semantic_kind::POSITION)
+            .map(|e| e.id)
+            .collect();
+        (!pos_ids.is_empty()).then(|| position_fast_math_slice(&blocks, &pos_ids))
+    } else {
+        None
+    };
+    let uav_fences = wave3.then(|| compute_uav_fences(&dxil.entry, &blocks));
     let pre_raster = pre_raster(dxil.entry.kind);
     let lift = |raw| lift(cx, raw);
     for &bb in &blocks {
@@ -799,7 +819,10 @@ fn lower_body<'cx>(
         }
         let mut scan = Ok(());
         for_each_instruction(bb, |inst| {
-            strip_fast_math_of(inst, pre_raster);
+            let strip_pre_raster = position_slice
+                .as_ref()
+                .map_or(pre_raster, |slice| slice.contains(&inst));
+            strip_fast_math_of(inst, strip_pre_raster);
             if scan.is_err() {
                 return;
             }
@@ -823,6 +846,8 @@ fn lower_body<'cx>(
         dxil,
         entry: &dxil.entry,
         vertex_outputs,
+        uav_fences,
+        position_slice,
     };
     for &call in &calls {
         // SAFETY: each call once; `calls` is not read after this loop.
@@ -993,6 +1018,17 @@ fn erase_named_metadata(m: &Module<'_>, erase_module_flags: bool) {
 fn strip_dxil(m: &Module<'_>) {
     erase_named_metadata(m, false);
     // SAFETY: a live module.
+    let cx = unsafe { sys::get_module_context(m.raw()) };
+    let name = b"invariant.load";
+    // SAFETY: `cx` is live; `name` holds its length.
+    let invariant_kind = unsafe {
+        sys::get_md_kind_id_in_context(
+            cx,
+            name.as_ptr().cast(),
+            u32::try_from(name.len()).unwrap_or(0),
+        )
+    };
+    // SAFETY: a live module.
     let first = unsafe { sys::get_first_function(m.raw()) };
     for function in super::metadata::walk(first, |f| {
         // SAFETY: a function of the module.
@@ -1000,7 +1036,7 @@ fn strip_dxil(m: &Module<'_>) {
     }) {
         // SAFETY: a function of the module (none for a declaration).
         for bb in walk_blocks(unsafe { sys::get_first_basic_block(function) }) {
-            for_each_instruction(bb, drop_metadata);
+            for_each_instruction(bb, |inst| drop_metadata(inst, invariant_kind));
         }
     }
     rename_structs(m, b"dx.types.", b"dxil.");
@@ -1194,7 +1230,7 @@ fn for_each_instruction(bb: sys::BasicBlockRef, mut f: impl FnMut(sys::ValueRef)
 /// Every metadata attachment of `inst` but its debug location dropped.
 ///
 /// `dropUnknownNonDebugMetadata`.
-fn drop_metadata(inst: sys::ValueRef) {
+fn drop_metadata(inst: sys::ValueRef, invariant_kind: u32) {
     let mut count = 0;
     // SAFETY: an instruction; `count` is writable.
     let entries =
@@ -1202,6 +1238,20 @@ fn drop_metadata(inst: sys::ValueRef) {
     if entries.is_null() {
         return;
     }
+    // Preserve `!invariant.load` on `addrspace(2)` loads emitted by lowering/bindings.
+    // SAFETY: `inst` is a live instruction in the module.
+    let is_load = !unsafe { sys::is_a_load_inst(inst) }.is_null();
+    let keep_invariant = if is_load {
+        // SAFETY: `inst` is a load instruction whose operand 0 is its pointer.
+        let ptr = unsafe { sys::get_operand(inst, 0) };
+        // SAFETY: `ptr` is a live value of this context.
+        let ptr_ty = unsafe { sys::type_of(ptr) };
+        // SAFETY: `ptr_ty` is a pointer type of this context.
+        let space = unsafe { sys::get_pointer_address_space(ptr_ty) };
+        space == 2
+    } else {
+        false
+    };
     let kinds: Vec<u32> = (0..u32::try_from(count).unwrap_or(0))
         // SAFETY: `count` entries.
         .map(|i| unsafe { sys::value_metadata_entries_get_kind(entries, i) })
@@ -1209,6 +1259,9 @@ fn drop_metadata(inst: sys::ValueRef) {
     // SAFETY: the entries, freed once.
     unsafe { sys::dispose_value_metadata_entries(entries) };
     for kind in kinds {
+        if keep_invariant && kind == invariant_kind {
+            continue;
+        }
         // SAFETY: an instruction and one of its attachment kinds; null removes it.
         unsafe { sys::set_metadata(inst, kind, core::ptr::null_mut()) };
     }
@@ -1245,7 +1298,7 @@ fn is_groupshared64(inst: sys::ValueRef) -> bool {
 /// reciprocals, so a depth prepass and a base pass compute the same positions. A non-precise
 /// `FMad` still becomes `air.fma` there: an explicit fma is the same in every shader the same
 /// DXIL is lowered into.
-const fn pre_raster(kind: u32) -> bool {
+pub(super) const fn pre_raster(kind: u32) -> bool {
     matches!(
         kind,
         shader_kind::VERTEX | shader_kind::GEOMETRY | shader_kind::HULL | shader_kind::DOMAIN
@@ -1276,6 +1329,360 @@ fn strip_fast_math_of(inst: sys::ValueRef, pre_raster: bool) {
     let kept = flags & !dropped.bits();
     // SAFETY: as above.
     unsafe { sys::air_copy_fast_math_flags(inst, kept) };
+}
+
+fn strip_pointer_casts(mut ptr: sys::ValueRef) -> sys::ValueRef {
+    for _ in 0..32 {
+        // SAFETY: `ptr` is a live LLVM value of the module.
+        let is_gep = !unsafe { sys::is_a_get_element_ptr_inst(ptr) }.is_null();
+        // SAFETY: `ptr` is a live LLVM value of the module.
+        let is_bc = !unsafe { sys::is_a_bit_cast_inst(ptr) }.is_null();
+        if is_gep || is_bc {
+            // SAFETY: GEP and BitCast both hold their base pointer in operand 0.
+            ptr = unsafe { sys::get_operand(ptr, 0) };
+        } else {
+            break;
+        }
+    }
+    ptr
+}
+
+fn bit_set(row: &mut [u64], bit: usize) {
+    if let Some(word) = row.get_mut(bit / 64) {
+        *word |= 1_u64 << (bit % 64);
+    }
+}
+
+fn bit_has(row: &[u64], bit: usize) -> bool {
+    row.get(bit / 64)
+        .is_some_and(|w| (*w & (1_u64 << (bit % 64))) != 0)
+}
+
+fn compute_control_dependence(
+    blocks: &[sys::BasicBlockRef],
+    block_idx: &FxHashMap<sys::BasicBlockRef, usize>,
+) -> (Vec<Vec<usize>>, Vec<Vec<usize>>) {
+    let n = blocks.len();
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); n];
+    let mut exit_blocks = Vec::new();
+    for (i, &bb) in blocks.iter().enumerate() {
+        // SAFETY: `bb` is a live basic block of the function.
+        let term = unsafe { sys::get_basic_block_terminator(bb) };
+        if term.is_null() {
+            exit_blocks.push(i);
+            continue;
+        }
+        // SAFETY: `term` is a terminator instruction.
+        let count = unsafe { sys::get_num_successors(term) };
+        if count == 0 {
+            exit_blocks.push(i);
+            continue;
+        }
+        for k in 0..count {
+            // SAFETY: `k < count`.
+            let s_bb = unsafe { sys::get_successor(term, k) };
+            if let Some(&s_idx) = block_idx.get(&s_bb) {
+                if let Some(row) = succs.get_mut(i)
+                    && !row.contains(&s_idx)
+                {
+                    row.push(s_idx);
+                }
+                if let Some(row) = preds.get_mut(s_idx)
+                    && !row.contains(&i)
+                {
+                    row.push(i);
+                }
+            }
+        }
+    }
+
+    let mut can_reach_exit = vec![false; n];
+    let mut exit_queue = std::collections::VecDeque::new();
+    for &eb in &exit_blocks {
+        if let Some(flag) = can_reach_exit.get_mut(eb) {
+            *flag = true;
+            exit_queue.push_back(eb);
+        }
+    }
+    while let Some(cur) = exit_queue.pop_front() {
+        if let Some(cur_preds) = preds.get(cur) {
+            for &p in cur_preds {
+                if let Some(flag) = can_reach_exit.get_mut(p)
+                    && !*flag
+                {
+                    *flag = true;
+                    exit_queue.push_back(p);
+                }
+            }
+        }
+    }
+
+    // Post-dominator bitsets over 0..=n where bit `n` is the virtual EXIT node.
+    let words = (n + 1).div_ceil(64);
+    let mut postdom: Vec<Vec<u64>> = vec![vec![0_u64; words]; n + 1];
+    if let Some(exit_row) = postdom.get_mut(n) {
+        bit_set(exit_row, n);
+    }
+    for (b, &reaches) in can_reach_exit.iter().enumerate() {
+        if let Some(row) = postdom.get_mut(b) {
+            if reaches {
+                row.fill(u64::MAX);
+                let rem = (n + 1) % 64;
+                if rem != 0
+                    && let Some(last) = row.last_mut()
+                {
+                    *last &= (1_u64 << rem) - 1;
+                }
+            } else {
+                bit_set(row, b);
+            }
+        }
+    }
+    let mut tmp = vec![0_u64; words];
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for b in (0..n).rev() {
+            if !can_reach_exit.get(b).copied().unwrap_or(false) {
+                continue;
+            }
+            let exit_succs: Vec<usize> = succs.get(b).map_or_default(|s_list| {
+                s_list
+                    .iter()
+                    .copied()
+                    .filter(|&s| can_reach_exit.get(s).copied().unwrap_or(false))
+                    .collect()
+            });
+            if let Some(&first) = exit_succs.first() {
+                if let Some(first_row) = postdom.get(first) {
+                    tmp.copy_from_slice(first_row);
+                }
+                for &s in exit_succs.iter().skip(1) {
+                    if let Some(s_row) = postdom.get(s) {
+                        for (t, &w) in tmp.iter_mut().zip(s_row) {
+                            *t &= w;
+                        }
+                    }
+                }
+            } else if let Some(exit_row) = postdom.get(n) {
+                tmp.copy_from_slice(exit_row);
+            }
+            bit_set(&mut tmp, b);
+            if let Some(dst) = postdom.get_mut(b)
+                && *dst != tmp
+            {
+                dst.copy_from_slice(&tmp);
+                changed = true;
+            }
+        }
+    }
+
+    let pdom_size: Vec<u32> = (0..n)
+        .map(|b| {
+            postdom
+                .get(b)
+                .map_or(0, |row| row.iter().map(|w| w.count_ones()).sum())
+        })
+        .collect();
+    let ipdom: Vec<Option<usize>> = (0..n)
+        .map(|b| {
+            if !can_reach_exit.get(b).copied().unwrap_or(false) {
+                return None;
+            }
+            let row = postdom.get(b)?;
+            (0..n)
+                .filter(|&d| d != b && bit_has(row, d))
+                .max_by_key(|&d| pdom_size.get(d).copied().unwrap_or(0))
+        })
+        .collect();
+
+    let mut cd_parents: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for (x, x_succs) in succs.iter().enumerate() {
+        if x_succs.len() <= 1 {
+            continue;
+        }
+        let x_ipdom = ipdom.get(x).copied().flatten();
+        for &s in x_succs {
+            if !can_reach_exit.get(s).copied().unwrap_or(false) {
+                let mut seen = FxHashSet::default();
+                let mut queue = std::collections::VecDeque::new();
+                if seen.insert(s) {
+                    queue.push_back(s);
+                }
+                while let Some(cur) = queue.pop_front() {
+                    if let Some(parents) = cd_parents.get_mut(cur)
+                        && !parents.contains(&x)
+                    {
+                        parents.push(x);
+                    }
+                    if let Some(cur_succs) = succs.get(cur) {
+                        for &next in cur_succs {
+                            if !can_reach_exit.get(next).copied().unwrap_or(false)
+                                && seen.insert(next)
+                            {
+                                queue.push_back(next);
+                            }
+                        }
+                    }
+                }
+                continue;
+            }
+            let mut visited = FxHashSet::default();
+            let mut runner = Some(s);
+            while let Some(r) = runner {
+                if Some(r) == x_ipdom || !visited.insert(r) {
+                    break;
+                }
+                if let Some(parents) = cd_parents.get_mut(r)
+                    && !parents.contains(&x)
+                {
+                    parents.push(x);
+                }
+                runner = ipdom.get(r).copied().flatten();
+            }
+        }
+    }
+
+    (succs, cd_parents)
+}
+
+/// Backward dependency slice of `SV_Position` `dx.op.storeOutput` calls in `blocks`.
+///
+/// Includes value operands, `phi` incoming values and control-dependent branch terminators, and
+/// `store`s feeding local `alloca`s.
+#[must_use]
+fn position_fast_math_slice(
+    blocks: &[sys::BasicBlockRef],
+    pos_output_ids: &FxHashSet<u32>,
+) -> FxHashSet<sys::ValueRef> {
+    let mut slice = FxHashSet::default();
+    if blocks.is_empty() || pos_output_ids.is_empty() {
+        return slice;
+    }
+
+    let n = blocks.len();
+    let mut block_idx = FxHashMap::default();
+    for (i, &bb) in blocks.iter().enumerate() {
+        block_idx.insert(bb, i);
+    }
+
+    let (succs, cd_parents) = compute_control_dependence(blocks, &block_idx);
+
+    let mut alloca_stores: FxHashMap<sys::ValueRef, Vec<sys::ValueRef>> = FxHashMap::default();
+    let mut worklist: Vec<sys::ValueRef> = Vec::new();
+    let mut seeded_blocks = vec![false; n];
+    let push_inst =
+        |inst: sys::ValueRef, slice: &mut FxHashSet<sys::ValueRef>, wl: &mut Vec<sys::ValueRef>| {
+            if inst.is_null() {
+                return;
+            }
+            // SAFETY: `inst` is a live LLVM value of the module.
+            let is_inst = !unsafe { sys::is_a_instruction(inst) }.is_null();
+            if is_inst && slice.insert(inst) {
+                wl.push(inst);
+            }
+        };
+    let push_block_cd = |bb_i: usize,
+                         seeded: &mut [bool],
+                         slice: &mut FxHashSet<sys::ValueRef>,
+                         wl: &mut Vec<sys::ValueRef>| {
+        let Some(flag) = seeded.get_mut(bb_i) else {
+            return;
+        };
+        if *flag {
+            return;
+        }
+        *flag = true;
+        let mut stack = vec![bb_i];
+        while let Some(cur) = stack.pop() {
+            let Some(parents) = cd_parents.get(cur) else {
+                continue;
+            };
+            for &parent in parents {
+                if let Some(&parent_bb) = blocks.get(parent) {
+                    // SAFETY: `parent_bb` is a live basic block.
+                    let term = unsafe { sys::get_basic_block_terminator(parent_bb) };
+                    push_inst(term, slice, wl);
+                }
+                if let Some(parent_seeded) = seeded.get_mut(parent)
+                    && !*parent_seeded
+                {
+                    *parent_seeded = true;
+                    stack.push(parent);
+                }
+            }
+        }
+    };
+
+    for (bb_i, &bb) in blocks.iter().enumerate() {
+        for_each_instruction(bb, |inst| {
+            // SAFETY: `inst` is a live instruction of `bb`.
+            if !unsafe { sys::is_a_store_inst(inst) }.is_null() {
+                // SAFETY: StoreInst operand 1 is the destination pointer.
+                let ptr = unsafe { sys::get_operand(inst, 1) };
+                let base = strip_pointer_casts(ptr);
+                // SAFETY: `base` is a live value of the module.
+                if !unsafe { sys::is_a_alloca_inst(base) }.is_null() {
+                    alloca_stores.entry(base).or_default().push(inst);
+                }
+            }
+            if is_call(inst) && op_code(inst) == op::STORE_OUTPUT {
+                let sig_id = const_u32(raw_arg(inst, 1), u32::MAX);
+                if pos_output_ids.contains(&sig_id) {
+                    push_inst(inst, &mut slice, &mut worklist);
+                    push_block_cd(bb_i, &mut seeded_blocks, &mut slice, &mut worklist);
+                }
+            }
+        });
+    }
+
+    while let Some(inst) = worklist.pop() {
+        // SAFETY: `inst` is a live instruction of the module.
+        if !unsafe { sys::is_a_load_inst(inst) }.is_null() {
+            // SAFETY: LoadInst operand 0 is the source pointer.
+            let base = strip_pointer_casts(unsafe { sys::get_operand(inst, 0) });
+            if let Some(stores) = alloca_stores.get(&base) {
+                for &st in stores {
+                    push_inst(st, &mut slice, &mut worklist);
+                    // SAFETY: `st` is an instruction inside one of `blocks`.
+                    let st_bb = unsafe { sys::get_instruction_parent(st) };
+                    if let Some(&st_idx) = block_idx.get(&st_bb) {
+                        push_block_cd(st_idx, &mut seeded_blocks, &mut slice, &mut worklist);
+                    }
+                }
+            }
+        }
+        // SAFETY: `inst` is a live instruction of the module.
+        if !unsafe { sys::is_aphi_node(inst) }.is_null() {
+            // SAFETY: `inst` is a PHINode.
+            let incoming = unsafe { sys::count_incoming(inst) };
+            for i in 0..incoming {
+                // SAFETY: `i < incoming`.
+                let val = unsafe { sys::get_incoming_value(inst, i) };
+                push_inst(val, &mut slice, &mut worklist);
+                // SAFETY: `i < incoming`.
+                let inc_bb = unsafe { sys::get_incoming_block(inst, i) };
+                if let Some(&inc_idx) = block_idx.get(&inc_bb) {
+                    if succs.get(inc_idx).is_some_and(|s| s.len() > 1) {
+                        // SAFETY: `inc_bb` is a live basic block.
+                        let term = unsafe { sys::get_basic_block_terminator(inc_bb) };
+                        push_inst(term, &mut slice, &mut worklist);
+                    }
+                    push_block_cd(inc_idx, &mut seeded_blocks, &mut slice, &mut worklist);
+                }
+            }
+        }
+        // SAFETY: `inst` is an instruction of the module.
+        let num_ops = unsafe { sys::get_num_operands(inst) };
+        for i in 0..u32::try_from(num_ops).unwrap_or(0) {
+            // SAFETY: `i < num_ops`.
+            let op = unsafe { sys::get_operand(inst, i) };
+            push_inst(op, &mut slice, &mut worklist);
+        }
+    }
+
+    slice
 }
 
 /// The address space of the pointer value `v`.

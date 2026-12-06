@@ -502,3 +502,18 @@ fn agility_feature_caps_match_uma_and_numa() {
         0
     );
 }
+
+#[test]
+fn options4_reports_native_16bit_only_when_opted_in() {
+    use dxmt_core::settings::Flags;
+
+    let default_opts = options4_from_flags(Flags::BARRIER_PRECISE | Flags::DSV_PRUNE);
+    assert_eq!(default_opts.msaa64_kb_aligned_texture_supported, 1);
+    assert_eq!(default_opts.shared_resource_compatibility_tier, 0);
+    assert_eq!(default_opts.native16_bit_shader_ops_supported, 0);
+
+    let opted_in_opts = options4_from_flags(Flags::NATIVE_16BIT_OPS);
+    assert_eq!(opted_in_opts.msaa64_kb_aligned_texture_supported, 1);
+    assert_eq!(opted_in_opts.shared_resource_compatibility_tier, 0);
+    assert_eq!(opted_in_opts.native16_bit_shader_ops_supported, 1);
+}

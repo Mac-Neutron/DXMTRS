@@ -48,3 +48,9 @@ unsafe extern "system" {
     ) -> i32;
     pub fn GetMonitorInfoW(monitor: *mut c_void, info: *mut MonitorInfoExW) -> i32;
 }
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    pub fn GetModuleHandleA(module_name: *const u8) -> *mut c_void;
+}

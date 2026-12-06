@@ -34,7 +34,8 @@ impl<'cx> Lowering<'_, 'cx> {
         let arg = |i| self.arg(call, i);
         let ty = call.ty();
         let done = |v: Val<'cx>| -> Result<Option<Val<'cx>>, Error> { Ok(Some(v)) };
-        let un = |op: FpUnOp| done(air.create_fp_un_op(op, arg(1)?, true)?);
+        let fast = !self.precise(call);
+        let un = |op: FpUnOp| done(air.create_fp_un_op(op, arg(1)?, fast)?);
         let i32_ty = tcx.int(32);
         let int = |v: u32| self.int(v);
 
@@ -226,6 +227,7 @@ impl<'cx> Lowering<'_, 'cx> {
 
             // (acc, ax, ay, bx, by): acc + a.x*b.x + a.y*b.y, in float
             op::DOT2_ADD_HALF => {
+                let _fmf = self.safe_fast_math_guard(call);
                 let f = |i| Ok::<_, Error>(b.fpext(arg(i)?, tcx.float()));
                 let x = b.fmul(f(2)?, f(4)?);
                 let y = b.fmul(f(3)?, f(5)?);
@@ -308,7 +310,7 @@ impl<'cx> Lowering<'_, 'cx> {
     ///
     /// The kind is looked up (and so registered in the context, which the bitcode lists) only
     /// for an instruction with metadata, as `Instruction::getMetadata` does.
-    fn precise(&self, call: Val<'cx>) -> bool {
+    pub(super) fn precise(&self, call: Val<'cx>) -> bool {
         // SAFETY: an instruction of the module.
         if unsafe { sys::has_metadata(call.raw()) } == 0 {
             return false;

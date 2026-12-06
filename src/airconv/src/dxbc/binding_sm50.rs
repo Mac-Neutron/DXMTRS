@@ -232,7 +232,11 @@ pub fn get_argument<'cx>(
     let arg = function.param(tcx, table).ok_or_else(not_a_table)?;
     let st = tcx.pointee(arg.ty()).ok_or_else(not_a_table)?;
     let field = tcx.field(st, index).ok_or_else(not_a_table)?;
-    Ok(b.load(field, b.struct_gep(st, arg, index)))
+    let load = b.load(field, b.struct_gep(st, arg, index));
+    if tcx.addrspace(arg.ty()) == Some(2) {
+        b.mark_invariant_load(load);
+    }
+    Ok(load)
 }
 
 /// A view's texel type for the AIR builder (`to_air_scaler_type`, doubles read as float).

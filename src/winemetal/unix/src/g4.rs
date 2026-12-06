@@ -558,6 +558,51 @@ pub unsafe extern "C-unwind" fn mtl_library_new_function(args: *mut c_void) -> i
     STATUS_SUCCESS
 }
 
+/// Builds a `MTLComputePipelineState` from `info` with optional threadgroup cap.
+fn create_compute_pso(
+    device_handle: u64,
+    info: &WMTComputePipelineInfo,
+    max_threads: u32,
+) -> (u64, u64) {
+    let descriptor = MTLComputePipelineDescriptor::new();
+    descriptor.setComputeFunction(function(info.compute_function));
+    // SAFETY: a flag.
+    unsafe {
+        descriptor.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(flag(
+            info.tgsize_is_multiple_of_sgwidth,
+        ));
+    }
+    descriptor.setSupportIndirectCommandBuffers(flag(info.support_indirect_command_buffers));
+    if max_threads > 0 && max_threads <= 1024 {
+        descriptor.setMaxTotalThreadsPerThreadgroup(u64_to_usize(u64::from(max_threads)));
+    }
+    set_immutable(&descriptor.buffers(), info.immutable_buffers);
+    if let Some(archives) = lookup_archives(
+        info.num_binary_archives_for_lookup,
+        info.binary_archives_for_lookup,
+    ) {
+        descriptor.setBinaryArchives(Some(&archives));
+    }
+    let options = pipeline_option(info.fail_on_binary_archive_miss);
+    let (pso, error) = with_error(|error| {
+        device(device_handle)?.new_compute_pipeline_state(
+            &descriptor,
+            options,
+            ptr::null_mut(),
+            error,
+        )
+    });
+    let ret_pso = ret_owned(pso);
+    let failed = error.is_some();
+    let ret_error = ret_owned(error);
+    if !failed {
+        add_functions(info.binary_archive_for_serialization, |a, e| {
+            a.add_compute(&descriptor, e)
+        });
+    }
+    (ret_pso, ret_error)
+}
+
 /// Slot 29: a compute pipeline state.
 ///
 /// # Safety
@@ -572,35 +617,41 @@ pub unsafe extern "C-unwind" fn mtl_device_new_compute_pipeline_state(args: *mut
     let Some(info) = (unsafe { mem_ref::<WMTComputePipelineInfo>(p.info) }) else {
         return STATUS_SUCCESS;
     };
-    let descriptor = MTLComputePipelineDescriptor::new();
-    descriptor.setComputeFunction(function(info.compute_function));
-    // SAFETY: a flag.
-    unsafe {
-        descriptor.setThreadGroupSizeIsMultipleOfThreadExecutionWidth(flag(
-            info.tgsize_is_multiple_of_sgwidth,
-        ));
-    }
-    descriptor.setSupportIndirectCommandBuffers(flag(info.support_indirect_command_buffers));
-    set_immutable(&descriptor.buffers(), info.immutable_buffers);
-    if let Some(archives) = lookup_archives(
-        info.num_binary_archives_for_lookup,
-        info.binary_archives_for_lookup,
-    ) {
-        descriptor.setBinaryArchives(Some(&archives));
-    }
-    let options = pipeline_option(info.fail_on_binary_archive_miss);
-    let (pso, error) = with_error(|error| {
-        device(p.device)?.new_compute_pipeline_state(&descriptor, options, ptr::null_mut(), error)
-    });
-    p.ret_pso = ret_owned(pso);
-    let failed = error.is_some();
-    p.ret_error = ret_owned(error);
-    if !failed {
-        add_functions(info.binary_archive_for_serialization, |a, e| {
-            a.add_compute(&descriptor, e)
-        });
-    }
+    let (pso, error) = create_compute_pso(p.device, info, 0);
+    p.ret_pso = pso;
+    p.ret_error = error;
     STATUS_SUCCESS
+}
+
+/// Native compute pipeline creation with `maxTotalThreadsPerThreadgroup` hint.
+///
+/// # Safety
+///
+/// `info` must point to a valid `WMTComputePipelineInfo` (or be null, returning `0`), and
+/// `err_out`, if non-null, must point to writable `u64` storage.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn wmt_native_new_compute_pipeline_state(
+    device: u64,
+    info: *const WMTComputePipelineInfo,
+    max_threads: u32,
+    err_out: *mut u64,
+) -> u64 {
+    let _guard = AbortOnPanic;
+    if info.is_null() {
+        if !err_out.is_null() {
+            // SAFETY: caller guarantees `err_out` is writable when non-null.
+            unsafe { err_out.write(0) };
+        }
+        return 0;
+    }
+    // SAFETY: `info` is non-null and valid per caller contract.
+    let info_ref = unsafe { &*info };
+    let (pso, error) = create_compute_pso(device, info_ref, max_threads);
+    if !err_out.is_null() {
+        // SAFETY: caller guarantees `err_out` is writable when non-null.
+        unsafe { err_out.write(error) };
+    }
+    pso
 }
 
 /// The render pipeline descriptor slots 34 and 156 share.

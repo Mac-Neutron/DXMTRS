@@ -1632,3 +1632,43 @@ fn copy_rows_refuses_a_row_past_either_end() {
     );
     assert_eq!(dst, [0; 8], "a refused copy writes nothing");
 }
+
+/// A plain texture's first upload carries its whole level while the GPU holds nothing of it.
+#[test]
+fn a_never_uploaded_plain_texture_uploads_its_whole_level() {
+    for usage in [0, D3DUSAGE_DYNAMIC] {
+        assert!(
+            first_upload_carries_level(false, false, usage),
+            "usage {usage:#x}"
+        );
+    }
+}
+
+/// A level a GPU operation wrote uploads what was written: the GPU holds the rest.
+#[test]
+fn a_never_uploaded_level_the_gpu_holds_uploads_what_was_written() {
+    assert!(!first_upload_carries_level(false, true, 0));
+}
+
+/// An uploaded level narrows its uploads to what was written.
+#[test]
+fn an_uploaded_level_uploads_what_was_written() {
+    for usage in [0, D3DUSAGE_DYNAMIC, D3DUSAGE_RENDERTARGET] {
+        for gpu_holds in [false, true] {
+            assert!(
+                !first_upload_carries_level(true, gpu_holds, usage),
+                "usage {usage:#x}, gpu_holds {gpu_holds}"
+            );
+        }
+    }
+}
+
+/// A never-uploaded render target uploads what was written: drawing defines the rest.
+#[test]
+fn a_never_uploaded_render_target_uploads_what_was_written() {
+    assert!(!first_upload_carries_level(
+        false,
+        false,
+        D3DUSAGE_RENDERTARGET
+    ));
+}

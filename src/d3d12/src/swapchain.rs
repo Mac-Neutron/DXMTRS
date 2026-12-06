@@ -62,6 +62,8 @@ use crate::{
 
 /// Default maximum frame latency (`kSwapchainLatency`, `d3d12_swapchain.cpp:40`).
 const SWAPCHAIN_LATENCY: u32 = 1;
+/// `DXGI_SWAP_EFFECT_FLIP_DISCARD`.
+const DXGI_SWAP_EFFECT_FLIP_DISCARD: u32 = 4;
 
 /// `DUPLICATE_SAME_ACCESS` (`winnt.h`).
 const DUPLICATE_SAME_ACCESS: u32 = 2;
@@ -288,6 +290,10 @@ impl ComRefCounted for SwapChain {
 
 impl Drop for SwapChain {
     fn drop(&mut self) {
+        if !self.queue.is_null() {
+            // SAFETY: `self.queue` outlives `SwapChain` backbuffers.
+            unsafe { (*self.queue).flush_deferred_present_copy() };
+        }
         if self.native_view != 0 {
             // SAFETY: `self.native_view` was created by `CreateMetalViewFromHWND`.
             unsafe { ReleaseMetalView(self.native_view) };
@@ -565,6 +571,10 @@ unsafe fn resize_buffers(
     }
     sc.apply_layer_props(&state);
     state.backbuffer_desc.format = state.desc.format;
+    if !sc.queue.is_null() {
+        // SAFETY: `sc.queue` outlives `SwapChain` backbuffers.
+        unsafe { (*sc.queue).flush_deferred_present_copy() };
+    }
     state.backbuffers.clear();
     let count = if buffer_count == 0 {
         state.desc.buffer_count
@@ -572,6 +582,13 @@ unsafe fn resize_buffers(
         state.desc.buffer_count = buffer_count;
         buffer_count
     };
+    let flip_discard_queue =
+        if state.desc.swap_effect == DXGI_SWAP_EFFECT_FLIP_DISCARD && !sc.queue.is_null() {
+            // SAFETY: `sc.queue` is a live `Queue`.
+            Some(unsafe { (*sc.queue).pool_id() })
+        } else {
+            None
+        };
     let mut heap_props = HeapProperties {
         r#type: D3D12_HEAP_TYPE_CUSTOM,
         cpu_page_property: 0,
@@ -606,6 +623,10 @@ unsafe fn resize_buffers(
         if hr < 0 || raw_res.is_null() {
             state.backbuffers.clear();
             return E_FAIL;
+        }
+        if let Some(qid) = flip_discard_queue {
+            // SAFETY: `raw_res` is a freshly created `Resource` uniquely owned here.
+            unsafe { (*raw_res.cast::<Resource>()).swapchain_flip_discard_queue = Some(qid) };
         }
         // SAFETY: `raw_res` is a non-null `Resource` returned with one public reference.
         let bb = unsafe { Backbuffer::adopt(raw_res.cast::<Resource>()) };

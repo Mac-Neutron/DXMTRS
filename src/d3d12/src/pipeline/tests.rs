@@ -16,7 +16,10 @@ use crate::{
     },
     com::{D3D12_ERROR_DRIVER_VERSION_MISMATCH, E_INVALIDARG, IID_ID3D12_PIPELINE_LIBRARY1, S_OK},
     pipeline::{
-        graphics::{extract_input_layout, hash_graphics_desc, parse_input_signature},
+        graphics::{
+            extract_input_layout, hash_graphics_desc, hash_graphics_metal_pso_desc,
+            parse_input_signature,
+        },
         library::{PipelineLibrary, create_pipeline_library},
         record::{
             Blob, HEADER_SIZE, Kind, MAGIC, Recorder, checksum, serialize_compute,
@@ -604,4 +607,81 @@ fn graphics_hash_skips_padding() {
     // SAFETY: as above.
     let c = unsafe { hash_graphics_desc((&raw const other).cast()) };
     assert_ne!(a, c);
+}
+
+#[test]
+fn metal_pso_hash_deduplicates_dynamic_raster_depth_and_node_mask() {
+    let base = plain_graphics_desc();
+    // SAFETY: `base` is valid and holds no pointers to dereference.
+    let base_desc_hash = unsafe { hash_graphics_desc((&raw const base).cast()) };
+    // SAFETY: as above.
+    let base_metal_hash = unsafe { hash_graphics_metal_pso_desc((&raw const base).cast()) };
+
+    let mut diff_cull = plain_graphics_desc();
+    diff_cull.rasterizer_state.cull_mode = 3;
+    // SAFETY: `diff_cull` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_cull_desc_hash = unsafe { hash_graphics_desc((&raw const diff_cull).cast()) };
+    assert_ne!(diff_cull_desc_hash, base_desc_hash);
+    // SAFETY: `diff_cull` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_cull_metal_hash =
+        unsafe { hash_graphics_metal_pso_desc((&raw const diff_cull).cast()) };
+    assert_eq!(diff_cull_metal_hash, base_metal_hash);
+
+    let mut diff_depth = plain_graphics_desc();
+    diff_depth.depth_stencil_state.depth_enable = 0;
+    // SAFETY: `diff_depth` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_depth_desc_hash = unsafe { hash_graphics_desc((&raw const diff_depth).cast()) };
+    assert_ne!(diff_depth_desc_hash, base_desc_hash);
+    // SAFETY: `diff_depth` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_depth_metal_hash =
+        unsafe { hash_graphics_metal_pso_desc((&raw const diff_depth).cast()) };
+    assert_eq!(diff_depth_metal_hash, base_metal_hash);
+
+    let mut diff_node = plain_graphics_desc();
+    diff_node.node_mask = 2;
+    // SAFETY: `diff_node` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_node_desc_hash = unsafe { hash_graphics_desc((&raw const diff_node).cast()) };
+    assert_ne!(diff_node_desc_hash, base_desc_hash);
+    // SAFETY: `diff_node` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_node_metal_hash =
+        unsafe { hash_graphics_metal_pso_desc((&raw const diff_node).cast()) };
+    assert_eq!(diff_node_metal_hash, base_metal_hash);
+
+    let mut diff_rtv = plain_graphics_desc();
+    diff_rtv.rtv_formats[0] = 28;
+    // SAFETY: `diff_rtv` is a valid stack descriptor with null/empty embedded pointers.
+    let diff_rtv_metal_hash = unsafe { hash_graphics_metal_pso_desc((&raw const diff_rtv).cast()) };
+    assert_ne!(diff_rtv_metal_hash, base_metal_hash);
+}
+
+#[test]
+fn max_threads_hint_computes_product_and_clamps_out_of_range_to_zero() {
+    use winemetal_wire::WMTSize;
+
+    use crate::pipeline::compute::max_threads_hint;
+
+    let cases = [
+        ((8, 8, 1), true, 64),
+        ((32, 32, 1), true, 1024),
+        ((64, 1, 1), false, 0),
+        ((0, 8, 1), true, 0),
+        ((1025, 1, 1), true, 0),
+        ((u64::MAX, 2, 1), true, 0),
+        ((8, 4, 2), true, 64),
+        ((16, 16, 8), true, 0),
+        ((8, 8, 0), true, 0),
+    ];
+    for ((width, height, depth), enabled, expected) in cases {
+        assert_eq!(
+            max_threads_hint(
+                WMTSize {
+                    width,
+                    height,
+                    depth,
+                },
+                enabled,
+            ),
+            expected
+        );
+    }
 }

@@ -21,8 +21,9 @@ use winemetal_sys::{
         WMT_PIXEL_FORMAT_RGBA8_UINT, WMT_PIXEL_FORMAT_RGBA8_UNORM,
         WMT_PIXEL_FORMAT_RGBA8_UNORM_S_RGB, WMT_PIXEL_FORMAT_RGBA16_FLOAT,
         WMT_PIXEL_FORMAT_RGBA16_SINT, WMT_PIXEL_FORMAT_RGBA16_SNORM, WMT_PIXEL_FORMAT_RGBA16_UINT,
-        WMT_PIXEL_FORMAT_RGBA16_UNORM, WMT_TEXTURE_TYPE_CUBE, WMT_TEXTURE_TYPE_CUBE_ARRAY,
-        WMT_TEXTURE_TYPE1D_ARRAY, WMT_TEXTURE_TYPE2D_ARRAY, WMT_TEXTURE_TYPE2D_MULTISAMPLE,
+        WMT_PIXEL_FORMAT_RGBA16_UNORM, WMT_TEXTURE_FLAG_LOSSLESS, WMT_TEXTURE_TYPE_CUBE,
+        WMT_TEXTURE_TYPE_CUBE_ARRAY, WMT_TEXTURE_TYPE1D_ARRAY, WMT_TEXTURE_TYPE2D,
+        WMT_TEXTURE_TYPE2D_ARRAY, WMT_TEXTURE_TYPE2D_MULTISAMPLE,
         WMT_TEXTURE_TYPE2D_MULTISAMPLE_ARRAY, WMT_TEXTURE_TYPE3D, WMTSize,
     },
 };
@@ -33,10 +34,17 @@ use crate::{
     resource::{Buffer, BufferViewDescriptor, BufferViewKey, Texture, TextureViewKey},
 };
 
-/// The threadgroup of every clear: 32 threads in a row.
-const THREADGROUP: WMTSize = WMTSize {
+/// The threadgroup of 1D and buffer clears: 32 threads in a row.
+const THREADGROUP_1D: WMTSize = WMTSize {
     width: 32,
     height: 1,
+    depth: 1,
+};
+
+/// The threadgroup of 2D, 2D-array, and 3D clears: an 8x8 tile (64 threads).
+const THREADGROUP_2D: WMTSize = WMTSize {
+    width: 8,
+    height: 8,
     depth: 1,
 };
 
@@ -115,6 +123,15 @@ impl ClearUav {
         });
         ctx.start_compute_pass();
         let view_format = view.format();
+        if view_format == WMT_PIXEL_FORMAT_RG11B10_FLOAT
+            && (texture.info().flags & WMT_TEXTURE_FLAG_LOSSLESS) != 0
+        {
+            // Lossless RG11B10Float cannot be viewed as R32Uint without corrupting compression
+            // metadata; unpack the 11/11/10-bit unsigned float values to f32 and clear natively.
+            self.color = unpack_rg11b10_float(color[0], color[1], color[2]).map(f32::to_bits);
+            self.set_texture_pipeline(ctx, texture, view, false);
+            return;
+        }
         // These two have no unsigned form of their own: they are read as R32Uint.
         let uint_format = if view_format == WMT_PIXEL_FORMAT_RG11B10_FLOAT
             || view_format == WMT_PIXEL_FORMAT_RGB9E5_FLOAT
@@ -147,7 +164,7 @@ impl ClearUav {
         });
         ctx.start_compute_pass();
         self.color = color.map(f32::to_bits);
-        set_pipeline(ctx, self.pipelines.tbuffer_float.as_ref());
+        set_pipeline(ctx, self.pipelines.tbuffer_float.as_ref(), THREADGROUP_1D);
     }
 
     /// Begins clearing the texel-buffer `view` of `buffer` to an integer colour.
@@ -184,7 +201,7 @@ impl ClearUav {
             });
         }
         set_uint_color(&mut self.color, color, view_format);
-        set_pipeline(ctx, self.pipelines.tbuffer_uint.as_ref());
+        set_pipeline(ctx, self.pipelines.tbuffer_uint.as_ref(), THREADGROUP_1D);
     }
 
     /// Begins clearing `buffer` to a float colour, four floats to a texel.
@@ -200,7 +217,7 @@ impl ClearUav {
         });
         ctx.start_compute_pass();
         self.color = color.map(f32::to_bits);
-        set_pipeline(ctx, self.pipelines.buffer_float.as_ref());
+        set_pipeline(ctx, self.pipelines.buffer_float.as_ref(), THREADGROUP_1D);
     }
 
     /// Begins clearing `buffer` to an integer colour, four words to a texel.
@@ -216,7 +233,7 @@ impl ClearUav {
         });
         ctx.start_compute_pass();
         set_uint_color(&mut self.color, color, 0);
-        set_pipeline(ctx, self.pipelines.buffer_uint.as_ref());
+        set_pipeline(ctx, self.pipelines.buffer_uint.as_ref(), THREADGROUP_1D);
     }
 
     /// Clears a rectangle of the target.
@@ -331,7 +348,11 @@ impl ClearUav {
                 }
             }
         };
-        set_pipeline(ctx, pso.as_ref());
+        let threadgroup = match view.texture_type() {
+            WMT_TEXTURE_TYPE2D | WMT_TEXTURE_TYPE2D_ARRAY | WMT_TEXTURE_TYPE3D => THREADGROUP_2D,
+            _ => THREADGROUP_1D,
+        };
+        set_pipeline(ctx, pso.as_ref(), threadgroup);
     }
 }
 
@@ -387,9 +408,9 @@ const fn shape(texture_type: u32, array_size: u32, depth: u32) -> Shape {
     }
 }
 
-fn set_pipeline<C: SimpleCommandContext>(ctx: &mut C, pso: Option<&Obj>) {
+fn set_pipeline<C: SimpleCommandContext>(ctx: &mut C, pso: Option<&Obj>, threadgroup: WMTSize) {
     if let Some(pso) = pso {
-        ctx.set_compute_pso(pso, THREADGROUP);
+        ctx.set_compute_pso(pso, threadgroup);
     }
 }
 
@@ -471,6 +492,41 @@ const fn set_uint_color(words: &mut [u32; 4], color: [u32; 4], format: u32) {
         }
         _ => *words = color,
     }
+}
+
+/// Unpacks an unsigned mini-float (`bias = 15`, 5-bit exponent) to `f32`.
+const fn unpack_unsigned_float(bits: u32, mantissa_bits: u32) -> f32 {
+    let mant_mask = (1u32 << mantissa_bits) - 1;
+    let mant = bits & mant_mask;
+    let exp = (bits >> mantissa_bits) & 0x1f;
+    if exp == 0 {
+        if mant == 0 {
+            return 0.0;
+        }
+        let lz = mant.leading_zeros();
+        let biased_exp = 144 - mantissa_bits - lz;
+        let norm_mant = (mant << (lz - 8)) & 0x007f_ffff;
+        return f32::from_bits((biased_exp << 23) | norm_mant);
+    }
+    if exp == 31 {
+        if mant == 0 {
+            return f32::INFINITY;
+        }
+        return f32::from_bits(0x7fc0_0000 | (mant << (23 - mantissa_bits)));
+    }
+    let biased_exp = exp + 112;
+    let norm_mant = mant << (23 - mantissa_bits);
+    f32::from_bits((biased_exp << 23) | norm_mant)
+}
+
+/// Unpacks `RG11B10_FLOAT` channel bit patterns (`r:11, g:11, b:10`) to `[f32; 4]` with `a = 0.0`.
+const fn unpack_rg11b10_float(r: u32, g: u32, b: u32) -> [f32; 4] {
+    [
+        unpack_unsigned_float(r & 0x7ff, 6),
+        unpack_unsigned_float(g & 0x7ff, 6),
+        unpack_unsigned_float(b & 0x3ff, 5),
+        0.0,
+    ]
 }
 
 #[cfg(test)]

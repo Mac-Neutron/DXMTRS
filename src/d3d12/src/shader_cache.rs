@@ -87,7 +87,7 @@ pub fn sha1(bytes: &[u8]) -> Sha1Digest {
 /// Computes the 40-byte reflection cache key (`d3d12_shader_cache.cpp:97`).
 #[must_use]
 pub fn reflection_key(digest: &Sha1Digest) -> [u8; 40] {
-    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 2"));
+    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 3"));
     let mut key = [0_u8; 40];
     key[..20].copy_from_slice(digest);
     key[20..].copy_from_slice(&*TAG);
@@ -345,7 +345,7 @@ fn function_key_inner(
     bounds: &str,
     kind_tag: Option<&[u8]>,
 ) -> [u8; 40] {
-    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-function"));
+    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-function 4"));
 
     let mut shaders = Sha1::new();
     shaders.update(first);
@@ -412,8 +412,13 @@ fn probe_on() -> bool {
 }
 
 fn bounds_env() -> &'static str {
-    static BOUNDS: LazyLock<String> =
-        LazyLock::new(|| std::env::var("DXMT_DXIL_BOUNDS").unwrap_or_default());
+    static BOUNDS: LazyLock<String> = LazyLock::new(|| {
+        let mut s = std::env::var("DXMT_DXIL_BOUNDS").unwrap_or_default();
+        if std::env::var("DXMT_AIRCONV_WAVE3").as_deref() == Ok("0") {
+            s.push_str(";w3=0");
+        }
+        s
+    });
     &BOUNDS
 }
 

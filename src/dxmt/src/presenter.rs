@@ -94,6 +94,12 @@ pub struct DXMTPresentMetadata {
     pub max_display_luminance: f32,
 }
 
+/// Encoder handed to [`Presenter`] fence callbacks.
+pub enum PresentFenceEncoder {
+    Render(u64),
+    Blit(u64),
+}
+
 /// `dxmt_presenter_callbacks`: the two callbacks `dxmt_presenter_encode` runs on the encoder.
 ///
 /// Each is called once, during that call, with `ctx` and the present pass's render encoder:
@@ -707,8 +713,10 @@ impl Presenter {
             state.colorspace
         };
         let is_hdr = colorspace & 0b100 != 0;
+        let is_pq = colorspace == WMT_COLOR_SPACE_HDR_PQ;
         let hdr_metadata = if display {
-            Some(state.display_hdr_metadata)
+            (is_hdr && !hdr_metadata_is_empty(&state.display_hdr_metadata))
+                .then_some(state.display_hdr_metadata)
         } else {
             state.hdr_metadata
         };
@@ -719,7 +727,11 @@ impl Presenter {
             unsafe { MetalLayer_setProps(self.layer, &raw const state.layer_props) };
             self.invalidate_drawable();
         }
-        state.fast_blit = state.gamma_version == 0 && !is_hdr && hdr_metadata.is_none();
+        let preview_meta = present_metadata(colorspace, state.display_edr_value, hdr_metadata);
+        let scrgb_unscaled =
+            colorspace == WMT_COLOR_SPACE_HDR_SC_RGB && (preview_meta.edr_scale - 1.0).abs() < 1e-5;
+        state.fast_blit = state.gamma_version == 0
+            && ((!is_hdr && hdr_metadata.is_none()) || (scrgb_unscaled && !is_pq));
         if !state.pipelines_valid {
             state.pipelines_valid = true;
             let requested = state.frame_requested;
@@ -763,7 +775,7 @@ impl Presenter {
         self.frame_done.notify_all();
     }
 
-    /// Draws `backbuffer` to the layer's next drawable in a render pass of `cmdbuf`.
+    /// Draws `backbuffer` to the layer's next drawable in a render or blit pass of `cmdbuf`.
     ///
     /// Returns the drawable.
     ///
@@ -778,8 +790,8 @@ impl Presenter {
         cmdbuf: u64,
         backbuffer: u64,
         metadata: &DXMTPresentMetadata,
-        wait: impl FnOnce(u64),
-        update: impl FnOnce(u64),
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
     ) -> Option<Obj> {
         let drawable = self.acquire_drawable();
         // SAFETY: the caller's promises, forwarded unchanged.
@@ -818,8 +830,32 @@ impl Presenter {
         cmdbuf: u64,
         backbuffer: u64,
         metadata: &DXMTPresentMetadata,
-        wait: impl FnOnce(u64),
-        update: impl FnOnce(u64),
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
+    ) -> Option<Obj> {
+        // SAFETY: the caller's promises, forwarded unchanged.
+        unsafe {
+            self.encode_with_drawable_impl(
+                drawable, cmdbuf, backbuffer, metadata, false, wait, update,
+            )
+        }
+    }
+
+    /// Shared implementation of [`Self::encode_with_drawable`] supporting legacy render-only C FFI.
+    ///
+    /// # Safety
+    ///
+    /// `cmdbuf` and `backbuffer` are live.
+    #[expect(clippy::too_many_arguments)]
+    unsafe fn encode_with_drawable_impl(
+        &self,
+        drawable: Option<Obj>,
+        cmdbuf: u64,
+        backbuffer: u64,
+        metadata: &DXMTPresentMetadata,
+        render_only_fences: bool,
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
     ) -> Option<Obj> {
         // An Arc clone, not a Metal retain: a rebuild may replace them while this frame encodes
         // (frame generation's pacing thread encodes frames whose state is gone).
@@ -873,30 +909,44 @@ impl Presenter {
             let mut info = resolve_pass(backbuffer, texture, sample_count);
             // SAFETY: a live command buffer; `info` is alive for the call.
             let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut info) };
-            wait(encoder);
-            update(encoder);
+            wait(PresentFenceEncoder::Render(encoder));
+            update(PresentFenceEncoder::Render(encoder));
             // SAFETY: the same encoder, ended once; its store action performs the resolve.
             unsafe { MTLCommandEncoder_endEncoding(encoder) };
             return drawable;
         }
         if can_blit {
-            // SAFETY: the caller's promises for `cmdbuf` and `backbuffer`; `texture` is live.
-            unsafe {
-                encode_blit_present(
-                    cmdbuf,
-                    backbuffer,
-                    texture,
-                    (source_width, source_height),
-                    wait,
-                    update,
-                );
+            if render_only_fences {
+                // SAFETY: the caller's promises for `cmdbuf` and `backbuffer`; `texture` is live.
+                unsafe {
+                    encode_blit_present_render_fences(
+                        cmdbuf,
+                        backbuffer,
+                        texture,
+                        (source_width, source_height),
+                        wait,
+                        update,
+                    );
+                }
+            } else {
+                // SAFETY: the caller's promises for `cmdbuf` and `backbuffer`; `texture` is live.
+                unsafe {
+                    encode_blit_present(
+                        cmdbuf,
+                        backbuffer,
+                        texture,
+                        (source_width, source_height),
+                        wait,
+                        update,
+                    );
+                }
             }
             return drawable;
         }
         let mut info = render_pass(texture);
         // SAFETY: a live command buffer (the caller's promise); the info is alive for the call.
         let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut info) };
-        wait(encoder);
+        wait(PresentFenceEncoder::Render(encoder));
         let pipeline = if matched { blit } else { scale };
         let viewport = WMTViewport {
             origin_x: 0.0,
@@ -957,7 +1007,7 @@ impl Presenter {
         unsafe {
             MTLRenderCommandEncoder_encodeCommands(encoder, from_ref(&source).cast::<WmtcmdBase>());
         };
-        update(encoder);
+        update(PresentFenceEncoder::Render(encoder));
         // SAFETY: the same encoder, ended once.
         unsafe { MTLCommandEncoder_endEncoding(encoder) };
         drawable
@@ -973,8 +1023,8 @@ impl Presenter {
         cmdbuf: u64,
         backbuffer: u64,
         args: &D3d9PresentArgs,
-        wait: impl FnOnce(u64),
-        update: impl FnOnce(u64),
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
     ) -> Option<Obj> {
         let drawable = self.acquire_drawable();
         // SAFETY: the drawable or null.
@@ -1090,8 +1140,8 @@ impl Presenter {
         &self,
         cmdbuf: u64,
         quad: &D3d9Quad<'_>,
-        wait: impl FnOnce(u64),
-        update: impl FnOnce(u64),
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
     ) {
         let &D3d9Quad {
             src,
@@ -1109,7 +1159,7 @@ impl Presenter {
         }
         // SAFETY: a live command buffer (the caller's promise); `info` is alive for the call.
         let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut info) };
-        wait(encoder);
+        wait(PresentFenceEncoder::Render(encoder));
         if let Some(pipeline) = pipeline.as_deref() {
             let viewport = WMTViewport {
                 origin_x: 0.0,
@@ -1187,7 +1237,7 @@ impl Presenter {
                 );
             };
         }
-        update(encoder);
+        update(PresentFenceEncoder::Render(encoder));
         // SAFETY: the same encoder, ended once.
         unsafe { MTLCommandEncoder_endEncoding(encoder) };
     }
@@ -1377,6 +1427,7 @@ impl DrawablePrefetcher {
         });
         let worker_shared = Arc::clone(&shared);
         let thread = thread::Builder::new()
+            .name("dxmt-drawable".to_owned())
             .spawn(move || drawable_worker(layer, &worker_shared))
             .ok()?;
         Some(Self {
@@ -1445,6 +1496,12 @@ impl Drop for DrawablePrefetcher {
 }
 
 fn drawable_worker(layer: u64, shared: &DrawableShared) {
+    #[cfg(target_os = "macos")]
+    // SAFETY: `QOS_CLASS_USER_INTERACTIVE` with relative priority `0` is valid for the calling
+    // thread.
+    unsafe {
+        libc::pthread_set_qos_class_self_np(libc::qos_class_t::QOS_CLASS_USER_INTERACTIVE, 0);
+    }
     loop {
         let generation = {
             let state = lock(&shared.state);
@@ -1602,30 +1659,12 @@ struct D3d9State {
     psos: FxHashMap<(D3d9PresentVariant, u32), Option<Arc<Obj>>>,
 }
 
-/// Encodes a direct blit present between `wait` and `update` fence passes.
+/// Encodes a texture-to-texture copy on `blit_encoder`.
 ///
 /// # Safety
 ///
-/// `cmdbuf`, `backbuffer`, and `texture` are live Metal objects.
-unsafe fn encode_blit_present(
-    cmdbuf: u64,
-    backbuffer: u64,
-    texture: u64,
-    size: (u64, u64),
-    wait: impl FnOnce(u64),
-    update: impl FnOnce(u64),
-) {
-    // Keep the fence callbacks on a render encoder, but make it a no-draw, no-store
-    // pass, and put the actual copy on a blit encoder.
-    let mut before = fence_pass(texture);
-    // SAFETY: a live command buffer; `before` is alive for the call.
-    let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut before) };
-    wait(encoder);
-    // SAFETY: the same encoder, ended once.
-    unsafe { MTLCommandEncoder_endEncoding(encoder) };
-
-    // SAFETY: `cmdbuf` is a live command buffer.
-    let blit_encoder = unsafe { MTLCommandBuffer_blitCommandEncoder(cmdbuf) };
+/// `blit_encoder`, `backbuffer`, and `texture` are live Metal objects.
+unsafe fn encode_blit_copy(blit_encoder: u64, backbuffer: u64, texture: u64, size: (u64, u64)) {
     let copy = WmtcmdBlitCopyFromTextureToTexture {
         r#type: WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_TEXTURE,
         reserved: [0; 3],
@@ -1648,13 +1687,62 @@ unsafe fn encode_blit_present(
     unsafe {
         MTLBlitCommandEncoder_encodeCommands(blit_encoder, (&raw const copy).cast::<WmtcmdBase>());
     }
+}
+
+/// Encodes a direct blit present with `wait` and `update` fences on the blit encoder itself.
+///
+/// # Safety
+///
+/// `cmdbuf`, `backbuffer`, and `texture` are live Metal objects.
+unsafe fn encode_blit_present(
+    cmdbuf: u64,
+    backbuffer: u64,
+    texture: u64,
+    size: (u64, u64),
+    wait: impl FnOnce(PresentFenceEncoder),
+    update: impl FnOnce(PresentFenceEncoder),
+) {
+    // SAFETY: `cmdbuf` is a live command buffer.
+    let blit_encoder = unsafe { MTLCommandBuffer_blitCommandEncoder(cmdbuf) };
+    wait(PresentFenceEncoder::Blit(blit_encoder));
+    // SAFETY: `blit_encoder`, `backbuffer`, and `texture` are live Metal objects.
+    unsafe { encode_blit_copy(blit_encoder, backbuffer, texture, size) };
+    update(PresentFenceEncoder::Blit(blit_encoder));
+    // SAFETY: the same encoder, ended once.
+    unsafe { MTLCommandEncoder_endEncoding(blit_encoder) };
+}
+
+/// Legacy C FFI blit present keeping `MTLRenderCommandEncoder` fence callbacks.
+///
+/// # Safety
+///
+/// `cmdbuf`, `backbuffer`, and `texture` are live Metal objects.
+unsafe fn encode_blit_present_render_fences(
+    cmdbuf: u64,
+    backbuffer: u64,
+    texture: u64,
+    size: (u64, u64),
+    wait: impl FnOnce(PresentFenceEncoder),
+    update: impl FnOnce(PresentFenceEncoder),
+) {
+    let mut before = fence_pass(texture);
+    // SAFETY: a live command buffer; `before` is alive for the call.
+    let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut before) };
+    wait(PresentFenceEncoder::Render(encoder));
+    // SAFETY: the same encoder, ended once.
+    unsafe { MTLCommandEncoder_endEncoding(encoder) };
+
+    // SAFETY: `cmdbuf` is a live command buffer.
+    let blit_encoder = unsafe { MTLCommandBuffer_blitCommandEncoder(cmdbuf) };
+    // SAFETY: `blit_encoder`, `backbuffer`, and `texture` are live Metal objects.
+    unsafe { encode_blit_copy(blit_encoder, backbuffer, texture, size) };
     // SAFETY: the same encoder, ended once.
     unsafe { MTLCommandEncoder_endEncoding(blit_encoder) };
 
     let mut after = fence_pass(texture);
     // SAFETY: a live command buffer; `after` is alive for the call.
     let encoder = unsafe { MTLCommandBuffer_renderCommandEncoder(cmdbuf, &raw mut after) };
-    update(encoder);
+    update(PresentFenceEncoder::Render(encoder));
     // SAFETY: the same encoder, ended once.
     unsafe { MTLCommandEncoder_endEncoding(encoder) };
 }
@@ -1691,6 +1779,21 @@ const NO_HDR_METADATA: WMTHDRMetadata = WMTHDRMetadata {
     max_content_light_level: 0,
     max_frame_average_light_level: 0,
 };
+
+const fn hdr_metadata_is_empty(m: &WMTHDRMetadata) -> bool {
+    m.red_primary[0] == 0
+        && m.red_primary[1] == 0
+        && m.green_primary[0] == 0
+        && m.green_primary[1] == 0
+        && m.blue_primary[0] == 0
+        && m.blue_primary[1] == 0
+        && m.white_point[0] == 0
+        && m.white_point[1] == 0
+        && m.max_mastering_luminance == 0
+        && m.min_mastering_luminance == 0
+        && m.max_content_light_level == 0
+        && m.max_frame_average_light_level == 0
+}
 
 /// The lookup texture's row: each curve's point clamped to [0, 1] (a NaN stays), alpha 1.
 fn gamma_lut(ramp: &DXMTGammaRamp) -> Vec<f32> {
@@ -1750,8 +1853,8 @@ fn render_pass(texture: u64) -> WMTRenderPassInfo {
         color.store_action = WMT_STORE_ACTION_STORE;
         color.clear_color.a = 1.0;
     }
-    info.stencil.load_action = WMT_LOAD_ACTION_CLEAR;
-    info.depth.load_action = WMT_LOAD_ACTION_CLEAR;
+    info.stencil.load_action = WMT_LOAD_ACTION_DONT_CARE;
+    info.depth.load_action = WMT_LOAD_ACTION_DONT_CARE;
     info.depth.clear_depth = 1.0;
     info.colors[0].load_action = WMT_LOAD_ACTION_DONT_CARE;
     info.colors[0].texture = texture;
@@ -1990,15 +2093,26 @@ crate::seam_export! {
         // SAFETY: the caller's promise.
         let presenter = unsafe { presenter(p) };
         let wait = |encoder| {
+            let PresentFenceEncoder::Render(encoder) = encoder else {
+                return;
+            };
             // SAFETY: the caller's promise: once, during this call, with its `ctx`.
             unsafe { (callbacks.wait)(callbacks.ctx, encoder) };
         };
         let update = |encoder| {
+            let PresentFenceEncoder::Render(encoder) = encoder else {
+                return;
+            };
             // SAFETY: as above.
             unsafe { (callbacks.update)(callbacks.ctx, encoder) };
         };
+        let drawable = presenter.acquire_drawable();
         // SAFETY: the caller's promise for the command buffer and the backbuffer.
-        let drawable = unsafe { presenter.encode(cmdbuf, backbuffer, metadata, wait, update) };
+        let drawable = unsafe {
+            presenter.encode_with_drawable_impl(
+                drawable, cmdbuf, backbuffer, metadata, true, wait, update,
+            )
+        };
         // The reference goes to the caller, so the `Obj` must not release it.
         drawable.map_or(0, |d| ManuallyDrop::new(d).handle())
     }

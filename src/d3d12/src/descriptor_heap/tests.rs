@@ -416,6 +416,9 @@ fn copy_descriptors_as_cpp() {
                     depth_plane: 1,
                     render_target_array_length: 1,
                     flags: 0,
+                    placed_heap: ptr::null(),
+                    placed_offset: 0,
+                    placed_size: 0,
                 },
             )
         };

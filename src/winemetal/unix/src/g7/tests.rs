@@ -116,10 +116,15 @@ fn a_notification_before_the_start_sets_on_the_loop_thread() {
             destroyed.store(true, Ordering::Relaxed);
         },
     );
-    assert_eq!(
-        set_on.recv_timeout(LIMIT).unwrap(),
-        loop_tid.recv_timeout(LIMIT).unwrap()
-    );
+    let got_set_tid = set_on.recv_timeout(LIMIT).unwrap();
+    let got_loop_tid = loop_tid.recv_timeout(LIMIT).unwrap();
+    #[cfg(not(feature = "native"))]
+    assert_eq!(got_set_tid, got_loop_tid);
+    #[cfg(feature = "native")]
+    {
+        assert_eq!(got_set_tid, thread::current().id());
+        assert_ne!(got_set_tid, got_loop_tid);
+    }
     assert!(!destroyed.load(Ordering::Relaxed));
     drop(owner);
     // SAFETY: the handle's own destroy.

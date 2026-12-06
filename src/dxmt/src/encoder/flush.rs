@@ -51,7 +51,7 @@ use super::{
     },
     place,
 };
-use crate::{arena::Commands, deptrack::FenceSet, scaler::Scaler};
+use crate::{arena::Commands, deptrack::FenceSet, presenter::PresentFenceEncoder, scaler::Scaler};
 
 /// The buffers the chunk's queries are written to, which their readbacks made before the flush.
 ///
@@ -597,27 +597,51 @@ impl Encoder {
     /// As [`Encoder::flush`].
     unsafe fn encode_present(&mut self, cmdbuf: u64, pass: &Pass, present: &Present) {
         let Self { heap, fences, .. } = self;
-        let mut waits = Chain::new();
+        let mut render_waits = Chain::new();
+        let mut blit_waits = Chain::new();
         render_fences(
-            &mut waits,
+            &mut render_waits,
             heap,
             fences,
             &pass.fence_wait,
             WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
         );
-        let mut updates = Chain::new();
+        blit_fences(
+            &mut blit_waits,
+            heap,
+            fences,
+            &pass.fence_wait,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+        );
+        let mut render_updates = Chain::new();
+        let mut blit_updates = Chain::new();
         render_fences(
-            &mut updates,
+            &mut render_updates,
             heap,
             fences,
             &pass.fence_update,
             WMT_RENDER_COMMAND_UPDATE_FENCE,
         );
-        // SAFETY: `encode` hands each callback the present pass's live encoder; the records live
-        // in the encoder's memory.
-        let wait = |encoder| unsafe { render_chain(encoder, &waits) };
-        // SAFETY: as above.
-        let update = |encoder| unsafe { render_chain(encoder, &updates) };
+        blit_fences(
+            &mut blit_updates,
+            heap,
+            fences,
+            &pass.fence_update,
+            WMT_BLIT_COMMAND_UPDATE_FENCE,
+        );
+        let wait = |encoder| match encoder {
+            // SAFETY: `encode` hands each callback the present pass's live encoder; the records
+            // live in the encoder's memory.
+            PresentFenceEncoder::Render(enc) => unsafe { render_chain(enc, &render_waits) },
+            // SAFETY: as above.
+            PresentFenceEncoder::Blit(enc) => unsafe { blit_chain(enc, &blit_waits) },
+        };
+        let update = |encoder| match encoder {
+            // SAFETY: as above.
+            PresentFenceEncoder::Render(enc) => unsafe { render_chain(enc, &render_updates) },
+            // SAFETY: as above.
+            PresentFenceEncoder::Blit(enc) => unsafe { blit_chain(enc, &blit_updates) },
+        };
         let t0 = std::time::Instant::now();
         let drawable = present.d3d9.as_ref().map_or_else(
             || {

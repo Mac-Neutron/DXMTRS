@@ -16,8 +16,8 @@ use mtld3d_core::{
     texture_flags::TextureFlags,
     texture_staging::{
         LockAction, MipShape, PreserveKind, ReleasedLevelFill, StagingWrite, decide_lock_action,
-        decide_staging_write, honoured_lock_flags, is_in_flight, released_level_lock_fill,
-        released_level_write_fill,
+        decide_staging_write, first_upload_carries_level, honoured_lock_flags, is_in_flight,
+        released_level_lock_fill, released_level_write_fill,
     },
 };
 use mtld3d_shared::{
@@ -669,6 +669,33 @@ impl TextureInner {
             && rect.y == 0
             && rect.w >= self.mip_width(level)
             && rect.h >= self.mip_height(level)
+    }
+
+    /// The rectangle an upload of `(face, level)` for a write of `rect` carries.
+    ///
+    /// `rect` once the subresource has been uploaded, and the whole level for
+    /// its first upload ([`first_upload_carries_level`]), whatever its first
+    /// write covered, unless the GPU holds pixels its staging lacks. `face` is
+    /// a cube face and zero for every other texture kind.
+    fn upload_rect(&self, face: u32, level: usize, rect: DirtyRect) -> DirtyRect {
+        let was_uploaded = self.cube.as_deref().map_or_else(
+            || self.was_uploaded.get(level),
+            |cube| {
+                self.cube_subresource_index(face, level)
+                    .and_then(|index| cube.was_uploaded.get(index))
+            },
+        );
+        if was_uploaded.is_some_and(|&uploaded| {
+            first_upload_carries_level(
+                uploaded,
+                self.level_authority.gpu_holds(face, level),
+                self.d3d_usage,
+            )
+        }) {
+            DirtyRect::full(self.mip_width(level), self.mip_height(level))
+        } else {
+            rect
+        }
     }
 
     /// Whether a copy from `src`'s `src_level` reaches every depth slice of `level`.
@@ -4879,7 +4906,11 @@ pub fn core_flush_dirty(ti: &mut TextureInner, core: &mut crate::rt::device::Cor
             let rect = if first_upload {
                 DirtyRect::full(w, h)
             } else {
-                pending.unwrap_or_else(|| DirtyRect::full(w, h))
+                ti.upload_rect(
+                    face,
+                    level,
+                    pending.unwrap_or_else(|| DirtyRect::full(w, h)),
+                )
             };
             // An `AddDirtyRect` or opening upload can publish an unexposed level; zero before read.
             ti.expose_staging(face, level);

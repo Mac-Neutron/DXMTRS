@@ -99,6 +99,7 @@ fn finish_dxil(m: &Module<'_>, msad: bool, samplepos: bool, kind: u32) -> Result
     let refs = module::link_helpers(m, msad, samplepos, true)?;
     dxil::converter::strip_fast_math(m, kind);
     module::optimize(m)?;
+    crate::air::metadata::set_denorms_disable(m);
     writer::write(m, &refs)
 }
 
@@ -111,5 +112,6 @@ fn finish(m: &Module<'_>, flags: ShaderFlags) -> Result<Vec<u8>, Error> {
         true,
     )?;
     module::optimize(m)?;
+    crate::air::metadata::set_denorms_disable(m);
     writer::write(m, &refs)
 }

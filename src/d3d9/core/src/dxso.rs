@@ -8,6 +8,8 @@ mod emit;
 mod ff;
 mod link;
 
+use core::fmt;
+
 use airconv_ir::dxso::{ir, opcode};
 
 /// `log` target used by every call inside this module.
@@ -79,6 +81,133 @@ pub fn color_out_mask(ps: &DxsoProgram) -> u8 {
     let (mask, warnings) = ps.color_out_mask();
     warnings.into_iter().for_each(log_warning);
     mask
+}
+
+/// One constant register file of a shader model.
+#[derive(Debug, PartialEq, Eq)]
+pub enum ConstFile {
+    /// Float constants, `cN`.
+    Float,
+    /// Integer constants, `iN`.
+    Int,
+    /// Boolean constants, `bN`.
+    Bool,
+}
+
+impl ConstFile {
+    /// The register-name prefix of the file in shader assembly.
+    #[must_use]
+    pub const fn prefix(&self) -> char {
+        match self {
+            Self::Float => 'c',
+            Self::Int => 'i',
+            Self::Bool => 'b',
+        }
+    }
+}
+
+/// The stage prefix `vs` or `ps` used in shader profiles and dump file names.
+#[must_use]
+pub const fn shader_type_prefix(shader_type: ShaderType) -> &'static str {
+    match shader_type {
+        ShaderType::Vertex => "vs",
+        ShaderType::Pixel => "ps",
+    }
+}
+
+/// A constant register a shader addresses past its shader model's register file.
+///
+/// Displays as `vs_3_0 uses c256, limit 256`: the shader's profile name, the
+/// highest index the shader uses in the file, and the number of registers the
+/// model gives that file. Version 2.1 is the `vs_2_x` / `ps_2_x` profile.
+#[derive(Debug, PartialEq, Eq)]
+pub struct ConstRegisterViolation {
+    pub file: ConstFile,
+    /// Highest index the shader uses in `file`.
+    pub max_index: u16,
+    /// Registers the shader model gives `file`; every index at or past it is out of range.
+    pub limit: u16,
+    pub shader_type: ShaderType,
+    pub major: u8,
+    pub minor: u8,
+}
+
+impl fmt::Display for ConstRegisterViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            f,
+            "{}_{}_",
+            shader_type_prefix(self.shader_type),
+            self.major
+        )?;
+        if (self.major, self.minor) == (2, 1) {
+            f.write_str("x")?;
+        } else {
+            write!(f, "{}", self.minor)?;
+        }
+        write!(
+            f,
+            " uses {}{}, limit {}",
+            self.file.prefix(),
+            self.max_index,
+            self.limit
+        )
+    }
+}
+
+/// First constant register file where `program` addresses past its shader model's limit.
+///
+/// Reports the float file first, then integer, then boolean. Float files hold
+/// 256 rows for vertex shaders and 8 / 32 / 224 for pixel shader models 1 / 2 / 3.
+/// Integer and boolean files hold 16 registers each starting at `vs_2_0` / `ps_2_x`.
+#[must_use]
+pub fn constant_register_violation(program: &DxsoProgram) -> Option<ConstRegisterViolation> {
+    let is_vertex = program.shader_type == ShaderType::Vertex;
+    let float_limit: u16 = if is_vertex {
+        256
+    } else {
+        match program.major {
+            0 | 1 => 8,
+            2 => 32,
+            _ => 224,
+        }
+    };
+    let has_int_bool_files = if is_vertex {
+        program.major >= 2
+    } else {
+        (program.major, program.minor) >= (2, 1)
+    };
+    let int_bool_limit: u16 = if has_int_bool_files { 16 } else { 0 };
+    let float_max = program
+        .max_const_reg()
+        .into_iter()
+        .chain(program.def_constants.iter().map(|d| d.reg.index))
+        .max();
+    [
+        (ConstFile::Float, float_max, float_limit),
+        (
+            ConstFile::Int,
+            program.max_const_index(RegKind::ConstInt),
+            int_bool_limit,
+        ),
+        (
+            ConstFile::Bool,
+            program.max_const_index(RegKind::ConstBool),
+            int_bool_limit,
+        ),
+    ]
+    .into_iter()
+    .find_map(|(file, max, limit)| {
+        max.filter(|&m| m >= limit)
+            .map(|max_index| ConstRegisterViolation {
+                file,
+                max_index,
+                limit,
+                shader_type: program.shader_type,
+                major: program.major,
+                minor: program.minor,
+            })
+    })
 }
 
 #[cfg(test)]

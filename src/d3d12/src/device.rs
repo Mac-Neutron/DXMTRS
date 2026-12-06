@@ -7,19 +7,43 @@ pub mod residency;
 pub mod temporal;
 pub mod vtbl;
 
-use core::{ffi::c_void, mem::offset_of, ptr};
+use core::{
+    ffi::c_void,
+    mem::offset_of,
+    ptr,
+    sync::atomic::{AtomicU64, Ordering},
+};
 use std::sync::{Arc, Mutex, OnceLock};
 
-use dxmt_core::{fence::EventListener, library::Library, presenter::framegen::TemporalScaler};
+use dxmt_core::{
+    fence::EventListener, library::Library, presenter::framegen::TemporalScaler, resource::Texture,
+};
 use dxmt_util::{com::ComObject, private_data::PrivateData};
 use rustc_hash::FxHashMap;
-use winemetal_sys::{Obj, sm50::SM50_SHADER_METAL_310};
-use winemetal_wire::{WMTFXTemporalDenoisedScalerInfo, WMTFXTemporalScalerInfo};
+use winemetal_sys::{
+    MTLDevice_newBuffer, MTLDevice_newComputePipelineState, MTLDevice_sampleTimestamps, Obj,
+    sm50::SM50_SHADER_METAL_310,
+};
+use winemetal_wire::{
+    MemPtr, WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
+    WMTBufferInfo, WMTComputePipelineInfo, WMTFXTemporalDenoisedScalerInfo,
+    WMTFXTemporalScalerInfo,
+};
 
 use crate::{
     abi::{agility::ID3D12Device14Vtbl, ext::D3D12DeviceExt1Vtbl},
     com::ComRefCounted,
 };
+
+/// Pending full-texture copy into a `FLIP_DISCARD` swapchain backbuffer deferred until `Present`.
+pub struct DeferredPresentCopy {
+    pub queue_pool_id: usize,
+    pub timeline: Option<(Arc<Obj>, u64)>,
+    pub src_tex: Arc<Texture>,
+    pub dst_tex: Arc<Texture>,
+    pub src_handle: u64,
+    pub dst_handle: u64,
+}
 
 /// `MTLD3D12Device` (`d3d12_device.cpp:341-370`).
 ///
@@ -51,6 +75,11 @@ pub struct Device {
     pub upscalers: Mutex<Vec<(WMTFXTemporalScalerInfo, Arc<TemporalScaler>)>>,
     pub denoised_upscalers: Mutex<Vec<(WMTFXTemporalDenoisedScalerInfo, Arc<TemporalScaler>)>>,
     pub timestamp_frequency: OnceLock<u64>,
+    pub min_gpu_ts: u64,
+    pub last_gpu_ts: AtomicU64,
+    pub scatter_timestamps_pso: OnceLock<Option<Obj>>,
+    pub dummy_timestamp_fill: OnceLock<Option<Obj>>,
+    pub deferred_present_copy: Mutex<Option<DeferredPresentCopy>>,
 }
 
 // SAFETY: `adapter` is a thread-safe COM `IMTLDXGIAdapter` pointer owned for the lifetime of `Device`.
@@ -96,7 +125,76 @@ impl Device {
             upscalers: Mutex::new(Vec::new()),
             denoised_upscalers: Mutex::new(Vec::new()),
             timestamp_frequency: OnceLock::new(),
+            min_gpu_ts: 1,
+            last_gpu_ts: AtomicU64::new(1),
+            scatter_timestamps_pso: OnceLock::new(),
+            dummy_timestamp_fill: OnceLock::new(),
+            deferred_present_copy: Mutex::new(None),
         })
+    }
+
+    /// Samples the current Metal GPU timestamp monotonically against `self.last_gpu_ts`.
+    #[must_use]
+    pub fn sample_gpu_ts(&self) -> u64 {
+        let mut ts = self.min_gpu_ts.max(1);
+        if let Some(mtl) = self.mtl.as_ref() {
+            let mut cpu_ts = 0u64;
+            let mut gpu_ts = 0u64;
+            // SAFETY: `mtl` is a live `MTLDevice` and `cpu_ts`/`gpu_ts` are stack locals.
+            unsafe { MTLDevice_sampleTimestamps(mtl.handle(), &raw mut cpu_ts, &raw mut gpu_ts) };
+            ts = ts.max(gpu_ts);
+        }
+        let prev = self.last_gpu_ts.fetch_max(ts, Ordering::Relaxed);
+        ts.max(prev)
+    }
+
+    /// Returns the compute PSO for GPU `dxmt_scatter_timestamps`, lazily compiled once per device.
+    #[must_use]
+    pub fn scatter_timestamps_pso(&self) -> Option<&Obj> {
+        self.scatter_timestamps_pso
+            .get_or_init(|| {
+                let mtl = self.mtl.as_ref()?;
+                let lib = self.library.as_ref()?;
+                let func = lib.function(c"dxmt_scatter_timestamps")?;
+                // SAFETY: `WMTComputePipelineInfo` is a POD C ABI struct of plain integers/pointers.
+                let mut info: WMTComputePipelineInfo = unsafe { core::mem::zeroed() };
+                info.compute_function = func.handle();
+                let mut err_raw = 0u64;
+                // SAFETY: `mtl` is a live `MTLDevice` and `info` references a live `MTLFunction`.
+                let pso = unsafe {
+                    MTLDevice_newComputePipelineState(
+                        mtl.handle(),
+                        &raw const info,
+                        &raw mut err_raw,
+                    )
+                };
+                // SAFETY: adopts +1 reference returned via `err_raw`, if any.
+                let _err = unsafe { Obj::adopt(err_raw) };
+                // SAFETY: adopts +1 reference returned by `MTLDevice_newComputePipelineState`.
+                unsafe { Obj::adopt(pso) }
+            })
+            .as_ref()
+    }
+
+    /// Returns the 16-byte private untracked scratch buffer for dummy end-of-encoder timestamps.
+    #[must_use]
+    pub fn dummy_timestamp_fill(&self) -> Option<&Obj> {
+        self.dummy_timestamp_fill
+            .get_or_init(|| {
+                let mtl = self.mtl.as_ref()?;
+                let mut info = WMTBufferInfo {
+                    length: 16,
+                    options: WMT_RESOURCE_STORAGE_MODE_PRIVATE
+                        | WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+                    memory: MemPtr::NULL,
+                    gpu_address: 0,
+                };
+                // SAFETY: `mtl` is a live `MTLDevice` and `info` is valid for `newBuffer`.
+                let handle = unsafe { MTLDevice_newBuffer(mtl.handle(), &raw mut info) };
+                // SAFETY: adopts +1 reference returned by `MTLDevice_newBuffer`.
+                unsafe { Obj::adopt(handle) }
+            })
+            .as_ref()
     }
 
     /// The 256 KiB device-wide atomic lock table GPU virtual address (`d3d12_device.cpp:1981`).

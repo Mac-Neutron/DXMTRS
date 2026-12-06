@@ -27,24 +27,25 @@ use winemetal_sys::{
     MTLDevice_newBuffer, MTLDevice_newComputePipelineState, MTLDevice_newIndirectCommandBuffer, Obj,
 };
 use winemetal_wire::{
-    MemPtr, WMT_COMPUTE_COMMAND_DISPATCH, WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
-    WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER, WMT_COMPUTE_COMMAND_NOP,
-    WMT_COMPUTE_COMMAND_SET_BUFFER, WMT_COMPUTE_COMMAND_SET_BYTES, WMT_COMPUTE_COMMAND_SET_PSO,
-    WMT_COMPUTE_COMMAND_SET_TEXTURE, WMT_COMPUTE_COMMAND_USE_RESOURCE,
-    WMT_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH, WMT_INDIRECT_COMMAND_TYPE_DRAW,
-    WMT_INDIRECT_COMMAND_TYPE_DRAW_INDEXED, WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE,
-    WMT_LOAD_ACTION_LOAD, WMT_RENDER_COMMAND_DRAW, WMT_RENDER_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
-    WMT_RENDER_COMMAND_NOP, WMT_RENDER_COMMAND_SET_DEPTH_STENCIL_STATE,
-    WMT_RENDER_COMMAND_SET_FRAGMENT_BYTES, WMT_RENDER_COMMAND_SET_PSO,
-    WMT_RENDER_COMMAND_SET_SCISSOR_RECT, WMT_RENDER_COMMAND_SET_STENCIL_REF,
-    WMT_RENDER_COMMAND_SET_VIEWPORT, WMT_RENDER_COMMAND_USE_RESOURCE, WMT_RENDER_STAGE_VERTEX,
+    MemPtr, WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES,
+    WMT_COMPUTE_COMMAND_DISPATCH_THREADS, WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
+    WMT_COMPUTE_COMMAND_MEMORY_BARRIER, WMT_COMPUTE_COMMAND_NOP, WMT_COMPUTE_COMMAND_SET_BUFFER,
+    WMT_COMPUTE_COMMAND_SET_BYTES, WMT_COMPUTE_COMMAND_SET_PSO, WMT_COMPUTE_COMMAND_SET_TEXTURE,
+    WMT_COMPUTE_COMMAND_USE_RESOURCE, WMT_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH,
+    WMT_INDIRECT_COMMAND_TYPE_DRAW, WMT_INDIRECT_COMMAND_TYPE_DRAW_INDEXED, WMT_LOAD_ACTION_CLEAR,
+    WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD, WMT_RENDER_COMMAND_DRAW,
+    WMT_RENDER_COMMAND_EXECUTE_COMMANDS_IN_BUFFER, WMT_RENDER_COMMAND_NOP,
+    WMT_RENDER_COMMAND_SET_DEPTH_STENCIL_STATE, WMT_RENDER_COMMAND_SET_FRAGMENT_BYTES,
+    WMT_RENDER_COMMAND_SET_PSO, WMT_RENDER_COMMAND_SET_SCISSOR_RECT,
+    WMT_RENDER_COMMAND_SET_STENCIL_REF, WMT_RENDER_COMMAND_SET_VIEWPORT,
+    WMT_RENDER_COMMAND_USE_RESOURCE, WMT_RENDER_STAGE_VERTEX,
     WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
     WMT_RESOURCE_STORAGE_MODE_SHARED, WMT_RESOURCE_USAGE_READ, WMT_RESOURCE_USAGE_WRITE,
     WMT_STORE_ACTION_STORE, WMT_TEXTURE_TYPE3D, WMTBufferInfo, WMTComputePipelineInfo,
     WMTIndirectCommandBufferInfo, WMTScissorRect, WMTSize, WMTViewport, WmtcmdBase,
-    WmtcmdComputeDispatch, WmtcmdComputeExecutecommands, WmtcmdComputeSetbuffer,
-    WmtcmdComputeSetbytes, WmtcmdComputeSetpso, WmtcmdComputeSettexture, WmtcmdComputeUseresource,
-    WmtcmdRenderDraw, WmtcmdRenderExecutecommands, WmtcmdRenderSetbytes,
+    WmtcmdComputeDispatch, WmtcmdComputeExecutecommands, WmtcmdComputeMemoryBarrier,
+    WmtcmdComputeSetbuffer, WmtcmdComputeSetbytes, WmtcmdComputeSetpso, WmtcmdComputeSettexture,
+    WmtcmdComputeUseresource, WmtcmdRenderDraw, WmtcmdRenderExecutecommands, WmtcmdRenderSetbytes,
     WmtcmdRenderSetdepthstencilstate, WmtcmdRenderSetpso, WmtcmdRenderSetscissorrect,
     WmtcmdRenderSetstencilref, WmtcmdRenderSetviewport, WmtcmdRenderUseresource,
 };
@@ -148,8 +149,12 @@ pub struct Allocator {
     pub gpu_heap: *mut u8,
     pub gpu_heap_offset: usize,
     pub gpu_heap_buffer_address: u64,
+    pub recording: bool,
+    pub encoder_first: *mut EncoderData,
     pub encoder_last: *mut EncoderData,
     pub encoder_current: *mut EncoderData,
+    pub last_discardable_render: *mut RenderEncoderData,
+    pub open_render_hazard: bool,
     pub encoder_count: usize,
     pub barriers: u32,
     pub joins: Vec<u32>,
@@ -160,7 +165,7 @@ pub struct Allocator {
     pub clears_from: *mut EncoderData,
     pub clears: Vec<*mut ClearEncoderData>,
     pub kept: Vec<*mut ClearEncoderData>,
-    pub encoder_lists: Vec<Box<EncoderData>>,
+    pub encoder_lists: Vec<*mut EncoderData>,
     pub icb: Vec<PooledIcb>,
     pub icb_free: FxHashMap<u64, Vec<PooledIcb>>,
     pub kept_textures: Vec<Arc<Texture>>,
@@ -262,13 +267,36 @@ fn fold_clear_into_render(c: &ClearEncoderData, r: &mut RenderEncoderData, apply
         return false;
     }
     if slot == CLEAR_DEPTH_STENCIL {
-        if apply && (c.clear_dsv & 1) != 0 && r.depth.load_action != WMT_LOAD_ACTION_DONT_CARE {
+        let wrote_depth =
+            apply && (c.clear_dsv & 1) != 0 && r.depth.load_action != WMT_LOAD_ACTION_DONT_CARE;
+        if wrote_depth {
             r.depth.load_action = WMT_LOAD_ACTION_CLEAR;
             r.depth.clear_depth = c.depth_stencil.0;
+            if (r.dsv_explicit_discard & 1) == 0 {
+                r.depth.store_action = WMT_STORE_ACTION_STORE;
+            }
+            r.depth_written = true;
         }
-        if apply && (c.clear_dsv & 2) != 0 && r.stencil.load_action != WMT_LOAD_ACTION_DONT_CARE {
+        let wrote_stencil =
+            apply && (c.clear_dsv & 2) != 0 && r.stencil.load_action != WMT_LOAD_ACTION_DONT_CARE;
+        if wrote_stencil {
             r.stencil.load_action = WMT_LOAD_ACTION_CLEAR;
             r.stencil.clear_stencil = c.depth_stencil.1;
+            if (r.dsv_explicit_discard & 2) == 0 {
+                r.stencil.store_action = WMT_STORE_ACTION_STORE;
+            }
+            r.stencil_written = true;
+        }
+        let wrote_dsv = wrote_depth || wrote_stencil;
+        if wrote_dsv && let Some(att) = c.attachment.as_ref() {
+            let key = att.descriptor_ptr();
+            let count = usize::from(r.base.write_count);
+            if count >= r.base.writes.len() {
+                r.base.writes_unknown = true;
+            } else if !r.base.writes[..count].contains(&key) {
+                r.base.writes[count] = key;
+                r.base.write_count += 1;
+            }
         }
         return true;
     }
@@ -323,8 +351,12 @@ impl Allocator {
             }
         }
 
+        self.recording = false;
+        self.encoder_first = ptr::null_mut();
         self.encoder_current = ptr::null_mut();
         self.encoder_last = ptr::null_mut();
+        self.last_discardable_render = ptr::null_mut();
+        self.open_render_hazard = false;
         self.encoder_count = 0;
         self.discard_tracking = false;
         self.discard_purges.clear();
@@ -342,7 +374,7 @@ impl Allocator {
     }
 
     fn reset_impl(&mut self) -> Hresult {
-        if !self.encoder_last.is_null() {
+        if self.recording {
             return E_FAIL;
         }
         self.destroy_encoders();
@@ -351,9 +383,8 @@ impl Allocator {
     }
 
     fn destroy_encoders(&mut self) {
-        for list_head in &mut self.encoder_lists {
-            let mut cur = list_head.next;
-            list_head.next = ptr::null_mut();
+        for list_head in self.encoder_lists.drain(..) {
+            let mut cur = list_head;
             while !cur.is_null() {
                 // SAFETY: `cur` points to a live `EncoderData` node allocated in `cpu_heap` or
                 // `spilled_cpu_heap`.
@@ -364,7 +395,6 @@ impl Allocator {
                 cur = next;
             }
         }
-        self.encoder_lists.clear();
 
         for heap in self.spilled_cpu_heap.drain(..) {
             if !heap.is_null() {
@@ -375,22 +405,71 @@ impl Allocator {
     }
 
     fn encode_compute_cmd<T>(&mut self, cmd: T) -> *mut T {
-        let ptr = self
-            .allocate_cpu_heap(size_of::<T>(), align_of::<T>())
-            .cast::<T>();
-        // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `T`.
-        unsafe { ptr::write(ptr, cmd) };
-        // SAFETY: `T` is a `WmtcmdCompute*` struct with `WmtcmdBase` at offset 0.
-        let base_ptr = ptr.cast::<WmtcmdBase>();
-        // SAFETY: `base_ptr` was just initialized above.
-        unsafe { (*base_ptr).next = MemPtr::NULL };
-        // SAFETY: `self.encoder_current` is a live `ComputeEncoderData`.
+        crate::list::draw::encode_compute_cmd(self, cmd)
+    }
+
+    /// Emits or coalesces a `WmtcmdComputeMemoryBarrier` since the last dispatch.
+    ///
+    /// Suppressed before any dispatch (`emitted_barrier_scopes == 0xFF`). Otherwise consecutive
+    /// barriers without an intervening dispatch coalesce into a single command whose `scope` is
+    /// the bitwise OR of all requested scopes, suppressing redundant identical-scope barriers.
+    pub fn compute_memory_barrier(&mut self, scope: u8) -> bool {
+        if self.encoder_current.is_null() {
+            return false;
+        }
+        // SAFETY: `self.encoder_current` is a live `EncoderData` node on this allocator.
+        if unsafe { (*self.encoder_current).kind } != EncoderType::Compute {
+            return false;
+        }
+        // SAFETY: `kind == EncoderType::Compute` guarantees `ComputeEncoderData`.
         let compute = unsafe { &mut *self.encoder_current.cast::<ComputeEncoderData>() };
-        // SAFETY: `compute.cmd_tail` points to the last command in `compute`'s chain.
-        unsafe { (*compute.cmd_tail).next = MemPtr::from_ptr(base_ptr.cast::<u8>()) };
-        compute.cmd_tail = base_ptr;
-        compute.base.barriers_last = self.barriers;
-        ptr
+        if (compute.emitted_barrier_scopes & scope) == scope {
+            return false;
+        }
+        compute.emitted_barrier_scopes |= scope;
+        let merged_scope = compute.emitted_barrier_scopes;
+        if !compute.last_barrier_cmd.is_null() {
+            // SAFETY: `last_barrier_cmd` was allocated on this compute command chain and no
+            // dispatch command has executed since it was recorded.
+            unsafe { (*compute.last_barrier_cmd).scope = merged_scope };
+            return true;
+        }
+        // Preserve `barriers_last` so `should_split_compute_for_indirect` and `decide` still see
+        // barriers recorded after the last compute dispatch/execute on this encoder.
+        let saved_barriers_last = compute.base.barriers_last;
+        let cmd_ptr = self.encode_compute_cmd(WmtcmdComputeMemoryBarrier {
+            r#type: WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
+            reserved: [0; 3],
+            next: MemPtr::NULL,
+            scope: merged_scope,
+        });
+        // SAFETY: `self.encoder_current` remains a live `ComputeEncoderData`.
+        unsafe {
+            let cur = &mut *self.encoder_current.cast::<ComputeEncoderData>();
+            cur.last_barrier_cmd = cmd_ptr;
+            cur.base.barriers_last = saved_barriers_last;
+        }
+        true
+    }
+
+    fn prepare_compute_write(&mut self, resource: *const c_void, scope: u8) {
+        if resource.is_null() || self.encoder_current.is_null() {
+            return;
+        }
+        // SAFETY: `self.encoder_current` is a live `EncoderData` node on `self`.
+        if unsafe { (*self.encoder_current).kind } != EncoderType::Compute {
+            return;
+        }
+        // SAFETY: `kind == EncoderType::Compute` guarantees `ComputeEncoderData`.
+        let already_written = unsafe {
+            let enc = &*self.encoder_current;
+            let count = usize::from(enc.write_count);
+            enc.writes_unknown || enc.writes[..count].contains(&resource)
+        };
+        if already_written {
+            self.compute_memory_barrier(scope);
+        }
+        self.writes(resource);
     }
 
     fn encode_render_pre_cmd<T>(&mut self, cmd: T) -> *mut T {
@@ -493,24 +572,26 @@ impl Allocator {
     /// # Errors
     ///
     /// Returns `E_INVALIDARG` if this allocator already has a command list recording on it.
-    pub fn start_record(&mut self) -> Result<*mut EncoderData, Hresult> {
-        if !self.encoder_last.is_null() {
+    pub fn start_record(&mut self) -> Result<(), Hresult> {
+        if self.recording {
             return Err(E_INVALIDARG);
         }
+        self.recording = true;
         self.barriers = 0;
         self.joins.clear();
         self.joins.push(0);
         self.group.clear();
         self.transitions.clear();
         self.clears_from = ptr::null_mut();
+        self.encoder_first = ptr::null_mut();
+        self.encoder_last = ptr::null_mut();
+        self.encoder_current = ptr::null_mut();
+        self.last_discardable_render = ptr::null_mut();
+        self.open_render_hazard = false;
+        self.encoder_count = 0;
         self.discard_tracking = false;
         self.discard_purges.clear();
-
-        let mut head = Box::new(EncoderData::new(EncoderType::Null, 0));
-        let head_ptr: *mut EncoderData = &raw mut *head;
-        self.encoder_lists.push(head);
-        self.encoder_last = head_ptr;
-        Ok(head_ptr)
+        Ok(())
     }
 
     /// Ends recording the active command list on this allocator (`EndRecord`,
@@ -520,17 +601,22 @@ impl Allocator {
     /// # Errors
     ///
     /// Returns `E_FAIL` if this allocator does not currently have a recording command list.
-    pub fn end_record(&mut self) -> Result<usize, Hresult> {
-        if self.encoder_last.is_null() {
+    pub fn end_record(&mut self) -> Result<(*mut EncoderData, usize), Hresult> {
+        if !self.recording {
             return Err(E_FAIL);
         }
         if !self.encoder_current.is_null() {
             self.invalidate_current_pass();
         }
+        self.recording = false;
+        let first = self.encoder_first;
+        self.encoder_first = ptr::null_mut();
         self.encoder_last = ptr::null_mut();
+        self.last_discardable_render = ptr::null_mut();
+        self.open_render_hazard = false;
         let count = self.encoder_count;
         self.encoder_count = 0;
-        Ok(count)
+        Ok((first, count))
     }
 
     /// Closes and links `encoder_current` into the recorded encoder list (`InvalidateCurrentPass`,
@@ -544,13 +630,30 @@ impl Allocator {
         self.decide(current);
         // SAFETY: `current` is a valid `EncoderData` node on this allocator.
         let cur_kind = unsafe { (*current).kind };
-        // SAFETY: `self.encoder_last` is a valid `EncoderData` node on this allocator.
-        let last_kind = unsafe { (*self.encoder_last).kind };
+        // SAFETY: `current` is a valid `EncoderData` node on this allocator.
+        let is_ts_only_blit = cur_kind == EncoderType::Blit && unsafe { (*current).timestamp_only };
+        if cur_kind == EncoderType::Render && !self.open_render_hazard {
+            self.last_discardable_render = current.cast::<RenderEncoderData>();
+        } else if !is_ts_only_blit {
+            self.last_discardable_render = ptr::null_mut();
+        }
+        self.open_render_hazard = false;
+        let last_kind = if self.encoder_last.is_null() {
+            EncoderType::Null
+        } else {
+            // SAFETY: `self.encoder_last` is non-null and valid on this allocator.
+            unsafe { (*self.encoder_last).kind }
+        };
         if cur_kind == EncoderType::Clear && last_kind != EncoderType::Clear {
             self.clears_from = self.encoder_last;
         }
-        // SAFETY: `self.encoder_last` is a valid `EncoderData` node.
-        unsafe { (*self.encoder_last).next = current };
+        if self.encoder_last.is_null() {
+            self.encoder_first = current;
+            self.encoder_lists.push(current);
+        } else {
+            // SAFETY: `self.encoder_last` is a valid `EncoderData` node.
+            unsafe { (*self.encoder_last).next = current };
+        }
         self.encoder_last = current;
         self.encoder_current = ptr::null_mut();
         self.encoder_count += 1;
@@ -565,14 +668,18 @@ impl Allocator {
         }
         // SAFETY: `self.encoder_last` is non-null and valid while recording.
         let last_kind = unsafe { (*self.encoder_last).kind };
-        if last_kind != EncoderType::Clear || self.clears_from.is_null() {
+        if last_kind != EncoderType::Clear {
             return 0;
         }
 
         let mut before = self.clears_from;
         loop {
-            // SAFETY: `before` is a valid node in the active encoder list.
-            let next = unsafe { (*before).next };
+            let next = if before.is_null() {
+                self.encoder_first
+            } else {
+                // SAFETY: `before` is a valid node in the active encoder list.
+                unsafe { (*before).next }
+            };
             if next.is_null() {
                 return 0;
             }
@@ -585,8 +692,12 @@ impl Allocator {
         }
 
         self.clears.clear();
-        // SAFETY: `before` is a valid node in the active encoder list.
-        let mut cur = unsafe { (*before).next };
+        let mut cur = if before.is_null() {
+            self.encoder_first
+        } else {
+            // SAFETY: `before` is a valid node in the active encoder list.
+            unsafe { (*before).next }
+        };
         while !cur.is_null() {
             self.clears.push(cur.cast::<ClearEncoderData>());
             // SAFETY: `cur` is a valid `ClearEncoderData` node in the trailing clear run.
@@ -613,8 +724,13 @@ impl Allocator {
             return 0;
         }
 
-        // SAFETY: `before` is a valid `EncoderData` node in the active encoder list.
-        unsafe { (*before).next = ptr::null_mut() };
+        if before.is_null() {
+            self.encoder_first = ptr::null_mut();
+            self.encoder_lists.pop();
+        } else {
+            // SAFETY: `before` is a valid `EncoderData` node in the active encoder list.
+            unsafe { (*before).next = ptr::null_mut() };
+        }
         self.encoder_last = before;
         self.encoder_count -= self.clears.len();
         self.group.truncate(self.group.len() - self.clears.len());
@@ -786,12 +902,17 @@ impl Allocator {
     }
 
     fn decide_inner(&mut self, e: *mut EncoderData) {
-        if e.is_null() || self.encoder_last.is_null() {
+        if e.is_null() {
             return;
         }
-        // SAFETY: `self.encoder_last` is a valid `EncoderData` node on this allocator.
-        let prev = unsafe { &*self.encoder_last };
-        let (prev_kind, prev_barriers) = (prev.kind, prev.barriers);
+        let precise = settings().enabled(Flags::ORDER_PRECISE);
+        let (prev_kind, prev_barriers) = if self.encoder_last.is_null() {
+            (EncoderType::Null, 0)
+        } else {
+            // SAFETY: `self.encoder_last` is a valid `EncoderData` node on this allocator.
+            let prev = unsafe { &*self.encoder_last };
+            (prev.kind, prev.barriers)
+        };
         // SAFETY: `e` is a valid `EncoderData` node.
         let enc = unsafe { &mut *e };
         enc.position = u32::try_from(self.encoder_count).unwrap_or(u32::MAX);
@@ -800,7 +921,8 @@ impl Allocator {
         let prev_idx = usize::try_from(prev_barriers).unwrap_or(0);
         let joins_after = self.joins.get(last_idx).copied().unwrap_or(0)
             > self.joins.get(prev_idx).copied().unwrap_or(0);
-        enc.join = prev_kind == EncoderType::Null || enc.writes_unknown || joins_after;
+        enc.join =
+            (!precise && prev_kind == EncoderType::Null) || enc.writes_unknown || joins_after;
 
         if enc.join {
             self.group.clear();
@@ -867,6 +989,9 @@ impl Allocator {
         pso: &Compute,
         max_count: usize,
     ) -> *mut IndirectComputeCommandData {
+        if max_count == 0 {
+            return ptr::null_mut();
+        }
         let bits = (u32::from(!cmd_sig.update_root_arguments)
             << WMTIndirectCommandBufferInfo::INHERIT_BUFFERS_SHIFT)
             | (1 << WMTIndirectCommandBufferInfo::INHERIT_PSO_SHIFT);
@@ -914,13 +1039,14 @@ impl Allocator {
             resource: icb_handle,
             usage: WMT_RESOURCE_USAGE_READ | WMT_RESOURCE_USAGE_WRITE,
         });
+        let resolver_threads = u64::try_from(max_count).unwrap_or(u64::MAX);
         self.encode_compute_cmd(WmtcmdComputeSetpso {
             r#type: WMT_COMPUTE_COMMAND_SET_PSO,
             reserved: [0; 3],
             next: MemPtr::NULL,
             pso: cmd_sig.compute_resolver.as_ref().map_or(0, Obj::handle),
             threadgroup_size: WMTSize {
-                width: 1,
+                width: resolver_threads.clamp(1, 64),
                 height: 1,
                 depth: 1,
             },
@@ -934,20 +1060,23 @@ impl Allocator {
             index: 30,
         });
         self.encode_compute_cmd(WmtcmdComputeDispatch {
-            r#type: WMT_COMPUTE_COMMAND_DISPATCH,
+            r#type: WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
             reserved: [0; 3],
             next: MemPtr::NULL,
             size: WMTSize {
-                width: 1,
+                width: resolver_threads,
                 height: 1,
                 depth: 1,
             },
         });
+        self.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS);
+        let icb_pso = pso.icb_pso_handle();
+        let normal_pso = pso.pso.as_ref().map_or(0, Obj::handle);
         self.encode_compute_cmd(WmtcmdComputeSetpso {
             r#type: WMT_COMPUTE_COMMAND_SET_PSO,
             reserved: [0; 3],
             next: MemPtr::NULL,
-            pso: pso.pso.as_ref().map_or(0, Obj::handle),
+            pso: icb_pso,
             threadgroup_size: pso.threadgroup_size,
         });
         self.encode_compute_cmd(WmtcmdComputeExecutecommands {
@@ -958,6 +1087,15 @@ impl Allocator {
             location: 0,
             length: u32::try_from(max_count).unwrap_or(u32::MAX),
         });
+        if normal_pso != 0 && icb_pso != normal_pso {
+            self.encode_compute_cmd(WmtcmdComputeSetpso {
+                r#type: WMT_COMPUTE_COMMAND_SET_PSO,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+                pso: normal_pso,
+                threadgroup_size: pso.threadgroup_size,
+            });
+        }
 
         data_ptr
     }
@@ -968,9 +1106,12 @@ impl Allocator {
     pub fn encode_indirect_render_command(
         &mut self,
         cmd_sig: &CommandSignature,
-        _pso: &Graphics,
+        pso: &Graphics,
         max_count: usize,
     ) -> *mut IndirectRenderCommandData {
+        if max_count == 0 {
+            return ptr::null_mut();
+        }
         let inherit_bufs = !(cmd_sig.update_vertex_buffers
             || cmd_sig.update_index_buffer
             || cmd_sig.update_root_arguments);
@@ -1035,13 +1176,14 @@ impl Allocator {
             resource: icb_handle,
             usage: WMT_RESOURCE_USAGE_WRITE,
         });
+        let resolver_threads = u64::try_from(max_count).unwrap_or(u64::MAX);
         self.encode_render_pre_cmd(WmtcmdComputeSetpso {
             r#type: WMT_COMPUTE_COMMAND_SET_PSO,
             reserved: [0; 3],
             next: MemPtr::NULL,
             pso: cmd_sig.render_resolver.as_ref().map_or(0, Obj::handle),
             threadgroup_size: WMTSize {
-                width: 1,
+                width: resolver_threads.clamp(1, 64),
                 height: 1,
                 depth: 1,
             },
@@ -1055,11 +1197,11 @@ impl Allocator {
             index: 30,
         });
         self.encode_render_pre_cmd(WmtcmdComputeDispatch {
-            r#type: WMT_COMPUTE_COMMAND_DISPATCH,
+            r#type: WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
             reserved: [0; 3],
             next: MemPtr::NULL,
             size: WMTSize {
-                width: 1,
+                width: resolver_threads,
                 height: 1,
                 depth: 1,
             },
@@ -1073,6 +1215,16 @@ impl Allocator {
             usage: WMT_RESOURCE_USAGE_READ,
             stages: WMT_RENDER_STAGE_VERTEX,
         });
+        let icb_pso = pso.icb_pso_handle();
+        let normal_pso = pso.pso.as_ref().map_or(0, Obj::handle);
+        if icb_pso != 0 && icb_pso != normal_pso {
+            self.encode_render_cmd(WmtcmdRenderSetpso {
+                r#type: WMT_RENDER_COMMAND_SET_PSO,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+                pso: icb_pso,
+            });
+        }
         self.encode_render_cmd(WmtcmdRenderExecutecommands {
             r#type: WMT_RENDER_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
             reserved: [0; 3],
@@ -1081,8 +1233,30 @@ impl Allocator {
             location: 0,
             length: u32::try_from(max_count).unwrap_or(u32::MAX),
         });
+        if normal_pso != 0 && icb_pso != normal_pso {
+            self.encode_render_cmd(WmtcmdRenderSetpso {
+                r#type: WMT_RENDER_COMMAND_SET_PSO,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+                pso: normal_pso,
+            });
+        }
+        // SAFETY: `self.encoder_current` is the live `RenderEncoderData` for this indirect draw.
+        unsafe { (*self.encoder_current.cast::<RenderEncoderData>()).has_non_adaptable_pso = true };
 
         data_ptr
+    }
+    const fn clear_compute_pipeline_info(compute_function: u64) -> WMTComputePipelineInfo {
+        WMTComputePipelineInfo {
+            compute_function,
+            binary_archives_for_lookup: MemPtr::NULL,
+            binary_archive_for_serialization: 0,
+            num_binary_archives_for_lookup: 0,
+            fail_on_binary_archive_miss: 0,
+            support_indirect_command_buffers: 0,
+            tgsize_is_multiple_of_sgwidth: 0,
+            immutable_buffers: 1 << 1,
+        }
     }
 }
 
@@ -1095,16 +1269,7 @@ impl SimpleCommandContext for Allocator {
         let dev = unsafe { &*self.device };
         let mtl = dev.mtl.as_ref()?;
         let func = dev.library.as_ref()?.function(name)?;
-        let info = WMTComputePipelineInfo {
-            compute_function: func.handle(),
-            binary_archives_for_lookup: MemPtr::NULL,
-            binary_archive_for_serialization: 0,
-            num_binary_archives_for_lookup: 0,
-            fail_on_binary_archive_miss: 0,
-            support_indirect_command_buffers: 0,
-            tgsize_is_multiple_of_sgwidth: 0,
-            immutable_buffers: 0,
-        };
+        let info = Self::clear_compute_pipeline_info(func.handle());
         let mut err = 0u64;
         // SAFETY: `mtl` and `func` are live Metal objects; `info` and `err` are valid stack
         // pointers.
@@ -1123,6 +1288,13 @@ impl SimpleCommandContext for Allocator {
     }
 
     fn start_compute_pass(&mut self) {
+        if settings().enabled(Flags::CONCURRENT_COMPUTE)
+            && !self.encoder_current.is_null()
+            // SAFETY: `self.encoder_current` is a live `EncoderData` node on `self`.
+            && unsafe { (*self.encoder_current).kind } == EncoderType::Compute
+        {
+            return;
+        }
         self.invalidate_current_pass();
         let barriers = self.barriers;
         let ptr = self
@@ -1135,6 +1307,7 @@ impl SimpleCommandContext for Allocator {
         let mut base = EncoderData::new(EncoderType::Compute, 0);
         base.barriers = barriers;
         base.barriers_last = barriers;
+        base.writes_unknown = false;
         let init = ComputeEncoderData {
             base,
             cmd_head: winemetal_wire::WmtcmdComputeNop {
@@ -1143,6 +1316,8 @@ impl SimpleCommandContext for Allocator {
                 next: MemPtr::NULL,
             },
             cmd_tail: ptr::null_mut(),
+            emitted_barrier_scopes: 0xFF,
+            last_barrier_cmd: ptr::null_mut(),
         };
         // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for
         // `ComputeEncoderData`.
@@ -1154,6 +1329,13 @@ impl SimpleCommandContext for Allocator {
     }
 
     fn end_pass(&mut self) {
+        if settings().enabled(Flags::CONCURRENT_COMPUTE)
+            && !self.encoder_current.is_null()
+            // SAFETY: `self.encoder_current` is a live `EncoderData` node on `self`.
+            && unsafe { (*self.encoder_current).kind } == EncoderType::Compute
+        {
+            return;
+        }
         self.invalidate_current_pass();
     }
 
@@ -1181,8 +1363,11 @@ impl SimpleCommandContext for Allocator {
         index: u32,
         texture: &Arc<Texture>,
         view: TextureViewKey,
-        _access: ResourceAccess,
+        access: ResourceAccess,
     ) {
+        if access.contains(ResourceAccess::WRITE) {
+            self.prepare_compute_write(Arc::as_ptr(texture).cast(), WMT_BARRIER_SCOPE_TEXTURES);
+        }
         let handle = texture
             .current()
             .map_or(0, |alloc| alloc.view(view).texture);
@@ -1200,8 +1385,14 @@ impl SimpleCommandContext for Allocator {
         index: u32,
         buffer: &Arc<Buffer>,
         view: BufferViewKey,
-        _access: ResourceAccess,
+        access: ResourceAccess,
     ) {
+        if access.contains(ResourceAccess::WRITE) {
+            self.prepare_compute_write(
+                Arc::as_ptr(buffer).cast(),
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+            );
+        }
         let handle = buffer
             .current()
             .map_or(0, |alloc| buffer.view(&alloc, view).texture);
@@ -1220,8 +1411,16 @@ impl SimpleCommandContext for Allocator {
         buffer: &Arc<Buffer>,
         _offset: u32,
         _length: u32,
-        _access: ResourceAccess,
+        access: ResourceAccess,
     ) {
+        if access.contains(ResourceAccess::WRITE) {
+            let scope = if buffer.has_texel_views() {
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES
+            } else {
+                WMT_BARRIER_SCOPE_BUFFERS
+            };
+            self.prepare_compute_write(Arc::as_ptr(buffer).cast(), scope);
+        }
         let handle = buffer.current().map_or(0, |alloc| alloc.buffer());
         self.encode_compute_cmd(WmtcmdComputeSetbuffer {
             r#type: WMT_COMPUTE_COMMAND_SET_BUFFER,
@@ -1271,6 +1470,7 @@ impl SimpleCommandContext for Allocator {
         let mut base = EncoderData::new(EncoderType::Render, 0);
         base.barriers = barriers;
         base.barriers_last = barriers;
+        base.writes_unknown = false;
         let init = RenderEncoderData {
             base,
             colors: Default::default(),
@@ -1288,12 +1488,26 @@ impl SimpleCommandContext for Allocator {
             cmd_tail: ptr::null_mut(),
             dsv_planar_flags: 0,
             dsv_readonly_flags: 0,
+            dsv_explicit_discard: 0,
             render_target_count: 0,
             use_visibility_result: false,
+            visibility_active: false,
             visibility_buffer: 0,
+            visibility_buffer_key: ptr::null(),
             use_tessellation: false,
             use_geometry: false,
+            has_non_adaptable_pso: false,
+            has_ps: false,
+            simultaneous_color_mask: 0,
+            simultaneous_dsv: false,
             uav_writes: false,
+            depth_read: false,
+            depth_written: false,
+            stencil_read: false,
+            stencil_written: false,
+            suspending_or_resuming: false,
+            dsv_read: ptr::null(),
+            pso_sets: Vec::new(),
             pre_head: winemetal_wire::WmtcmdComputeNop {
                 r#type: WMT_COMPUTE_COMMAND_NOP,
                 reserved: [0; 3],
@@ -1317,6 +1531,7 @@ impl SimpleCommandContext for Allocator {
         view: TextureViewKey,
         depth_plane: u32,
     ) {
+        self.writes(Arc::as_ptr(texture).cast::<c_void>());
         let idx = usize::try_from(index).unwrap_or(0);
         // SAFETY: `self.encoder_current` is a `RenderEncoderData` initialized by `start_render_pass`.
         let enc = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
@@ -1344,6 +1559,7 @@ impl SimpleCommandContext for Allocator {
         view: TextureViewKey,
         dsv_flag: u32,
     ) {
+        self.writes(Arc::as_ptr(texture).cast::<c_void>());
         // SAFETY: `self.encoder_current` is a `RenderEncoderData` initialized by `start_render_pass`.
         let enc = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
         let view_ref = TextureViewRef::from_texture(texture, view);
@@ -1351,11 +1567,13 @@ impl SimpleCommandContext for Allocator {
             enc.depth.attachment.clone_from(&view_ref);
             enc.depth.load_action = WMT_LOAD_ACTION_LOAD;
             enc.depth.store_action = WMT_STORE_ACTION_STORE;
+            enc.depth_written = true;
         }
         if (dsv_flag & 2) != 0 {
             enc.stencil.attachment = view_ref;
             enc.stencil.load_action = WMT_LOAD_ACTION_LOAD;
             enc.stencil.store_action = WMT_STORE_ACTION_STORE;
+            enc.stencil_written = true;
         }
         enc.dsv_planar_flags = u8::try_from(dsv_flag).unwrap_or(0);
         let [width, height, _] = texture.view_size(view);
@@ -1611,8 +1829,12 @@ pub unsafe fn create_command_allocator(
         gpu_heap: ptr::null_mut(),
         gpu_heap_offset: 0,
         gpu_heap_buffer_address: 0,
+        recording: false,
+        encoder_first: ptr::null_mut(),
         encoder_last: ptr::null_mut(),
         encoder_current: ptr::null_mut(),
+        last_discardable_render: ptr::null_mut(),
+        open_render_hazard: false,
         encoder_count: 0,
         barriers: 0,
         joins: Vec::new(),

@@ -127,7 +127,7 @@ fn vertex(program: &DxsoProgram, spec: VsSpec, name: &CStr, m: &Module<'_>) -> R
         .ok_or_else(no_block)?;
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
-    let air = AirBuilder::new(&b, m, &types, 0);
+    let air = AirBuilder::new(&b, m, &types, 0).with_fragment(false);
     set_metal_version(m, SM50_SHADER_METAL_310);
 
     let mut res = Resources::default();
@@ -216,7 +216,7 @@ fn pixel(
         .ok_or_else(no_block)?;
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
-    let air = AirBuilder::new(&b, m, &types, 0);
+    let air = AirBuilder::new(&b, m, &types, 0).with_fragment(true);
     set_metal_version(m, SM50_SHADER_METAL_310);
 
     let mut res = Resources::default();

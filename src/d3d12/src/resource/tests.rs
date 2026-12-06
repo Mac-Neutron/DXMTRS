@@ -1,11 +1,13 @@
 use core::{cell::Cell, ffi::c_void, mem::size_of, ptr};
 
+use dxmt_core::resource::BufferAllocationFlags;
 use dxmt_util::{
     com::ComObject,
     dxgi_consts::{
-        DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM, DXGI_FORMAT_BC7_TYPELESS,
-        DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
-        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT,
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
+        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT,
         DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT,
         DXGI_FORMAT_UNKNOWN,
@@ -28,18 +30,21 @@ use super::*;
 use crate::{
     abi::{
         barrier::{
-            D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD, D3D12_HEAP_TYPE_UPLOAD,
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_GENERIC_READ,
+            D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_GPU_UPLOAD,
+            D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_STATE_COMMON,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_GENERIC_READ,
         },
         pipeline::SampleDesc,
         resource::{
-            D3D12_CPU_PAGE_PROPERTY_UNKNOWN, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
-            D3D12_HEAP_FLAG_NONE, D3D12_MEMORY_POOL_UNKNOWN, D3D12_RESOURCE_DIMENSION_BUFFER,
-            D3D12_RESOURCE_DIMENSION_TEXTURE1D, D3D12_RESOURCE_DIMENSION_TEXTURE2D,
-            D3D12_RESOURCE_DIMENSION_TEXTURE3D, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
-            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
-            D3D12_RESOURCE_FLAG_NONE, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN,
-            D3d12Box, HeapProperties, ResourceDesc, ResourceDesc1,
+            D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+            D3D12_CPU_PAGE_PROPERTY_WRITE_BACK, D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT,
+            D3D12_HEAP_FLAG_NONE, D3D12_MEMORY_POOL_L0, D3D12_MEMORY_POOL_UNKNOWN,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
+            D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
+            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3d12Box, HeapProperties,
+            ResourceDesc, ResourceDesc1,
         },
         views::{
             ConstantBufferViewDesc, D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
@@ -600,8 +605,8 @@ fn view_descs_as_cpp() {
             | WMT_TEXTURE_USAGE_SHADER_WRITE
             | WMT_TEXTURE_USAGE_RENDER_TARGET
     );
-    // 4-byte-per-texel `RGBA8Unorm` with `ALLOW_UNORDERED_ACCESS` disables lossless compression (`r32_view && uav`).
-    assert_eq!(info.flags, 0);
+    // Typed 32-bit `RGBA8Unorm` with `ALLOW_UNORDERED_ACCESS` gets lossless compression (`UAV_LOSSLESS` default ON).
+    assert_eq!(info.flags, WMT_TEXTURE_FLAG_LOSSLESS);
     let mut rt_no_uav = clone_desc(&msaa_rt);
     rt_no_uav.flags = D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET;
     assert_eq!(populate_wmt_texture_info(&dev, &rt_no_uav, &mut info), S_OK);
@@ -1465,4 +1470,554 @@ fn gpu_upload_heap_buffers_and_textures() {
     };
     assert_eq!(hr_numa, E_INVALIDARG);
     FAKE_BACKING_PTR.with(|c| c.set(0));
+}
+
+#[test]
+fn committed_default_buffer_uses_cpu_invisible_storage() {
+    let mut mtl_dev = test_device();
+    let mtl_dev_ptr = &raw mut *mtl_dev;
+    let desc = buffer_resource_desc(1024);
+    let riid = IID_ID3D12_RESOURCE;
+
+    let alloc_flags_for = |hp: HeapProperties, initial_state: u32| -> BufferAllocationFlags {
+        let mut out_buf: *mut c_void = ptr::null_mut();
+        // SAFETY: pointers are valid local test structs.
+        let hr = unsafe {
+            create_committed_resource(
+                mtl_dev_ptr.cast(),
+                (&raw const hp).cast(),
+                D3D12_HEAP_FLAG_NONE,
+                (&raw const desc).cast(),
+                initial_state,
+                ptr::null(),
+                (&raw const riid).cast(),
+                &raw mut out_buf,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        // SAFETY: `out_buf` was returned by `create_committed_resource`.
+        let res = unsafe { cast_resource(out_buf) }.expect("cast_resource succeeds");
+        let flags = res
+            .buffer
+            .as_ref()
+            .and_then(|b| b.current())
+            .expect("allocated buffer")
+            .flags();
+        // SAFETY: release the single COM reference.
+        unsafe { (res.vtbl.release)(out_buf) };
+        flags
+    };
+
+    let standard_hp = |ty| HeapProperties {
+        r#type: ty,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        memory_pool_preference: D3D12_MEMORY_POOL_UNKNOWN,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+
+    assert!(
+        alloc_flags_for(
+            standard_hp(D3D12_HEAP_TYPE_DEFAULT),
+            D3D12_RESOURCE_STATE_COMMON
+        )
+        .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+    assert!(
+        !alloc_flags_for(
+            standard_hp(D3D12_HEAP_TYPE_UPLOAD),
+            D3D12_RESOURCE_STATE_GENERIC_READ
+        )
+        .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+    assert!(
+        !alloc_flags_for(
+            standard_hp(D3D12_HEAP_TYPE_READBACK),
+            D3D12_RESOURCE_STATE_COPY_DEST
+        )
+        .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+    assert!(
+        !alloc_flags_for(
+            standard_hp(D3D12_HEAP_TYPE_GPU_UPLOAD),
+            D3D12_RESOURCE_STATE_COMMON
+        )
+        .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+    let custom_visible = HeapProperties {
+        r#type: D3D12_HEAP_TYPE_CUSTOM,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_WRITE_BACK,
+        memory_pool_preference: D3D12_MEMORY_POOL_L0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    assert!(
+        !alloc_flags_for(custom_visible, D3D12_RESOURCE_STATE_COMMON)
+            .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+    let custom_private = HeapProperties {
+        r#type: D3D12_HEAP_TYPE_CUSTOM,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+        memory_pool_preference: D3D12_MEMORY_POOL_L0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    assert!(
+        alloc_flags_for(custom_private, D3D12_RESOURCE_STATE_COMMON)
+            .contains(BufferAllocationFlags::CPU_INVISIBLE)
+    );
+}
+
+#[test]
+fn typed_32bit_uav_gets_lossless_when_enabled() {
+    use dxmt_core::{format::query_dxgi, settings::Compression};
+    use dxmt_util::dxgi_consts::DXGI_FORMAT_R10G10B10A2_UNORM;
+
+    const DXGI_FORMAT_R11G11B10_FLOAT: u32 = 26;
+    const DXGI_FORMAT_R16G16_TYPELESS: u32 = 33;
+    const DXGI_FORMAT_R9G9B9E5_SHAREDEXP: u32 = 67;
+    const DXGI_FORMAT_B8G8R8X8_TYPELESS: u32 = 92;
+
+    struct LosslessCase {
+        dxgi: u32,
+        uav: bool,
+        uav_lossless: bool,
+        policy: Compression,
+        castable: &'static [u32],
+        expected: bool,
+    }
+
+    const fn case(
+        dxgi: u32,
+        uav: bool,
+        uav_lossless: bool,
+        policy: Compression,
+        castable: &'static [u32],
+        expected: bool,
+    ) -> LosslessCase {
+        LosslessCase {
+            dxgi,
+            uav,
+            uav_lossless,
+            policy,
+            castable,
+            expected,
+        }
+    }
+
+    let cases = [
+        case(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true,
+            true,
+            Compression::RenderTargets,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true,
+            true,
+            Compression::Off,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            true,
+            true,
+            Compression::RenderTargets,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R11G11B10_FLOAT,
+            true,
+            true,
+            Compression::Off,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            true,
+            true,
+            Compression::RenderTargets,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            true,
+            true,
+            Compression::Off,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R8G8B8A8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_B8G8R8A8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R10G10B10A2_UNORM],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R16G16_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_R16G16_TYPELESS,
+            true,
+            false,
+            Compression::Default,
+            &[],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R16G16_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R16G16_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R16G16_FLOAT],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            true,
+        ),
+        case(
+            DXGI_FORMAT_B8G8R8X8_TYPELESS,
+            true,
+            true,
+            Compression::Default,
+            &[DXGI_FORMAT_R32_UINT],
+            false,
+        ),
+        case(
+            DXGI_FORMAT_R9G9B9E5_SHAREDEXP,
+            true,
+            true,
+            Compression::Default,
+            &[],
+            false,
+        ),
+    ];
+
+    for c in cases {
+        let (hr, desc) = query_dxgi(c.dxgi);
+        assert_eq!(hr, S_OK);
+        assert_eq!(
+            allow_d3d12_lossless(
+                c.policy,
+                c.uav_lossless,
+                c.dxgi,
+                desc.flag,
+                desc.pixel_format,
+                c.uav,
+                c.castable,
+            ),
+            c.expected,
+            "unexpected lossless for dxgi={}, uav_lossless={}, policy={:?}, castable={:?}",
+            c.dxgi,
+            c.uav_lossless,
+            c.policy,
+            c.castable
+        );
+    }
+}
+
+#[test]
+fn typeless_uav_omits_shader_atomic_when_castable_formats_are_non_atomic() {
+    use winemetal_sys::wire::WMT_TEXTURE_USAGE_SHADER_ATOMIC;
+
+    let dev = test_device();
+    let dev_ptr: *const Device = &raw const *dev;
+    let desc = ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 64,
+        height: 64,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_R32_TYPELESS,
+        sample_desc: SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+    };
+
+    let empty_info = || WMTTextureInfo {
+        pixel_format: 0,
+        width: 0,
+        height: 0,
+        depth: 0,
+        array_length: 0,
+        bits: 0,
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+
+    let mut info_float = empty_info();
+    // SAFETY: `dev_ptr` is a valid test `Device`.
+    let hr_float = unsafe {
+        populate_texture_info_opt(dev_ptr, &desc, &[DXGI_FORMAT_R32_FLOAT], &mut info_float)
+    };
+    assert_eq!(hr_float, S_OK);
+    let usage_float = (info_float.bits >> WMTTextureInfo::USAGE_SHIFT) & 0xff;
+    assert_eq!(
+        usage_float & WMT_TEXTURE_USAGE_SHADER_ATOMIC,
+        0,
+        "R32_TYPELESS with [R32_FLOAT] must omit WMT_TEXTURE_USAGE_SHADER_ATOMIC"
+    );
+
+    let mut info_uint = empty_info();
+    // SAFETY: `dev_ptr` is a valid test `Device`.
+    let hr_uint = unsafe {
+        populate_texture_info_opt(dev_ptr, &desc, &[DXGI_FORMAT_R32_UINT], &mut info_uint)
+    };
+    assert_eq!(hr_uint, S_OK);
+    let usage_uint = (info_uint.bits >> WMTTextureInfo::USAGE_SHIFT) & 0xff;
+    assert_ne!(
+        usage_uint & WMT_TEXTURE_USAGE_SHADER_ATOMIC,
+        0,
+        "R32_TYPELESS with [R32_UINT] must keep WMT_TEXTURE_USAGE_SHADER_ATOMIC"
+    );
+
+    let mut info_legacy = empty_info();
+    // SAFETY: `dev_ptr` is a valid test `Device`.
+    let hr_legacy = unsafe { populate_texture_info_opt(dev_ptr, &desc, &[], &mut info_legacy) };
+    assert_eq!(hr_legacy, S_OK);
+    let usage_legacy = (info_legacy.bits >> WMTTextureInfo::USAGE_SHIFT) & 0xff;
+    assert_ne!(
+        usage_legacy & WMT_TEXTURE_USAGE_SHADER_ATOMIC,
+        0,
+        "legacy R32_TYPELESS without castable_formats must keep WMT_TEXTURE_USAGE_SHADER_ATOMIC"
+    );
+}
+
+#[test]
+fn buffer_rejects_allow_depth_stencil_and_create_dsv() {
+    let heap_props = HeapProperties {
+        r#type: D3D12_HEAP_TYPE_DEFAULT,
+        cpu_page_property: D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
+        memory_pool_preference: D3D12_MEMORY_POOL_UNKNOWN,
+        creation_node_mask: 0,
+        visible_node_mask: 0,
+    };
+    let mut desc = ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+        alignment: 0,
+        width: 256,
+        height: 1,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: DXGI_FORMAT_UNKNOWN,
+        sample_desc: SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+        flags: D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+    };
+
+    // SAFETY: `out` is null so `buffer::create` validates descriptors without allocating.
+    let hr = unsafe {
+        buffer::create(
+            ptr::null_mut(),
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            None,
+            ptr::null(),
+            ptr::null_mut(),
+        )
+    };
+    assert_eq!(hr, E_INVALIDARG);
+
+    desc.flags = D3D12_RESOURCE_FLAG_NONE;
+    let iid = IID_ID3D12_RESOURCE;
+    let mut out_ptr: *mut c_void = ptr::null_mut();
+    // SAFETY: `out_ptr` is a stack out-pointer and `iid` is a valid `IID_ID3D12_RESOURCE`.
+    let ok = unsafe {
+        buffer::create(
+            ptr::null_mut(),
+            &heap_props,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            None,
+            (&raw const iid).cast(),
+            &raw mut out_ptr,
+        )
+    };
+    assert_eq!(ok, S_OK);
+    assert!(!out_ptr.is_null());
+    // SAFETY: `out_ptr` is a newly created `Resource` buffer.
+    let res_ref = unsafe { &*out_ptr.cast::<Resource>() };
+    assert_eq!(
+        buffer::create_dsv(
+            res_ref,
+            ptr::null(),
+            crate::abi::vtbl::D3d12CpuDescriptorHandle { ptr: 0 },
+        ),
+        E_INVALIDARG
+    );
+    // SAFETY: releases the single ref owned by this test.
+    unsafe { com::release_com(out_ptr.cast::<Resource>()) };
 }

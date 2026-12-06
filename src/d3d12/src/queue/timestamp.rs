@@ -4,21 +4,64 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicBool, Ordering},
+    sync::atomic::{AtomicBool, AtomicU64, Ordering},
 };
+use std::sync::Arc;
 
 use winemetal_sys::{Obj, wire::WMTSampleBufferAttachmentInfo};
 
 use super::merge::AsSubmission;
 use crate::{
     encoder::{EncoderData, EncoderSample, EncoderType},
-    query_heap::TIMESTAMPS_PER_BUFFER,
+    query_heap::{QueryValues, TIMESTAMPS_PER_BUFFER},
 };
 
 /// Sentinel sample index (`MTLCounterDontSample = ~0ull`).
 pub const DONT_SAMPLE: u64 = u64::MAX;
 
+/// Preferred shared ring counter capacity (`RING_TIMESTAMPS`), matching
+///
+/// [`TIMESTAMPS_PER_BUFFER`] to avoid wasted failed 8192-entry Metal allocations on `AGXG17X`.
+pub const RING_TIMESTAMPS: u32 = TIMESTAMPS_PER_BUFFER;
+
+/// Number of headroom slots reserved to avoid overwriting live ring entries before a commit.
+pub const RING_HEADROOM: u32 = 64;
+
+/// Maximum entries passed inline via `WmtcmdComputeSetbytes` (`256 * 16 B = 4096 B`).
+pub const MAX_INLINE_SCATTER_ENTRIES: usize = 256;
+
 static RING_FULL_WARNED: AtomicBool = AtomicBool::new(false);
+
+/// Wire-compatible entry passed to the `dxmt_scatter_timestamps` Metal kernel.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct TimestampScatterEntry {
+    pub ring_idx: u32,
+    pub dst_offset: u32,
+    pub flags: u32,
+    pub reserved: u32,
+}
+
+/// Wire-compatible parameter block passed to `dxmt_scatter_timestamps` (`buffer(3)`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct TimestampScatterParams {
+    pub count: u32,
+    pub ring_cap: u32,
+    pub seed_ring_idx: u32,
+    pub reserved: u32,
+    pub initial_ts: u64,
+}
+
+/// Unflushed GPU timestamp scatter item accumulated during `Queue::execute`.
+pub struct PendingScatter {
+    pub results_obj: Obj,
+    pub results_key: usize,
+    pub ring_idx: u32,
+    pub dst_offset: u32,
+    pub flags: u32,
+    pub sample_fence: u16,
+}
 
 /// Reason a timestamp sample could not be folded into the next encoder (`LoneReason`,
 ///
@@ -41,15 +84,41 @@ impl Clone for LoneReason {
     }
 }
 
+/// Sanitizes a resolved CPU fallback timestamp (`0` / `~0ULL` fallback floor; never `0`).
+///
+/// Advances `last_valid` when `raw` is a valid hardware tick, and always returns `raw.max(1)`
+/// without clamping valid hardware ticks upward to an earlier maximum.
+#[must_use]
+pub fn sanitize_cpu_timestamp(raw: u64, last_valid: &AtomicU64) -> u64 {
+    if raw == 0 || raw == DONT_SAMPLE {
+        return last_valid.load(Ordering::Acquire).max(1);
+    }
+    let clamped = raw.max(1);
+    let mut prev = last_valid.load(Ordering::Acquire);
+    while clamped > prev {
+        match last_valid.compare_exchange_weak(prev, clamped, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(actual) => prev = actual,
+        }
+    }
+    clamped
+}
+
 /// Borrowed in-flight ring sampling fields updated by [`TimestampState::point`],
 ///
 /// [`TimestampState::take_start`], and [`TimestampState::attach`].
 pub struct RingSampling<'a> {
     pub samples: u64,
+    pub ring_cap: u32,
     pub ring_done: u64,
+    pub gpu_timestamps: bool,
+    pub pool_id: usize,
+    pub slot_seq: u64,
     pub sample_first: &'a mut u64,
     pub sample_count: &'a mut u32,
-    pub sample_values: &'a mut Vec<(u32, *mut u64)>,
+    pub sample_heaps: &'a mut Vec<Arc<QueryValues>>,
+    pub sample_values: &'a mut Vec<(u32, u32, u32)>,
+    pub pending_scatter: &'a mut Vec<PendingScatter>,
 }
 
 /// Per-queue timestamp folding and ring-sampling state
@@ -59,11 +128,17 @@ pub struct TimestampState {
     pub pending_samples: Vec<EncoderSample>,
     pub pending_join: bool,
     pub ring: Option<Obj>,
+    pub ring_resolved: Option<Obj>,
+    pub ring_cap: u32,
     pub ring_failed: bool,
     pub ring_next: u64,
+    pub flushed_cursor: u64,
     pub taken: bool,
     pub taken_stop: *mut EncoderData,
     pub ends: Vec<EncoderSample>,
+    pub sample_fences: Vec<u16>,
+    pub last_seed: u32,
+    pub monotonic_ts: u64,
 }
 
 impl TimestampState {
@@ -74,11 +149,37 @@ impl TimestampState {
             pending_samples: Vec::with_capacity(64),
             pending_join: false,
             ring: None,
+            ring_resolved: None,
+            ring_cap: TIMESTAMPS_PER_BUFFER,
             ring_failed: false,
             ring_next: 0,
+            flushed_cursor: 0,
             taken: false,
             taken_stop: ptr::null_mut(),
             ends: Vec::with_capacity(64),
+            sample_fences: Vec::with_capacity(64),
+            last_seed: u32::MAX,
+            monotonic_ts: 0,
+        }
+    }
+
+    /// Tags newly recorded [`PendingScatter`] items (`from_idx..`) with `fence` and records it in
+    ///
+    /// `self.sample_fences` for targeted resolve-encoder synchronization.
+    pub fn tag_scatter_fences(
+        pending_scatter: &mut [PendingScatter],
+        sample_fences: &mut Vec<u16>,
+        from_idx: usize,
+        fence: u16,
+    ) {
+        if from_idx >= pending_scatter.len() {
+            return;
+        }
+        for item in &mut pending_scatter[from_idx..] {
+            item.sample_fence = fence;
+        }
+        if fence != u16::MAX && !sample_fences.contains(&fence) {
+            sample_fences.push(fence);
         }
     }
 
@@ -179,6 +280,7 @@ impl TimestampState {
                 } else if folding && cur_ref.kind == EncoderType::Blit && cur_ref.timestamp_only {
                     let count = usize::from(cur_ref.num_samples);
                     self.ends.extend_from_slice(&cur_ref.samples[..count]);
+                    self.ends.extend(cur_ref.extra_samples.iter().cloned());
                     cursor = cur_ref.next;
                 } else {
                     break;
@@ -188,7 +290,9 @@ impl TimestampState {
         if !cursor.is_null() {
             // SAFETY: `cursor` is non-null and valid in `lists[l]`.
             let cur_kind = unsafe { (*cursor).kind };
-            if cur_kind != EncoderType::Clear && cur_kind != EncoderType::Resolve {
+            if (folding && cur_kind == EncoderType::Clear)
+                || (cur_kind != EncoderType::Clear && cur_kind != EncoderType::Resolve)
+            {
                 self.ends.truncate(mark);
                 return;
             }
@@ -214,14 +318,51 @@ impl TimestampState {
         folding: bool,
         ring: &mut RingSampling<'_>,
     ) -> (WMTSampleBufferAttachmentInfo, u32, bool) {
+        // SAFETY: forwarded caller's precondition.
+        unsafe { self.attach_merged(e, l, &[], l, lists, folding, ring) }
+    }
+
+    /// Attaches ring timestamps covering `e` plus any `merged` encoders into `self.ends`, resolving
+    ///
+    /// trailing timestamps after the final merged encoder (`trail_enc` in `merged_list`).
+    ///
+    /// # Safety
+    ///
+    /// `e`, every pointer in `merged`, and all encoders in `lists` must be valid.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "mirrors attach() while passing merged encoder slice and list index"
+    )]
+    pub unsafe fn attach_merged<S: AsSubmission>(
+        &mut self,
+        e: *mut EncoderData,
+        l: usize,
+        merged: &[*mut EncoderData],
+        merged_list: usize,
+        lists: &[S],
+        folding: bool,
+        ring: &mut RingSampling<'_>,
+    ) -> (WMTSampleBufferAttachmentInfo, u32, bool) {
         let (start, owed_start) = self.take_start(ring);
         // SAFETY: `e` is a valid encoder pointer in `lists[l]`.
         let e_ref = unsafe { &*e };
         let own_count = usize::from(e_ref.num_samples);
         self.ends.clear();
         self.ends.extend_from_slice(&e_ref.samples[..own_count]);
+        self.ends.extend(e_ref.extra_samples.iter().cloned());
+        for &m in merged {
+            // SAFETY: `m` is a valid encoder header in `lists`.
+            let m_ref = unsafe { &*m };
+            let m_count = usize::from(m_ref.num_samples);
+            self.ends.extend_from_slice(&m_ref.samples[..m_count]);
+            self.ends.extend(m_ref.extra_samples.iter().cloned());
+        }
+        let (trail_enc, trail_list) = merged
+            .last()
+            .copied()
+            .map_or((e, l), |last| (last, merged_list));
         // SAFETY: forwarded caller's precondition.
-        unsafe { self.trailing(e, l, lists, folding) };
+        unsafe { self.trailing(trail_enc, trail_list, lists, folding) };
         let (end, owed_end) = self.point_ends(ring);
         let att = WMTSampleBufferAttachmentInfo {
             sample_buffer: ring.samples,
@@ -233,6 +374,21 @@ impl TimestampState {
     }
 }
 
+fn register_sample_heap(s: &EncoderSample, ring: &mut RingSampling<'_>) -> u32 {
+    if let Some(qv) = &s.values {
+        if let Some(pos) = ring.sample_heaps.iter().position(|h| Arc::ptr_eq(h, qv)) {
+            u32::try_from(pos).unwrap_or(u32::MAX)
+        } else {
+            qv.mark_submitted(ring.pool_id, ring.slot_seq);
+            let idx = u32::try_from(ring.sample_heaps.len()).unwrap_or(u32::MAX);
+            ring.sample_heaps.push(Arc::clone(qv));
+            idx
+        }
+    } else {
+        u32::MAX
+    }
+}
+
 fn allocate_ring_slot(
     ring_next: &mut u64,
     samples: &[EncoderSample],
@@ -241,26 +397,50 @@ fn allocate_ring_slot(
     if samples.is_empty() {
         return (DONT_SAMPLE, false);
     }
-    let cap = u64::from(TIMESTAMPS_PER_BUFFER);
+    let cap = u64::from(ring.ring_cap.max(1));
     if ring_next.wrapping_sub(ring.ring_done) == cap {
         if !RING_FULL_WARNED.swap(true, Ordering::Relaxed) {
             crate::warn!(
                 "D3D12CommandQueue: over {cap} timestamps in flight; later ones keep old values"
             );
         }
-        return (DONT_SAMPLE, false);
+        let mut newly_owed = false;
+        for s in samples {
+            newly_owed |= *ring.sample_count == 0 && ring.sample_values.is_empty();
+            let heap_idx = register_sample_heap(s, ring);
+            ring.sample_values.push((u32::MAX, heap_idx, s.value_slot));
+        }
+        return (DONT_SAMPLE, newly_owed);
     }
-    let newly_owed = if *ring.sample_count == 0 {
+    let gpu_timestamps = ring.gpu_timestamps;
+    let slot = *ring_next % cap;
+    let ring_idx = u32::try_from(slot).unwrap_or(0);
+    if *ring.sample_count == 0 {
         *ring.sample_first = *ring_next;
-        true
-    } else {
-        false
-    };
+    }
+    let mut newly_owed = false;
     for s in samples {
-        ring.sample_values.push((*ring.sample_count, s.value));
+        if gpu_timestamps
+            && let Some(res_obj) = s.results_obj.as_ref()
+            // SAFETY: `res_obj` is a live `MTLBuffer` whose retain count is incremented here.
+            && let Some(retained_res) = unsafe { Obj::retain(res_obj.handle()) }
+        {
+            ring.pending_scatter.push(PendingScatter {
+                results_obj: retained_res,
+                results_key: s.results_key,
+                ring_idx,
+                dst_offset: s.value_slot.saturating_mul(8),
+                flags: 1,
+                sample_fence: u16::MAX,
+            });
+            continue;
+        }
+        newly_owed |= *ring.sample_count == 0 && ring.sample_values.is_empty();
+        let heap_idx = register_sample_heap(s, ring);
+        ring.sample_values
+            .push((*ring.sample_count, heap_idx, s.value_slot));
     }
     *ring.sample_count += 1;
-    let slot = *ring_next % cap;
     *ring_next += 1;
     (slot, newly_owed)
 }

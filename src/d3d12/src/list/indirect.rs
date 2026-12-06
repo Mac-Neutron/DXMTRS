@@ -1,6 +1,7 @@
 //! `ExecuteIndirect` (`d3d12_command_list.cpp:1992`): fast direct path and ICB resolver path.
 
 use core::{ffi::c_void, mem::size_of, ptr};
+use std::sync::Arc;
 
 use dxmt_core::{
     settings::{Flags, settings},
@@ -20,7 +21,7 @@ use crate::{
     allocator::Allocator,
     command_signature::CommandSignature,
     device,
-    encoder::{EncoderType, RenderEncoderData},
+    encoder::{BarrierOpacity, EncoderType, RenderEncoderData},
     list::{DrawCallStatus, List},
     resource::Resource,
     root_signature::object::RootSignature,
@@ -214,6 +215,39 @@ const fn resolve_index_buffer_va(list: &List) -> u64 {
     }
 }
 
+fn compute_indirect_needs_split(
+    barriers_last: u32,
+    current_barriers: u32,
+    joins: &[u32],
+    barrier_opaque: &[(u32, BarrierOpacity)],
+    barrier_names: &[(u32, *const c_void)],
+    arg_key: *const c_void,
+    count_key: *const c_void,
+) -> bool {
+    if current_barriers <= barriers_last {
+        return false;
+    }
+    if barrier_opaque.iter().any(|&(call, _)| call > barriers_last) {
+        return true;
+    }
+    if barrier_names.iter().any(|&(call, key)| {
+        call > barriers_last
+            && (key.is_null()
+                || ptr::eq(key, arg_key)
+                || (!count_key.is_null() && ptr::eq(key, count_key)))
+    }) {
+        return true;
+    }
+    // Synthetic `alloc.barrier(true, &[])` calls (e.g. unit tests) have no `barrier_names`
+    // entries; keep splitting when a join barrier occurred directly on the allocator.
+    ((barriers_last + 1)..=current_barriers).any(|call| {
+        let idx = call as usize;
+        let joined = idx > 0
+            && joins.get(idx).copied().unwrap_or(0) > joins.get(idx - 1).copied().unwrap_or(0);
+        joined && !barrier_names.iter().any(|&(c, _)| c == call)
+    })
+}
+
 /// `ID3D12GraphicsCommandList::ExecuteIndirect` (`d3d12_command_list.cpp:1992`).
 ///
 /// # Safety
@@ -229,7 +263,11 @@ pub unsafe fn execute_indirect(
     count_buffer_offset: u64,
 ) {
     crate::scope!("list.ExecuteIndirect");
-    if this.is_null() || command_signature.is_null() || argument_buffer.is_null() {
+    if this.is_null()
+        || command_signature.is_null()
+        || argument_buffer.is_null()
+        || max_command_count == 0
+    {
         return;
     }
     // SAFETY: `this` is a valid `List` pointer.
@@ -249,8 +287,8 @@ pub unsafe fn execute_indirect(
     };
     let arg_buffer_address = arg_alloc.gpu_address().wrapping_add(argument_buffer_offset);
 
-    let count_buffer_address = if count_buffer.is_null() {
-        0u64
+    let (count_buf, count_buffer_address) = if count_buffer.is_null() {
+        (None, 0u64)
     } else {
         // SAFETY: `count_buffer` was checked non-null above.
         let count_res = unsafe { &*count_buffer.cast::<Resource>() };
@@ -260,7 +298,10 @@ pub unsafe fn execute_indirect(
         let Some(cnt_alloc) = cnt_buf.current() else {
             return;
         };
-        cnt_alloc.gpu_address().wrapping_add(count_buffer_offset)
+        (
+            Some(cnt_buf),
+            cnt_alloc.gpu_address().wrapping_add(count_buffer_offset),
+        )
     };
 
     if sig.command_type != D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH && !list.pso_graphics.is_null() {
@@ -285,7 +326,17 @@ pub unsafe fn execute_indirect(
         if !alloc.encoder_current.is_null() {
             // SAFETY: `alloc.encoder_current` points to the active encoder node.
             let enc = unsafe { &*alloc.encoder_current };
-            if enc.kind == EncoderType::Compute && alloc.barriers > enc.barriers_last {
+            if enc.kind == EncoderType::Compute
+                && compute_indirect_needs_split(
+                    enc.barriers_last,
+                    alloc.barriers,
+                    &alloc.joins,
+                    &list.submission.barrier_opaque,
+                    &list.submission.barrier_names,
+                    Arc::as_ptr(arg_buf).cast::<c_void>(),
+                    count_buf.map_or(ptr::null(), |b| Arc::as_ptr(b).cast::<c_void>()),
+                )
+            {
                 alloc.invalidate_current_pass();
             }
         }
@@ -453,10 +504,19 @@ pub unsafe fn execute_indirect(
         // SAFETY: `list.device` is a valid `Device` pointer when non-null.
         device::null::null_vertex_buffer(unsafe { &*list.device })
     };
+    let vb_count = if sig.update_vertex_buffers {
+        max_command_count
+    } else {
+        1
+    };
     let (vb_offset, vb_stride) =
-        populate_vertex_buffer_table(list, alloc, max_command_count, cmd.null_vertex_buffer);
+        populate_vertex_buffer_table(list, alloc, vb_count, cmd.null_vertex_buffer);
     cmd.vertex_buffer = alloc.gpu_heap_buffer_address.wrapping_add(vb_offset);
-    cmd.vertex_argbuf_stride = vb_stride;
+    cmd.vertex_argbuf_stride = if sig.update_vertex_buffers {
+        vb_stride
+    } else {
+        0
+    };
     cmd.vertex_slot_mask = pso_graphics.slot_mask;
 }
 

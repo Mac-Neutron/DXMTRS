@@ -21,7 +21,7 @@ use winemetal_wire::{
     WmtcmdComputeSetbytes, WmtcmdComputeSetpso, WmtcmdComputeSettexture, WmtcmdComputeUseresource,
 };
 
-use super::{body, range, raw, size};
+use super::{BufferAction, BufferCache, body, range, raw, size};
 use crate::{
     ffi::{AbortOnPanic, STATUS_SUCCESS, mem_ref, params},
     float_cast::u64_to_usize,
@@ -38,7 +38,7 @@ type Fence = ProtocolObject<dyn MTLFence>;
 /// Elides redundant Objective-C sends and turns same-buffer rebinds into lightweight
 /// `setBufferOffset:atIndex:` updates.
 struct ComputeState {
-    buffers: [(u64, usize); 32],
+    buffers: BufferCache,
     pso: u64,
     threadgroup: MTLSize,
 }
@@ -46,7 +46,7 @@ struct ComputeState {
 impl ComputeState {
     const fn new() -> Self {
         Self {
-            buffers: [(u64::MAX, usize::MAX); 32],
+            buffers: BufferCache::new(),
             pso: u64::MAX,
             threadgroup: MTLSize {
                 width: 0,
@@ -212,17 +212,14 @@ unsafe fn encode(encoder: &Encoder, state: &mut ComputeState, ty: u16, at: MemPt
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdComputeSetbuffer>(at) };
             let (offset, index) = (u64_to_usize(c.offset), usize::from(c.index));
-            if let Some(slot) = state.buffers.get_mut(index) {
-                if *slot == (c.buffer, offset) {
-                    return;
-                }
-                if slot.0 == c.buffer && c.buffer != 0 {
-                    slot.1 = offset;
+            match state.buffers.set_buffer(index, c.buffer, offset) {
+                BufferAction::Skip => return,
+                BufferAction::SetOffset => {
                     // SAFETY: the C's send of the guest's values, as above.
                     unsafe { encoder.setBufferOffset_atIndex(offset, index) };
                     return;
                 }
-                *slot = (c.buffer, offset);
+                BufferAction::SetBuffer => {}
             }
             // SAFETY: as above.
             let buffer = unsafe { obj(c.buffer) };
@@ -233,11 +230,8 @@ unsafe fn encode(encoder: &Encoder, state: &mut ComputeState, ty: u16, at: MemPt
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdComputeSetbufferoffset>(at) };
             let (offset, index) = (u64_to_usize(c.offset), usize::from(c.index));
-            if let Some(slot) = state.buffers.get_mut(index) {
-                if slot.0 != u64::MAX && slot.1 == offset {
-                    return;
-                }
-                slot.1 = offset;
+            if !state.buffers.set_offset(index, offset) {
+                return;
             }
             // SAFETY: the C's send of the guest's values, as above.
             unsafe { encoder.setBufferOffset_atIndex(offset, index) };
@@ -253,9 +247,7 @@ unsafe fn encode(encoder: &Encoder, state: &mut ComputeState, ty: u16, at: MemPt
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdComputeSetbytes>(at) };
             let (length, index) = (u64_to_usize(c.length), usize::from(c.index));
-            if let Some(slot) = state.buffers.get_mut(index) {
-                *slot = (u64::MAX, usize::MAX);
-            }
+            state.buffers.invalidate(index);
             // SAFETY: the guest's `length` bytes at `bytes`, as the C passed them.
             unsafe { encoder.set_bytes(raw(c.bytes), length, index) };
         }

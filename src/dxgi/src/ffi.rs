@@ -6,6 +6,8 @@
 
 #[cfg(windows)]
 pub use winemetal_sys::WMTSetMetalShaderCachePath;
+#[cfg(not(windows))]
+pub use winemetal_sys::wmt_native_set_event;
 pub use winemetal_sys::{
     MTLDevice_currentAllocatedSize, MTLDevice_hasUnifiedMemory, MTLDevice_name,
     MTLDevice_recommendedMaxWorkingSetSize, MTLDevice_registryID, NSArray_count, NSArray_object,

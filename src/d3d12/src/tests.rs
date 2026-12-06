@@ -78,6 +78,17 @@ extern "C-unwind" fn fake_autorelease_pool_alloc_init() -> u64 {
     1
 }
 
+#[unsafe(export_name = "NSString_string")]
+extern "C-unwind" fn fake_nsstring_string(_data: *const core::ffi::c_char, _encoding: u32) -> u64 {
+    1
+}
+
+#[cfg(not(windows))]
+#[unsafe(export_name = "WMTGetWsiHooks")]
+extern "C-unwind" fn fake_wmt_get_wsi_hooks() -> *const core::ffi::c_void {
+    core::ptr::null()
+}
+
 use super::{
     D3D_FEATURE_LEVEL_11_0, D3D12CreateDevice, D3D12GetDebugInterface, D3D12GetInterface,
     abi::{

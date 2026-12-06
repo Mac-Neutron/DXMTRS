@@ -15,7 +15,7 @@ dxmt_util::dxmt_dll!(log "nvapi.log", pe_rt);
 const INTERFACE_TABLE: &str = include_str!("../../../external/nvapi/nvapi_interface.h");
 
 /// The IDs DXMT answers with null and no log line: IDs the table does not name that games probe.
-const UNNAMED_IDS: [u32; 8] = [
+const UNNAMED_IDS: [u32; 9] = [
     0x33c7_358c,
     0x593e_8644,
     0xad29_8d3f,
@@ -24,6 +24,7 @@ const UNNAMED_IDS: [u32; 8] = [
     0x6d67_533c,
     0xb7fb_dbfa,
     0xc99f_4a67,
+    0x13c9_8f73, // NvAPI_D3D12_SetAsyncFrameMarker
 ];
 
 /// The table's entries: a function's name and its ID.
@@ -54,10 +55,15 @@ fn not_implemented(id: u32) -> String {
     )
 }
 
+/// Whether `nvapi_QueryInterface` should log `not implemented` when `id` resolves to null.
+fn should_log_missing(id: u32) -> bool {
+    !d3d::REFLEX_IDS.contains(&id)
+}
+
 /// NVAPI's one export: the address of the function `id` names, or null.
 ///
 /// A null answer is logged as an error (the game asked for a function DXMT lacks), except for
-/// the IDs games probe.
+/// the IDs games probe and Reflex IDs when suppressed for D3D12/Streamline.
 #[unsafe(no_mangle)]
 pub extern "C" fn nvapi_QueryInterface(id: u32) -> *mut c_void {
     if UNNAMED_IDS.contains(&id) {
@@ -68,6 +74,9 @@ pub extern "C" fn nvapi_QueryInterface(id: u32) -> *mut c_void {
         if !function.is_null() {
             return function;
         }
+    }
+    if !should_log_missing(id) {
+        return core::ptr::null_mut();
     }
     LOG.err(&not_implemented(id));
     core::ptr::null_mut()

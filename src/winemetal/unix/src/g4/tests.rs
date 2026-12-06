@@ -787,3 +787,54 @@ fn a_render_pipeline_is_written_before_the_archive_add() {
     );
     assert_eq!(SEEN.get(), Some([0, 0]), "slot 156");
 }
+
+#[test]
+fn native_compute_pso_applies_max_total_threads_per_threadgroup() {
+    let Some((device, lib)) = library_of_source() else {
+        return;
+    };
+    // Look up function `k` via slot 26.
+    let mut fn_call = UnixcallGenericObjUint64ObjRet {
+        handle: handle(&*lib),
+        arg: c"k".as_ptr().expose_provenance() as u64,
+        ret: 0,
+    };
+    assert_eq!(
+        // SAFETY: a live params block.
+        unsafe { mtl_library_new_function(core::ptr::from_mut(&mut fn_call).cast()) },
+        0
+    );
+    let func = take(fn_call.ret).expect("kernel function k");
+    let info = WMTComputePipelineInfo {
+        compute_function: handle(&*func),
+        binary_archives_for_lookup: MemPtr { ptr: 0 },
+        binary_archive_for_serialization: 0,
+        num_binary_archives_for_lookup: 0,
+        fail_on_binary_archive_miss: 0,
+        support_indirect_command_buffers: 0,
+        tgsize_is_multiple_of_sgwidth: 1,
+        immutable_buffers: 0,
+    };
+    let mut err = 0u64;
+    // SAFETY: valid device handle, info pointer, and error out-pointer.
+    let pso_64 = unsafe {
+        wmt_native_new_compute_pipeline_state(handle(&*device), &raw const info, 64, &raw mut err)
+    };
+    assert_eq!(err, 0);
+    let pso_64 = take(pso_64).expect("compute pso with max_threads=64");
+    // SAFETY: `pso_64` is a `MTLComputePipelineState` instance.
+    let pso_64_ref: &ProtocolObject<dyn MTLComputePipelineState> =
+        unsafe { &*core::ptr::from_ref(&*pso_64).cast() };
+    assert_eq!(pso_64_ref.maxTotalThreadsPerThreadgroup(), 64);
+
+    // SAFETY: valid device handle, info pointer, and error out-pointer.
+    let pso_default = unsafe {
+        wmt_native_new_compute_pipeline_state(handle(&*device), &raw const info, 0, &raw mut err)
+    };
+    assert_eq!(err, 0);
+    let pso_default = take(pso_default).expect("compute pso with max_threads=0");
+    // SAFETY: `pso_default` is a `MTLComputePipelineState` instance.
+    let pso_default_ref: &ProtocolObject<dyn MTLComputePipelineState> =
+        unsafe { &*core::ptr::from_ref(&*pso_default).cast() };
+    assert!(pso_default_ref.maxTotalThreadsPerThreadgroup() >= 64);
+}

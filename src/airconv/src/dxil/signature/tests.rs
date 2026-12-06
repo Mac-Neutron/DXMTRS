@@ -649,3 +649,84 @@ fn domain_signature_tracks_patch_constants_and_clip_cull_dedup() {
         })
     ));
 }
+
+#[test]
+fn early_depth_stencil_requires_flag_and_no_depth_output() {
+    let target = || element(b"SV_Target", semantic_kind::TARGET, 1, (0, 0), 4);
+    let depth_out = element(b"SV_Depth", semantic_kind::DEPTH, 1, (0, 0), 1);
+
+    let mut ps_early = entry(shader_kind::PIXEL, vec![], vec![target()]);
+    ps_early.shader_flags = 0x8;
+    let mut io = Io::default();
+    ok(io.add_signature_handlers(&ps_early, &BTreeSet::new(), &BTreeSet::new(), false, false));
+    assert!(io.func_signature.early_fragment_tests());
+
+    let mut ps_plain = entry(shader_kind::PIXEL, vec![], vec![target()]);
+    ps_plain.shader_flags = 0;
+    let mut io_plain = Io::default();
+    ok(io_plain.add_signature_handlers(
+        &ps_plain,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+        false,
+    ));
+    assert!(!io_plain.func_signature.early_fragment_tests());
+
+    let mut ps_depth = entry(shader_kind::PIXEL, vec![], vec![target(), depth_out]);
+    ps_depth.shader_flags = 0x8;
+    let mut io_depth = Io::default();
+    ok(io_depth.add_signature_handlers(
+        &ps_depth,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+        false,
+    ));
+    assert!(!io_depth.func_signature.early_fragment_tests());
+}
+
+#[test]
+fn add_signature_handlers_strips_unread_arbitrary_ps_inputs_only() {
+    let mut uv0 = element(b"TEXCOORD", semantic_kind::ARBITRARY, 1, (0, 0), 2);
+    uv0.id = 0;
+    uv0.semantic_indices = vec![0];
+    let mut uv1 = element(b"TEXCOORD", semantic_kind::ARBITRARY, 1, (1, 0), 4);
+    uv1.id = 1;
+    uv1.semantic_indices = vec![1];
+    let mut sv_pos = element(b"SV_Position", semantic_kind::POSITION, 1, (2, 0), 4);
+    sv_pos.id = 2;
+    sv_pos.semantic_indices = vec![0];
+    let color_out = element(b"SV_Target", semantic_kind::TARGET, 1, (0, 0), 4);
+
+    let ps = entry(shader_kind::PIXEL, vec![uv0, uv1, sv_pos], vec![color_out]);
+    let mut used = BTreeSet::new();
+    used.insert(1);
+    let mut io = Io::default();
+    ok(io.add_signature_handlers_with_used_inputs(
+        &ps,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        Some(&used),
+        false,
+        false,
+    ));
+
+    let stage_in_names: Vec<&str> = io
+        .func_signature
+        .inputs()
+        .iter()
+        .filter_map(|inp| match inp {
+            FunctionInput::FragmentStageIn { user, .. } => Some(user.as_str()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(stage_in_names, vec!["TEXCOORD1"]);
+    assert!(
+        io.func_signature
+            .inputs()
+            .iter()
+            .any(|inp| matches!(inp, FunctionInput::Position { .. })),
+        "SV_Position system value must not be stripped"
+    );
+}

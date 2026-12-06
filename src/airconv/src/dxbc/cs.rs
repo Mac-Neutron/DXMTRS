@@ -61,7 +61,7 @@ pub fn convert(
         .ok_or_else(no_block)?;
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
-    let air = AirBuilder::new(&b, m, &types, shader_flags);
+    let air = AirBuilder::new(&b, m, &types, shader_flags).with_fragment(false);
 
     set_metal_version(m, metal_version);
     setup_temp_register(info, &mut res, &types, &b);

@@ -7,7 +7,7 @@ use core::{
     mem::zeroed,
     ptr,
 };
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use airconv_ir::{
     container::{Code, Container, Error as IrError, fourcc},
@@ -48,7 +48,7 @@ use winemetal_wire::{
     WMT_STENCIL_OPERATION_KEEP, WMT_STENCIL_OPERATION_ZERO, WMT_TRIANGLE_FILL_MODE_FILL,
     WMT_TRIANGLE_FILL_MODE_LINES, WMT_WINDING_CLOCKWISE, WMT_WINDING_COUNTER_CLOCKWISE,
     WMTColorAttachmentBlendInfo, WMTDepthStencilInfo, WMTGPU_FAMILY_APPLE7, WMTGPU_FAMILY_APPLE9,
-    WMTMeshRenderPipelineInfo, original_format,
+    WMTMeshRenderPipelineInfo, WMTRenderPipelineInfo, original_format,
 };
 
 use crate::{
@@ -56,7 +56,7 @@ use crate::{
         pipeline::{
             BlendDesc, DEPTH_WRITE_MASK_ALL, DepthStencilDesc, E_NOTIMPL, FILL_MODE_SOLID,
             GraphicsPipelineStateDesc, InputElementDesc, InputLayoutDesc, RasterizerDesc,
-            ShaderBytecode, StreamOutputDesc,
+            STENCIL_OP_KEEP, ShaderBytecode, StreamOutputDesc,
         },
         vtbl::{ID3D12PipelineStateVtbl, IUnknownVtbl},
     },
@@ -90,6 +90,8 @@ struct GeometryState {
     rootsig_blob: Vec<u8>,
     _ps_func: Option<Obj>,
     geometry_info: WMTMeshRenderPipelineInfo,
+    primitive_topology_type: u32,
+    gs_input_primitive: u32,
     capture_line: String,
     failed: [bool; 6],
 }
@@ -105,6 +107,123 @@ struct TessellationState {
     max_potential_tess_factor: u32,
     capture_line: String,
     failed: [bool; 3],
+}
+
+/// Attachment signature key for compiling superset-merged render pipeline variants.
+#[derive(Debug, PartialEq, Eq)]
+pub struct SupersetPipelineKey {
+    pub colors: [u32; 8],
+    pub depth: u32,
+    pub stencil: u32,
+    pub disabled_color_mask: u8,
+}
+
+impl Copy for SupersetPipelineKey {}
+
+#[expect(
+    clippy::expl_impl_clone_on_copy,
+    reason = "manual Copy/Clone avoids derive inventory drift for SupersetPipelineKey"
+)]
+impl Clone for SupersetPipelineKey {
+    fn clone(&self) -> Self {
+        *self
+    }
+}
+
+/// Adapts `base` for superset render-pass merging, preserving compiled non-invalid RTV formats
+///
+/// on active slots while patching disabled or previously invalid slots from `key`.
+#[must_use]
+pub fn apply_superset_key_to_info(
+    base: &WMTRenderPipelineInfo,
+    key: SupersetPipelineKey,
+) -> WMTRenderPipelineInfo {
+    let mut info = *base;
+    for (idx, &fmt) in key.colors.iter().enumerate() {
+        if fmt != 0 {
+            let disabled = (key.disabled_color_mask & (1_u8 << idx)) != 0;
+            if disabled || info.colors[idx].pixel_format == WMT_PIXEL_FORMAT_INVALID {
+                info.colors[idx].pixel_format = fmt;
+            }
+            if disabled {
+                info.colors[idx].write_mask = WMT_COLOR_WRITE_MASK_NONE;
+                info.colors[idx].blending_enabled = 0;
+            }
+        }
+    }
+    if key.depth != 0 {
+        info.depth_pixel_format = key.depth;
+    }
+    if key.stencil != 0 {
+        info.stencil_pixel_format = key.stencil;
+    }
+    info
+}
+
+/// Retained Metal pipeline descriptor and functions for lazy ICB / superset PSO compilation.
+pub struct GraphicsIcbRecipe {
+    pub info: WMTRenderPipelineInfo,
+    pub vs_func: Obj,
+    pub ps_func: Option<Obj>,
+    pub dual_source_blending: bool,
+    pub capture_line: String,
+    pub icb_pso: OnceLock<Option<Obj>>,
+    pub superset_variants: Mutex<Vec<(SupersetPipelineKey, Option<Obj>)>>,
+}
+
+impl GraphicsIcbRecipe {
+    /// Returns (compiling on first use) a `MTLRenderPipelineState` adapted to the superset `key`.
+    ///
+    /// Color attachments marked in `key.disabled_color_mask` receive `write_mask = 0` and
+    /// `blending_enabled = 0` so subset draws leave superset-only render targets untouched.
+    #[must_use]
+    pub fn superset_pso_handle(&self, device: Option<&Device>, key: SupersetPipelineKey) -> u64 {
+        {
+            let cache = lock(&self.superset_variants);
+            if let Some((_, pso_opt)) = cache.iter().find(|(k, _)| *k == key) {
+                return pso_opt.as_ref().map_or(0, Obj::handle);
+            }
+        }
+        let Some(dev) = device else {
+            return 0;
+        };
+        let Some(metal) = dev.mtl.as_ref() else {
+            return 0;
+        };
+        let info = apply_superset_key_to_info(&self.info, key);
+        let mut err_handle = 0u64;
+        // SAFETY: `metal` is a live `MTLDevice`; `vs_func` and `ps_func` retain the shader
+        // functions referenced by `info`, and `err_handle` is a stack out-pointer.
+        let pso_handle = unsafe {
+            MTLDevice_newRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
+        };
+        // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
+        let err_obj = unsafe { Obj::adopt(err_handle) };
+        // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
+        let pso = unsafe { Obj::adopt(pso_handle) };
+        if let Some(ref p) = pso {
+            if !self.capture_line.is_empty() {
+                name_pipeline(
+                    p.handle(),
+                    format!(
+                        "{} superset={:#x}",
+                        self.capture_line, key.disabled_color_mask
+                    ),
+                );
+            }
+        } else {
+            let msg = err_obj
+                .as_ref()
+                .map_or_else(String::new, library::description);
+            crate::err!("Failed to create superset graphics PSO: {msg}");
+        }
+        let out = pso.as_ref().map_or(0, Obj::handle);
+        let mut cache = lock(&self.superset_variants);
+        if !cache.iter().any(|(k, _)| *k == key) {
+            cache.push((key, pso));
+        }
+        out
+    }
 }
 
 /// `MTLD3D12GraphicsPipelineState` (`d3d12_device.hpp:251-274`).
@@ -128,7 +247,12 @@ pub struct Graphics {
     pub forced_sample_count: u32,
     pub geometry: bool,
     pub tessellation: bool,
+    pub has_ps: bool,
     pub writes_uav: bool,
+    pub depth_reads: bool,
+    pub depth_writes: bool,
+    pub stencil_reads: bool,
+    pub stencil_writes: bool,
     pub threads_per_patch: u32,
     pub patch_per_group: u32,
     pub depth_stencil_states: [Option<Obj>; 6],
@@ -136,6 +260,7 @@ pub struct Graphics {
     geometry_state: Option<Mutex<GeometryState>>,
     pub tessellation_variants: Mutex<[Option<Obj>; 3]>,
     tessellation_state: Option<Mutex<TessellationState>>,
+    pub icb_recipe: Option<Arc<GraphicsIcbRecipe>>,
 }
 
 impl ComRefCounted for Graphics {
@@ -266,6 +391,99 @@ impl Graphics {
         self.depth_stencil_states[idx]
             .as_ref()
             .map_or(0, Obj::handle)
+    }
+
+    /// Returns (compiling on first use) a `MTLRenderPipelineState` with
+    ///
+    /// `support_indirect_command_buffers = 1`, falling back to `self.pso` if compilation fails
+    /// or no Metal device is attached.
+    #[must_use]
+    pub fn icb_pso_handle(&self) -> u64 {
+        let fallback = self.pso.as_ref().map_or(0, Obj::handle);
+        let Some(recipe) = self.icb_recipe.as_ref() else {
+            return fallback;
+        };
+        if self.device.is_null() {
+            return fallback;
+        }
+        // SAFETY: `self.device` is non-null and kept alive by `self`.
+        let dev = unsafe { &*self.device };
+        let Some(metal) = dev.mtl.as_ref() else {
+            return fallback;
+        };
+        let compiled = recipe.icb_pso.get_or_init(|| {
+            let mut info = recipe.info;
+            info.support_indirect_command_buffers = 1;
+            let mut err_handle = 0u64;
+            // SAFETY: `metal` is a live `MTLDevice`; `recipe.vs_func` and `recipe.ps_func`
+            // retain the Metal functions referenced by `info`; `err_handle` is a stack out-pointer.
+            let pso_handle = unsafe {
+                MTLDevice_newRenderPipelineState(
+                    metal.handle(),
+                    &raw const info,
+                    &raw mut err_handle,
+                )
+            };
+            // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
+            let err_obj = unsafe { Obj::adopt(err_handle) };
+            // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
+            let pso = unsafe { Obj::adopt(pso_handle) };
+            if let Some(ref p) = pso {
+                if !recipe.capture_line.is_empty() {
+                    name_pipeline(p.handle(), format!("{} icb", recipe.capture_line));
+                }
+            } else {
+                let msg = err_obj
+                    .as_ref()
+                    .map_or_else(String::new, library::description);
+                crate::err!("Failed to create ICB graphics PSO: {msg}");
+            }
+            pso
+        });
+        compiled.as_ref().map_or(fallback, Obj::handle)
+    }
+
+    #[cfg(test)]
+    #[must_use]
+    pub fn dummy_for_test(
+        vtbl: &'static ID3D12PipelineStateVtbl,
+        (depth_reads, depth_writes): (bool, bool),
+        (stencil_reads, stencil_writes): (bool, bool),
+    ) -> Self {
+        Self {
+            vtbl,
+            com: ComObject::with_initial_ref(),
+            private_data: PrivateData::default(),
+            device: ptr::null_mut(),
+            is_compute: false,
+            desc_hash: 0,
+            pso: None,
+            slot_mask: 0,
+            fill_mode: 0,
+            cull_mode: 0,
+            depth_clip_mode: 0,
+            winding: 0,
+            depth_bias: 0.0,
+            slope_scale: 0.0,
+            depth_bias_clamp: 0.0,
+            forced_sample_count: 1,
+            geometry: false,
+            tessellation: false,
+            has_ps: false,
+            writes_uav: false,
+            depth_reads,
+            depth_writes,
+            stencil_reads,
+            stencil_writes,
+            threads_per_patch: 0,
+            patch_per_group: 0,
+            depth_stencil_states: [const { None }; 6],
+            geometry_variants: Mutex::new([const { None }; 6]),
+            geometry_state: None,
+            tessellation_variants: Mutex::new([const { None }; 3]),
+            tessellation_state: None,
+            icb_recipe: None,
+        }
     }
 }
 
@@ -623,19 +841,7 @@ fn hash_depth_stencil(ds: &DepthStencilDesc, hasher: &mut FxHasher) {
     }
 }
 
-/// Computes the build-local description hash for a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
-///
-/// (`HashGraphicsDesc`, `d3d12_pipeline_library.cpp:36`).
-///
-/// The fixed-function descriptions are hashed field by field, never their padding, which an
-/// application leaves uninitialised. Pipeline libraries store this hash, so a change here bumps
-/// `library::VERSION`.
-///
-/// # Safety
-///
-/// `desc` must point to a valid `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
-#[must_use]
-pub unsafe fn hash_graphics_desc(desc: *const c_void) -> u64 {
+unsafe fn hash_graphics_desc_with(desc: *const c_void, include_dynamic_state: bool) -> u64 {
     // SAFETY: Caller guarantees `desc` points to a valid `GraphicsPipelineStateDesc`.
     let d = unsafe { &*desc.cast::<GraphicsPipelineStateDesc>() };
     let mut hasher = FxHasher::default();
@@ -660,8 +866,10 @@ pub unsafe fn hash_graphics_desc(desc: *const c_void) -> u64 {
     unsafe { hash_stream_output(&d.stream_output, &mut hasher) };
     hash_blend(&d.blend_state, &mut hasher);
     d.sample_mask.hash(&mut hasher);
-    hash_rasterizer(&d.rasterizer_state, &mut hasher);
-    hash_depth_stencil(&d.depth_stencil_state, &mut hasher);
+    if include_dynamic_state {
+        hash_rasterizer(&d.rasterizer_state, &mut hasher);
+        hash_depth_stencil(&d.depth_stencil_state, &mut hasher);
+    }
     // SAFETY: `d.input_layout` pointers are valid per caller contract.
     unsafe { hash_input_layout(&d.input_layout, &mut hasher) };
     d.ib_strip_cut_value.hash(&mut hasher);
@@ -671,9 +879,42 @@ pub unsafe fn hash_graphics_desc(desc: *const c_void) -> u64 {
     d.dsv_format.hash(&mut hasher);
     d.sample_desc.count.hash(&mut hasher);
     d.sample_desc.quality.hash(&mut hasher);
-    d.node_mask.hash(&mut hasher);
+    if include_dynamic_state {
+        d.node_mask.hash(&mut hasher);
+    }
     d.flags.hash(&mut hasher);
     hasher.finish() & !1
+}
+
+/// Computes the build-local description hash for a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`
+///
+/// (`HashGraphicsDesc`, `d3d12_pipeline_library.cpp:36`).
+///
+/// The fixed-function descriptions are hashed field by field, never their padding, which an
+/// application leaves uninitialised. Pipeline libraries store this hash, so a change here bumps
+/// `library::VERSION`.
+///
+/// # Safety
+///
+/// `desc` must point to a valid `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+#[must_use]
+pub unsafe fn hash_graphics_desc(desc: *const c_void) -> u64 {
+    // SAFETY: Caller guarantees `desc` points to a valid `GraphicsPipelineStateDesc`.
+    unsafe { hash_graphics_desc_with(desc, true) }
+}
+
+/// Computes the Metal PSO cache key for a `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+///
+/// Omits `rasterizer_state`, `depth_stencil_state`, and `node_mask`, which do not affect the
+/// compiled `MTLRenderPipelineState`.
+///
+/// # Safety
+///
+/// `desc` must point to a valid `D3D12_GRAPHICS_PIPELINE_STATE_DESC`.
+#[must_use]
+pub unsafe fn hash_graphics_metal_pso_desc(desc: *const c_void) -> u64 {
+    // SAFETY: Caller guarantees `desc` points to a valid `GraphicsPipelineStateDesc`.
+    unsafe { hash_graphics_desc_with(desc, false) }
 }
 
 struct PsoCommonTarget<'a> {
@@ -690,6 +931,7 @@ struct PsoCommonTarget<'a> {
 fn initialize_color_targets(
     dev: &Device,
     desc: &GraphicsPipelineStateDesc,
+    valid_render_targets: u32,
     colors: &mut [WMTColorAttachmentBlendInfo; 8],
     dual_source_blending: &mut bool,
 ) -> Hresult {
@@ -697,6 +939,9 @@ fn initialize_color_targets(
     let num_rt = (desc.num_render_targets as usize).min(8);
     for (i, rt) in colors.iter_mut().enumerate().take(num_rt) {
         if desc.rtv_formats[i] == 0 {
+            continue;
+        }
+        if (valid_render_targets & (1 << i)) == 0 {
             continue;
         }
         if i >= 2 && *dual_source_blending {
@@ -771,9 +1016,16 @@ fn initialize_pso_fields(
     dev: &Device,
     desc: &GraphicsPipelineStateDesc,
     has_coverage_output: bool,
+    valid_render_targets: u32,
     target: &mut PsoCommonTarget<'_>,
 ) -> Hresult {
-    let hr = initialize_color_targets(dev, desc, target.colors, target.dual_source_blending);
+    let hr = initialize_color_targets(
+        dev,
+        desc,
+        valid_render_targets,
+        target.colors,
+        target.dual_source_blending,
+    );
     if hr < 0 {
         return hr;
     }
@@ -799,7 +1051,7 @@ fn initialize_pso_fields(
         }
     }
     *target.raster_sample_count = u8::try_from(desc.sample_desc.count.max(1)).unwrap_or(1);
-    *target.support_icb = 1;
+    *target.support_icb = 0;
     *target.alpha_to_coverage_enabled =
         u8::from(desc.blend_state.alpha_to_coverage_enable != 0 && !has_coverage_output);
     S_OK
@@ -889,12 +1141,23 @@ unsafe fn compile_pixel_shader(
     for i in 0..num_rt {
         pixel_formats[i] = original_format(colors[i].pixel_format);
     }
+    let samples = desc.sample_desc.count.max(1);
+    let full_mask = if samples >= 32 {
+        u32::MAX
+    } else {
+        (1_u32 << samples) - 1
+    };
+    let pso_sample_mask = if (desc.sample_mask & full_mask) == full_mask {
+        u32::MAX
+    } else {
+        desc.sample_mask
+    };
     let mut data_ps = Sm50ShaderPsoPixelShaderData {
         next: (&raw mut common).cast(),
         r#type: SM50_SHADER_PSO_PIXEL_SHADER,
-        sample_mask: desc.sample_mask,
+        sample_mask: pso_sample_mask,
         dual_source_blending: u8::from(dual_source_blending),
-        disable_depth_output: 0,
+        disable_depth_output: u8::from(desc.dsv_format == 0),
         unorm_output_reg_mask: 0,
         pixel_formats,
     };
@@ -1014,6 +1277,12 @@ unsafe fn compile_geometry_variant(
     let mut info = state.geometry_info;
     info.object_function = object_function.handle();
     info.mesh_function = mesh_function.handle();
+    info.object_tgsize_is_multiple_of_sgwidth =
+        u8::from(geometry_object_tgsize_is_multiple_of_sgwidth(
+            state.primitive_topology_type,
+            state.gs_input_primitive,
+            strip,
+        ));
     let mut err_handle = 0u64;
     // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
     let pso_handle = unsafe {
@@ -1192,6 +1461,31 @@ pub(super) const fn compute_max_tess_factor(domain_max: u32, supports_apple9: bo
     }
 }
 
+/// Whether emulated GS object threadgroup size (`vertex_per_warp`) is a multiple of 32.
+///
+/// `geometry_warp` dispatches 32 threads for point, line, line-adj, and strip triangles, vs. 30
+/// for triangle lists (`!strip`). The mesh stage always runs `(1, 1, 1)`, so
+/// `mesh_tgsize_is_multiple_of_sgwidth` must remain `0`.
+#[must_use]
+pub(super) const fn geometry_object_tgsize_is_multiple_of_sgwidth(
+    primitive_topology_type: u32,
+    gs_input_primitive: u32,
+    strip: bool,
+) -> bool {
+    match primitive_topology_type {
+        // D3D12_PRIMITIVE_TOPOLOGY_TYPE_POINT (1) / LINE (2): always 32 unless GS expects tri.
+        1 | 2 => !matches!(gs_input_primitive, 3 | 7),
+        // D3D12_PRIMITIVE_TOPOLOGY_TYPE_TRIANGLE (3): strips use 32, lists use 30.
+        3 => strip,
+        // UNDEFINED (0) or other: fall back to GS input primitive reflection.
+        0 => {
+            matches!(gs_input_primitive, 1 | 2 | 6)
+                || (strip && matches!(gs_input_primitive, 3 | 7))
+        }
+        _ => false,
+    }
+}
+
 #[must_use]
 pub(super) const fn compute_patch_per_group(threads_per_patch: u32) -> u32 {
     let tpp = if threads_per_patch == 0 {
@@ -1308,13 +1602,19 @@ pub struct CachedGraphicsPso {
     pub writes_uav: bool,
     pub vertex_digest: Sha1Digest,
     pub pixel_digest: Sha1Digest,
+    pub icb_recipe: Option<Arc<GraphicsIcbRecipe>>,
+}
+
+enum CompiledPipelineStage {
+    Standard,
+    Geometry,
+    Tessellation,
 }
 
 struct CompiledPipeline {
     slot_mask: u32,
     writes_uav: bool,
-    geometry: bool,
-    tessellation: bool,
+    stage: CompiledPipelineStage,
     threads_per_patch: u32,
     patch_per_group: u32,
     mtl_pso: Option<Obj>,
@@ -1325,6 +1625,7 @@ struct CompiledPipeline {
     vertex_digest: Sha1Digest,
     pixel_digest: Sha1Digest,
     geometry_digest: Sha1Digest,
+    icb_recipe: Option<Arc<GraphicsIcbRecipe>>,
 }
 
 unsafe fn build_geometry_pso(
@@ -1380,7 +1681,11 @@ unsafe fn build_geometry_pso(
     let writes_uav =
         vertex_refl.writes_uav != 0 || geometry_refl.writes_uav != 0 || pixel_refl.writes_uav != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
-    let has_cov = unsafe { pixel_refl.u.pixel_shader.has_coverage_output } != 0;
+    let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
+    let (has_cov, valid_rt) = (
+        ps_refl.has_coverage_output != 0,
+        ps_refl.valid_render_targets,
+    );
 
     let mut geo_info = mesh_render_pipeline_info();
     let mut dual_source = false;
@@ -1388,6 +1693,7 @@ unsafe fn build_geometry_pso(
         dev,
         d,
         has_cov,
+        valid_rt,
         &mut PsoCommonTarget {
             colors: &mut geo_info.colors,
             depth_pixel_format: &mut geo_info.depth_pixel_format,
@@ -1415,8 +1721,18 @@ unsafe fn build_geometry_pso(
     };
     let vertex_digest = *vertex_shader.digest();
     let geometry_digest = *geometry_shader.digest();
+    // SAFETY: Geometry shader reflection populates the `geometry_shader` union arm.
+    let gs_input_primitive = unsafe { geometry_refl.u.geometry_shader.primitive };
     geo_info.fragment_function = ps_func.as_ref().map_or(0, Obj::handle);
+    // `airconv` hardcodes `FunctionInput::Payload { size: 16256 }` on both GS stages.
     geo_info.payload_memory_length = 16256;
+    geo_info.mesh_tgsize_is_multiple_of_sgwidth = 0;
+    geo_info.object_tgsize_is_multiple_of_sgwidth =
+        u8::from(geometry_object_tgsize_is_multiple_of_sgwidth(
+            d.primitive_topology_type,
+            gs_input_primitive,
+            false,
+        ));
     geo_info.rasterization_enabled = u8::from(has_bytecode(&d.ps) || d.dsv_format != 0);
     geo_info.support_indirect_command_buffers = 0;
 
@@ -1427,6 +1743,8 @@ unsafe fn build_geometry_pso(
         rootsig_blob,
         _ps_func: ps_func,
         geometry_info: geo_info,
+        primitive_topology_type: d.primitive_topology_type,
+        gs_input_primitive,
         capture_line,
         failed: [false; 6],
     };
@@ -1446,8 +1764,7 @@ unsafe fn build_geometry_pso(
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
-        geometry: true,
-        tessellation: false,
+        stage: CompiledPipelineStage::Geometry,
         threads_per_patch: 0,
         patch_per_group: 0,
         mtl_pso: None,
@@ -1458,6 +1775,7 @@ unsafe fn build_geometry_pso(
         vertex_digest,
         pixel_digest,
         geometry_digest,
+        icb_recipe: None,
     })
 }
 
@@ -1547,7 +1865,11 @@ unsafe fn build_tessellation_pso(
         || domain_refl.writes_uav != 0
         || pixel_refl.writes_uav != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
-    let has_cov = unsafe { pixel_refl.u.pixel_shader.has_coverage_output } != 0;
+    let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
+    let (has_cov, valid_rt) = (
+        ps_refl.has_coverage_output != 0,
+        ps_refl.valid_render_targets,
+    );
 
     // SAFETY: Domain shader reflection populates the `post_tessellator` union arm.
     let ds_max_factor = unsafe { domain_refl.u.post_tessellator.max_potential_tess_factor };
@@ -1566,6 +1888,7 @@ unsafe fn build_tessellation_pso(
         dev,
         d,
         has_cov,
+        valid_rt,
         &mut PsoCommonTarget {
             colors: &mut tess_info.colors,
             depth_pixel_format: &mut tess_info.depth_pixel_format,
@@ -1628,8 +1951,7 @@ unsafe fn build_tessellation_pso(
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
-        geometry: false,
-        tessellation: true,
+        stage: CompiledPipelineStage::Tessellation,
         threads_per_patch,
         patch_per_group,
         mtl_pso: None,
@@ -1640,6 +1962,7 @@ unsafe fn build_tessellation_pso(
         vertex_digest,
         pixel_digest,
         geometry_digest: [0; 20],
+        icb_recipe: None,
     })
 }
 
@@ -1724,7 +2047,11 @@ unsafe fn build_vertex_pso(
         reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
     let writes_uav = vertex_refl.writes_uav != 0 || pixel_refl.writes_uav != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
-    let has_cov = unsafe { pixel_refl.u.pixel_shader.has_coverage_output } != 0;
+    let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
+    let (has_cov, valid_rt) = (
+        ps_refl.has_coverage_output != 0,
+        ps_refl.valid_render_targets,
+    );
 
     let mut info = render_pipeline_info();
     let mut dual_source = false;
@@ -1732,6 +2059,7 @@ unsafe fn build_vertex_pso(
         dev,
         d,
         has_cov,
+        valid_rt,
         &mut PsoCommonTarget {
             colors: &mut info.colors,
             depth_pixel_format: &mut info.depth_pixel_format,
@@ -1777,12 +2105,20 @@ unsafe fn build_vertex_pso(
         crate::err!("Failed to create PSO: {msg}");
         return Err(E_FAIL);
     };
-    name_pipeline(p.handle(), capture_line);
+    name_pipeline(p.handle(), capture_line.clone());
+    let icb_recipe = Arc::new(GraphicsIcbRecipe {
+        info,
+        vs_func,
+        ps_func,
+        dual_source_blending: dual_source,
+        capture_line,
+        icb_pso: OnceLock::new(),
+        superset_variants: Mutex::new(Vec::new()),
+    });
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
-        geometry: false,
-        tessellation: false,
+        stage: CompiledPipelineStage::Standard,
         threads_per_patch: 0,
         patch_per_group: 0,
         mtl_pso: Some(p),
@@ -1793,6 +2129,7 @@ unsafe fn build_vertex_pso(
         vertex_digest,
         pixel_digest,
         geometry_digest: [0; 20],
+        icb_recipe: Some(icb_recipe),
     })
 }
 
@@ -1893,10 +2230,12 @@ pub unsafe fn create_graphics_pipeline_state(
 
     // SAFETY: `desc` is valid.
     let desc_hash = unsafe { hash_graphics_desc(desc) };
+    // SAFETY: `desc` is valid.
+    let metal_pso_hash = unsafe { hash_graphics_metal_pso_desc(desc) };
     let standard = !has_bytecode(&d.gs) && !tessellation;
     let cached = if standard {
         let cache = lock(&dev.graphics_psos);
-        cache.get(&desc_hash).map(|cached| {
+        cache.get(&metal_pso_hash).map(|cached| {
             // SAFETY: the cached `Obj` holds a live Metal pipeline.
             let pso = unsafe { Obj::retain(cached.pso.handle()) };
             (
@@ -1905,63 +2244,69 @@ pub unsafe fn create_graphics_pipeline_state(
                 cached.writes_uav,
                 cached.vertex_digest,
                 cached.pixel_digest,
+                cached.icb_recipe.clone(),
             )
         })
     } else {
         None
     };
 
-    let compiled = if let Some((pso, slot_mask, writes_uav, vertex_digest, pixel_digest)) = cached {
-        CompiledPipeline {
-            slot_mask,
-            writes_uav,
-            geometry: false,
-            tessellation: false,
-            threads_per_patch: 0,
-            patch_per_group: 0,
-            mtl_pso: pso,
-            geometry_variants: [const { None }; 6],
-            geometry_state: None,
-            tessellation_variants: [const { None }; 3],
-            tessellation_state: None,
-            vertex_digest,
-            pixel_digest,
-            geometry_digest: [0; 20],
-        }
-    } else {
-        let compiled = if standard {
-            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-            unsafe { build_vertex_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
-        } else if tessellation {
-            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-            unsafe {
-                build_tessellation_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
+    let compiled =
+        if let Some((pso, slot_mask, writes_uav, vertex_digest, pixel_digest, icb_recipe)) = cached
+        {
+            CompiledPipeline {
+                slot_mask,
+                writes_uav,
+                stage: CompiledPipelineStage::Standard,
+                threads_per_patch: 0,
+                patch_per_group: 0,
+                mtl_pso: pso,
+                geometry_variants: [const { None }; 6],
+                geometry_state: None,
+                tessellation_variants: [const { None }; 3],
+                tessellation_state: None,
+                vertex_digest,
+                pixel_digest,
+                geometry_digest: [0; 20],
+                icb_recipe,
             }
         } else {
-            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-            unsafe { build_geometry_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
-        };
-        let compiled = match compiled {
-            Ok(c) => c,
-            Err(hr) => return hr,
-        };
-        if standard && let Some(pso) = compiled.mtl_pso.as_ref() {
-            // SAFETY: `pso` is live; the cache takes a reference of its own.
-            if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
-                lock(&dev.graphics_psos).insert(
-                    desc_hash,
-                    CachedGraphicsPso {
-                        pso: cached_pso,
-                        slot_mask: compiled.slot_mask,
-                        writes_uav: compiled.writes_uav,
-                        vertex_digest: compiled.vertex_digest,
-                        pixel_digest: compiled.pixel_digest,
-                    },
-                );
+            let compiled = if standard {
+                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+                unsafe { build_vertex_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
+            } else if tessellation {
+                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+                unsafe {
+                    build_tessellation_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
+                }
+            } else {
+                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+                unsafe {
+                    build_geometry_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
+                }
+            };
+            let compiled = match compiled {
+                Ok(c) => c,
+                Err(hr) => return hr,
+            };
+            if standard && let Some(pso) = compiled.mtl_pso.as_ref() {
+                // SAFETY: `pso` is live; the cache takes a reference of its own.
+                if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
+                    lock(&dev.graphics_psos).insert(
+                        metal_pso_hash,
+                        CachedGraphicsPso {
+                            pso: cached_pso,
+                            slot_mask: compiled.slot_mask,
+                            writes_uav: compiled.writes_uav,
+                            vertex_digest: compiled.vertex_digest,
+                            pixel_digest: compiled.pixel_digest,
+                            icb_recipe: compiled.icb_recipe.clone(),
+                        },
+                    );
+                }
             }
-        }
-        compiled
-    };
+            compiled
+        };
 
     let depth_stencil_states = initialize_dsso(dev, metal, d);
     if recording_on() {
@@ -1998,8 +2343,26 @@ pub unsafe fn create_graphics_pipeline_state(
         u32::from(WMT_WINDING_CLOCKWISE)
     };
 
+    let ds = &d.depth_stencil_state;
+    let depth_reads = ds.depth_enable != 0;
+    let depth_writes = depth_reads && ds.depth_write_mask != 0;
+    let stencil_reads = ds.stencil_enable != 0;
+    let face_writes = |f: &crate::abi::pipeline::DepthStencilOpDesc| {
+        f.stencil_fail_op != STENCIL_OP_KEEP
+            || f.stencil_depth_fail_op != STENCIL_OP_KEEP
+            || f.stencil_pass_op != STENCIL_OP_KEEP
+    };
+    let stencil_writes = stencil_reads
+        && ds.stencil_write_mask != 0
+        && (face_writes(&ds.front_face) || face_writes(&ds.back_face));
+
     // SAFETY: `device_ptr` is a live `Device`.
     unsafe { add_ref_com(device_ptr) };
+    let (geometry, tessellation) = match compiled.stage {
+        CompiledPipelineStage::Standard => (false, false),
+        CompiledPipelineStage::Geometry => (true, false),
+        CompiledPipelineStage::Tessellation => (false, true),
+    };
     let raw = Box::into_raw(Box::new(Graphics {
         vtbl: &VTBL,
         com: ComObject::with_initial_ref(),
@@ -2017,9 +2380,14 @@ pub unsafe fn create_graphics_pipeline_state(
         slope_scale: d.rasterizer_state.slope_scaled_depth_bias,
         depth_bias_clamp: d.rasterizer_state.depth_bias_clamp,
         forced_sample_count: d.rasterizer_state.forced_sample_count,
-        geometry: compiled.geometry,
-        tessellation: compiled.tessellation,
+        geometry,
+        tessellation,
+        has_ps: !pixel_bytes.is_empty(),
         writes_uav: compiled.writes_uav,
+        depth_reads,
+        depth_writes,
+        stencil_reads,
+        stencil_writes,
         threads_per_patch: compiled.threads_per_patch,
         patch_per_group: compiled.patch_per_group,
         depth_stencil_states,
@@ -2027,6 +2395,7 @@ pub unsafe fn create_graphics_pipeline_state(
         geometry_state: compiled.geometry_state,
         tessellation_variants: Mutex::new(compiled.tessellation_variants),
         tessellation_state: compiled.tessellation_state,
+        icb_recipe: compiled.icb_recipe,
     }));
     // SAFETY: `raw` is a freshly allocated `Graphics` with 1 initial public ref.
     let hr = unsafe { (VTBL.query_interface)(raw.cast::<c_void>(), riid, pso) };
@@ -2059,7 +2428,12 @@ impl Graphics {
             forced_sample_count: 0,
             geometry: false,
             tessellation: false,
+            has_ps: false,
             writes_uav: false,
+            depth_reads: false,
+            depth_writes: false,
+            stencil_reads: false,
+            stencil_writes: false,
             threads_per_patch: 0,
             patch_per_group: 0,
             depth_stencil_states: [const { None }; 6],
@@ -2067,6 +2441,7 @@ impl Graphics {
             geometry_state: None,
             tessellation_variants: Mutex::new([const { None }; 3]),
             tessellation_state: None,
+            icb_recipe: None,
         })
     }
 }

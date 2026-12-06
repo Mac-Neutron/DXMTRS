@@ -17,10 +17,14 @@ use dxmt_core::{
         texture_info::{Dimension, atomic_ok, info_bits, lossless, texture_type},
         view::{ResourceShape, ViewDesc, ViewDimension, ViewKind, entire_view},
     },
-    settings::{Flags, settings},
+    settings::{Compression, Flags, settings},
 };
 use dxmt_util::{
     com::ComObject,
+    dxgi_consts::{
+        DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_TYPELESS,
+        DXGI_FORMAT_R10G10B10A2_TYPELESS,
+    },
     private_data::{HasPrivateData, PrivateData},
 };
 use winemetal_sys::{
@@ -29,7 +33,7 @@ use winemetal_sys::{
         WMT_PIXEL_FORMAT_DEPTH16_UNORM, WMT_PIXEL_FORMAT_DEPTH32_FLOAT, WMT_PIXEL_FORMAT_INVALID,
         WMT_PIXEL_FORMAT_R16_FLOAT, WMT_PIXEL_FORMAT_R16_SINT, WMT_PIXEL_FORMAT_R16_SNORM,
         WMT_PIXEL_FORMAT_R16_UINT, WMT_PIXEL_FORMAT_R16_UNORM, WMT_PIXEL_FORMAT_R32_FLOAT,
-        WMT_PIXEL_FORMAT_R32_SINT, WMT_PIXEL_FORMAT_R32_UINT,
+        WMT_PIXEL_FORMAT_R32_SINT, WMT_PIXEL_FORMAT_R32_UINT, WMT_PIXEL_FORMAT_RGB9E5_FLOAT,
         WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_TEXTURE_FLAG_LOSSLESS,
         WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW, WMT_TEXTURE_USAGE_RENDER_TARGET,
         WMT_TEXTURE_USAGE_SHADER_ATOMIC, WMT_TEXTURE_USAGE_SHADER_READ,
@@ -80,6 +84,7 @@ use crate::{
     com::{self, ComRefCounted, E_FAIL, E_INVALIDARG, E_NOTIMPL, Hresult, S_OK},
     descriptor_heap::RenderTargetDesc,
     device::Device,
+    encoder::PlacedRange,
     heap::HeapObject,
     resource_math::{
         is_private_heap, plain_desc, validate_heap_properties, validate_resource_descs,
@@ -102,11 +107,24 @@ pub struct Resource {
     pub texture: Option<Arc<Texture>>,
     pub buffer: Option<Arc<Buffer>>,
     pub placed_heap: *mut HeapObject,
+    pub placed_offset: u64,
+    pub placed_size: u64,
+    pub swapchain_flip_discard_queue: Option<usize>,
     pub desc: ResourceDesc,
     pub heap_props: HeapProperties,
 }
 
 impl Resource {
+    /// Returns the placed-heap byte range of this resource (`PlacedRange::EMPTY` for committed).
+    #[must_use]
+    pub const fn placed_range(&self) -> PlacedRange {
+        PlacedRange {
+            heap: self.placed_heap.cast::<c_void>().cast_const(),
+            offset: self.placed_offset,
+            size: self.placed_size,
+        }
+    }
+
     /// Returns the underlying [`Buffer`] when this resource is a buffer.
     #[must_use]
     pub const fn buffer(&self) -> Option<&Arc<Buffer>> {
@@ -983,7 +1001,19 @@ pub unsafe fn populate_texture_info_opt(
                 unsafe { MTLDevice_supportsFamily(m.handle(), WMTGPU_FAMILY_APPLE8) }
             })
         };
-        if atomic_ok(fmt.pixel_format, supports_apple8) {
+        let need_atomic =
+            if (fmt.flag & MTL_DXGI_FORMAT_TYPELESS) != 0 && !castable_formats.is_empty() {
+                atomic_ok(fmt.pixel_format, supports_apple8)
+                    && castable_formats.iter().any(|&cf| {
+                        let (chr, cfmt) = dxmt_core::format::query_dxgi(cf);
+                        chr == S_OK
+                            && ((cfmt.flag & MTL_DXGI_FORMAT_TYPELESS) != 0
+                                || atomic_ok(cfmt.pixel_format, supports_apple8))
+                    })
+            } else {
+                atomic_ok(fmt.pixel_format, supports_apple8)
+            };
+        if need_atomic {
             usage |= WMT_TEXTURE_USAGE_SHADER_ATOMIC;
         }
         let gpu_only = HeapProperties {
@@ -1011,9 +1041,15 @@ pub unsafe fn populate_texture_info_opt(
 
     let uav = (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS) != 0;
     info.flags = 0;
-    if lossless(settings().d3d12_compression, info.pixel_format, uav)
-        && !castable_formats_disable_lossless(desc.format, castable_formats)
-        && (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) == 0
+    if allow_d3d12_lossless(
+        settings().d3d12_compression,
+        settings().enabled(Flags::UAV_LOSSLESS),
+        desc.format,
+        fmt.flag,
+        info.pixel_format,
+        uav,
+        castable_formats,
+    ) && (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_CROSS_ADAPTER) == 0
         && desc.layout == D3D12_TEXTURE_LAYOUT_UNKNOWN
         && desc.alignment != D3D12_SMALL_RESOURCE_PLACEMENT_ALIGNMENT
     {
@@ -1068,6 +1104,45 @@ pub fn populate_wmt_texture_info(
 ) -> Hresult {
     // SAFETY: `device` is a valid reference.
     unsafe { populate_texture_info_opt(ptr::from_ref(device), desc, &[], info) }
+}
+
+/// Returns whether D3D12 lossless compression is allowed for a texture.
+///
+/// Typed non-`RGB9E5_FLOAT` 32-bit UAVs (including 32-bit `TYPELESS` formats in the `RGBA8`,
+/// `BGRA8`, `RGB10A2`, and `RG16` families) remain lossless when `uav_lossless` is enabled under
+/// `Compression::Default` and `castable_formats` stays within the base format's family.
+#[must_use]
+pub fn allow_d3d12_lossless(
+    compression: Compression,
+    uav_lossless: bool,
+    dxgi_format: u32,
+    dxgi_flags: u16,
+    pixel_format: u32,
+    uav: bool,
+    castable_formats: &[u32],
+) -> bool {
+    const DXGI_FORMAT_R16G16_TYPELESS: u32 = 33;
+    const DXGI_FORMAT_B8G8R8X8_TYPELESS: u32 = 92;
+
+    if castable_formats_disable_lossless(dxgi_format, castable_formats) {
+        return false;
+    }
+    if lossless(compression, pixel_format, uav) {
+        return true;
+    }
+    let typeless_ok = (dxgi_flags & MTL_DXGI_FORMAT_TYPELESS) == 0
+        || matches!(
+            dxgi_format,
+            DXGI_FORMAT_R8G8B8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8A8_TYPELESS
+                | DXGI_FORMAT_B8G8R8X8_TYPELESS
+                | DXGI_FORMAT_R10G10B10A2_TYPELESS
+                | DXGI_FORMAT_R16G16_TYPELESS
+        );
+    uav && uav_lossless
+        && matches!(compression, Compression::Default)
+        && typeless_ok
+        && pixel_format != WMT_PIXEL_FORMAT_RGB9E5_FLOAT
 }
 
 /// Returns whether `castable_formats` contains any format outside `base_format`'s family.
@@ -1272,6 +1347,9 @@ pub unsafe fn create_render_target_view(
             depth_plane: 0,
             render_target_array_length: 0,
             flags: 0,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         };
         // SAFETY: `descriptor` is caller-supplied.
         let _ = unsafe { crate::descriptor_heap::write_rtv(descriptor, null_rt) };
@@ -1317,6 +1395,9 @@ pub unsafe fn create_depth_stencil_view(
             depth_plane: 0,
             render_target_array_length: 0,
             flags: 0,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         };
         // SAFETY: `descriptor` is caller-supplied.
         let _ = unsafe { crate::descriptor_heap::write_dsv(descriptor, null_ds) };

@@ -24,7 +24,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -66,7 +66,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -108,7 +108,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -150,7 +150,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -192,7 +192,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -234,7 +234,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -276,7 +276,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -318,7 +318,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -352,7 +352,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -394,7 +394,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -436,7 +436,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -478,7 +478,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00401c4600004844
@@ -521,7 +521,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -564,7 +564,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00a00c4600004844
@@ -606,7 +606,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=cdcccc3e00401c4600001644
@@ -649,7 +649,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=cdcccc3e00007a4400001644
@@ -691,7 +691,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=cdcc4c3f00401c460000c842
@@ -733,7 +733,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -767,7 +767,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -801,7 +801,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=114a634381218532 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=1be6c502de27462e -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -844,7 +844,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00a00c4600004844
@@ -871,8 +871,8 @@
   WMTQueryDisplaySettingForLayer layer -> version=1 cs=HDR_scRGB hdr={r=0,0 g=0,0 b=0,0 w=0,0 maxmaster=0 minmaster=0 maxcll=0 maxfall=0} edr=4/5
   NSAutoreleasePool_alloc_init -> pool#1
   MTLLibrary_newFunction library "vs_present_quad" -> function#1
-  MTLLibrary_newFunctionWithConstants library "fs_present_quad" n=6 [index=0x100 type=53 value=1] [index=0x101 type=53 value=0] [index=0x102 type=53 value=1] [index=0x103 type=53 value=0] [index=0x104 type=53 value=0] [index=0x105 type=53 value=0] -> function#2
-  MTLLibrary_newFunctionWithConstants library "fs_present_quad" n=6 [index=0x100 type=53 value=0] [index=0x101 type=53 value=0] [index=0x102 type=53 value=1] [index=0x103 type=53 value=0] [index=0x104 type=53 value=0] [index=0x105 type=53 value=0] -> function#3
+  MTLLibrary_newFunctionWithConstants library "fs_present_quad" n=6 [index=0x100 type=53 value=1] [index=0x101 type=53 value=0] [index=0x102 type=53 value=0] [index=0x103 type=53 value=0] [index=0x104 type=53 value=0] [index=0x105 type=53 value=0] -> function#2
+  MTLLibrary_newFunctionWithConstants library "fs_present_quad" n=6 [index=0x100 type=53 value=0] [index=0x101 type=53 value=0] [index=0x102 type=53 value=0] [index=0x103 type=53 value=0] [index=0x104 type=53 value=0] [index=0x105 type=53 value=0] -> function#3
   MTLDevice_newRenderPipelineState device c0={fmt=0x50 rgb_op=0 alpha_op=0 src_rgb=1 dst_rgb=0 src_a=1 dst_a=0 mask=15 blend=0} alpha_to_coverage=0 logic=0/0 raster=1 samples=1 depth_fmt=0x0 stencil_fmt=0x0 vs=function#1 fs=function#2 immutable_vb=0 immutable_fb=0 topology=0 tess=0/16/0/0 archive=null lookup=0/0 fail_on_miss=0 icb=0 -> pso#1
   MTLDevice_newRenderPipelineState device c0={fmt=0x50 rgb_op=0 alpha_op=0 src_rgb=1 dst_rgb=0 src_a=1 dst_a=0 mask=15 blend=0} alpha_to_coverage=0 logic=0/0 raster=1 samples=1 depth_fmt=0x0 stencil_fmt=0x0 vs=function#1 fs=function#3 immutable_vb=0 immutable_fb=0 topology=0 tess=0/16/0/0 archive=null lookup=0/0 fail_on_miss=0 icb=0 -> pso#2
   NSObject_release function#3
@@ -881,15 +881,15 @@
   NSObject_release pool#1
   MetalLayer_setProps layer {device=device contents_scale=2 drawable=1920x1080 opaque=1 display_sync=0 framebuffer_only=0 pixel_format=0x50}
   MetalLayer_setColorSpace layer HDR_scRGB
-  -> frame_id=1 metadata={edr_scale=0.639999986 max_content_luminance=500 max_display_luminance=500} bits=3f23d70a,43fa0000,43fa0000
+  -> frame_id=1 metadata={edr_scale=0.639999986 max_content_luminance=10000 max_display_luminance=500} bits=3f23d70a,461c4000,43fa0000
 > encode bb=1920x1080
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
-  record encoder#1 SetFragmentBytes length=12 index=0 bytes=0ad7233f0000fa430000fa43
+  record encoder#1 SetFragmentBytes length=12 index=0 bytes=0ad7233f00401c460000fa43
   record encoder#1 SetPSO pso=pso#1
   record encoder#1 SetViewports count=1 {origin=0,0 size=1920x1080 z=0..1}
   record encoder#1 Draw primitive=3 vertex_start=0 vertex_count=3 instance_count=1 base_instance=0
@@ -929,7 +929,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -971,7 +971,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -990,7 +990,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d8c00ea60c2eab23 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=773ff228ba4cd31f -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -1023,7 +1023,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=7ea8a9c96a3cdc78 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=e028c646bc1eb47c -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -1056,7 +1056,7 @@
   MetalLayer_nextDrawable layer -> drawable#4
   NSObject_retain drawable#4
   MetalDrawable_texture drawable#4 -> drawable-texture#4
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=2409f462098c38d1 -> encoder#4
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=196d92a2ac8677d5 -> encoder#4
   record encoder#4 SetFragmentTexture texture=backbuffer index=0
   record encoder#4 SetFragmentTexture texture=texture#1 index=1
   record encoder#4 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1098,7 +1098,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1119,7 +1119,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d8c00ea60c2eab23 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=773ff228ba4cd31f -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1140,7 +1140,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=b834afa927c2caa6 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=ea9814ef26f959a2 -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1182,7 +1182,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1203,7 +1203,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d8c00ea60c2eab23 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=773ff228ba4cd31f -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1224,7 +1224,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=b834afa927c2caa6 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=ea9814ef26f959a2 -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1266,7 +1266,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1300,7 +1300,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1334,7 +1334,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=114a634381218532 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=1be6c502de27462e -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1376,7 +1376,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1410,7 +1410,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1431,7 +1431,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=7ea8a9c96a3cdc78 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=e028c646bc1eb47c -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1473,7 +1473,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1507,7 +1507,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1527,7 +1527,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=7ea8a9c96a3cdc78 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=e028c646bc1eb47c -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1561,7 +1561,7 @@
   MetalLayer_nextDrawable layer -> drawable#4
   NSObject_retain drawable#4
   MetalDrawable_texture drawable#4 -> drawable-texture#4
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=2409f462098c38d1 -> encoder#4
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=196d92a2ac8677d5 -> encoder#4
   record encoder#4 SetFragmentTexture texture=backbuffer index=0
   record encoder#4 SetFragmentTexture texture=texture#1 index=1
   record encoder#4 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1604,7 +1604,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00401c4600004844
@@ -1637,7 +1637,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -1670,7 +1670,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=114a634381218532 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=1be6c502de27462e -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -1703,7 +1703,7 @@
   MetalLayer_nextDrawable layer -> drawable#4
   NSObject_retain drawable#4
   MetalDrawable_texture drawable#4 -> drawable-texture#4
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d02b7a8bdadbe2ab -> encoder#4
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ae3b0021b504927 -> encoder#4
   record encoder#4 SetFragmentTexture texture=backbuffer index=0
   record encoder#4 SetFragmentTexture texture=texture#1 index=1
   record encoder#4 SetFragmentBytes length=12 index=0 bytes=0000803e00a00c4600004844
@@ -1736,7 +1736,7 @@
   MetalLayer_nextDrawable layer -> drawable#5
   NSObject_retain drawable#5
   MetalDrawable_texture drawable#5 -> drawable-texture#5
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#5 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=3d566f915a81b420 -> encoder#5
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#5 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=0af30a4b5b4b2524 -> encoder#5
   record encoder#5 SetFragmentTexture texture=backbuffer index=0
   record encoder#5 SetFragmentTexture texture=texture#1 index=1
   record encoder#5 SetFragmentBytes length=12 index=0 bytes=0000803e00401c4600004844
@@ -1755,7 +1755,7 @@
   MetalLayer_nextDrawable layer -> drawable#6
   NSObject_retain drawable#6
   MetalDrawable_texture drawable#6 -> drawable-texture#6
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#6 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=781e6211986b3427 -> encoder#6
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#6 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=32d69787d8df9aa3 -> encoder#6
   record encoder#6 SetFragmentTexture texture=backbuffer index=0
   record encoder#6 SetFragmentTexture texture=texture#1 index=1
   record encoder#6 SetFragmentBytes length=12 index=0 bytes=0000803e00401c4600004844
@@ -1798,7 +1798,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1832,7 +1832,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1851,7 +1851,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=7ea8a9c96a3cdc78 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=e028c646bc1eb47c -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1885,7 +1885,7 @@
   MetalLayer_nextDrawable layer -> drawable#4
   NSObject_retain drawable#4
   MetalDrawable_texture drawable#4 -> drawable-texture#4
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=2409f462098c38d1 -> encoder#4
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=196d92a2ac8677d5 -> encoder#4
   record encoder#4 SetFragmentTexture texture=backbuffer index=0
   record encoder#4 SetFragmentTexture texture=texture#1 index=1
   record encoder#4 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1918,7 +1918,7 @@
   MetalLayer_nextDrawable layer -> drawable#5
   NSObject_retain drawable#5
   MetalDrawable_texture drawable#5 -> drawable-texture#5
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#5 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=91a4f380ea20564e -> encoder#5
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#5 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=9c4155404726174a -> encoder#5
   record encoder#5 SetFragmentTexture texture=backbuffer index=0
   record encoder#5 SetFragmentTexture texture=texture#1 index=1
   record encoder#5 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1937,7 +1937,7 @@
   MetalLayer_nextDrawable layer -> drawable#6
   NSObject_retain drawable#6
   MetalDrawable_texture drawable#6 -> drawable-texture#6
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#6 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=a069db3db3415d7d -> encoder#6
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#6 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=51ce240421b49001 -> encoder#6
   record encoder#6 SetFragmentTexture texture=backbuffer index=0
   record encoder#6 SetFragmentTexture texture=texture#1 index=1
   record encoder#6 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -1971,7 +1971,7 @@
   MetalLayer_nextDrawable layer -> drawable#7
   NSObject_retain drawable#7
   MetalDrawable_texture drawable#7 -> drawable-texture#7
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#7 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=24307c486a2bb9ba -> encoder#7
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#7 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=dee8b1beaaa02036 -> encoder#7
   record encoder#7 SetFragmentTexture texture=backbuffer index=0
   record encoder#7 SetFragmentTexture texture=texture#1 index=1
   record encoder#7 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2016,7 +2016,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803e00007a4400004844
@@ -2058,7 +2058,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 WaitForFence fence=0xf1 stages=1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
@@ -2101,7 +2101,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2144,7 +2144,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 WaitForFence fence=0xf1 stages=1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
@@ -2194,7 +2194,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2214,7 +2214,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d8c00ea60c2eab23 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=773ff228ba4cd31f -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2256,7 +2256,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2294,7 +2294,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=8ed1a970e51b8835 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=5c6e442ae5e4f939 -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2337,7 +2337,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2387,7 +2387,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2429,7 +2429,7 @@
   MetalLayer_nextDrawable layer -> drawable#1
   NSObject_retain drawable#1
   MetalDrawable_texture drawable#1 -> drawable-texture#1
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=bd16e9868625a55c -> encoder#1
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#1 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=025eb41045b13ee0 -> encoder#1
   record encoder#1 SetFragmentTexture texture=backbuffer index=0
   record encoder#1 SetFragmentTexture texture=texture#1 index=1
   record encoder#1 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2446,7 +2446,7 @@
   MetalLayer_nextDrawable layer -> drawable#2
   NSObject_retain drawable#2
   MetalDrawable_texture drawable#2 -> drawable-texture#2
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=d8c00ea60c2eab23 -> encoder#2
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#2 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=773ff228ba4cd31f -> encoder#2
   record encoder#2 SetFragmentTexture texture=backbuffer index=0
   record encoder#2 SetFragmentTexture texture=texture#1 index=1
   record encoder#2 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2463,7 +2463,7 @@
   MetalLayer_nextDrawable layer -> drawable#3
   NSObject_retain drawable#3
   MetalDrawable_texture drawable#3 -> drawable-texture#3
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=b834afa927c2caa6 -> encoder#3
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#3 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=ea9814ef26f959a2 -> encoder#3
   record encoder#3 SetFragmentTexture texture=backbuffer index=0
   record encoder#3 SetFragmentTexture texture=texture#1 index=1
   record encoder#3 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842
@@ -2499,7 +2499,7 @@
   MetalLayer_nextDrawable layer -> drawable#4
   NSObject_retain drawable#4
   MetalDrawable_texture drawable#4 -> drawable-texture#4
-  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=2 store=0 clear=1} stencil={tex=null load=2 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=c65a139ced683a7f -> encoder#4
+  MTLCommandBuffer_renderCommandEncoder cmdbuf color0={tex=drawable-texture#4 load=0 store=1 level=0 slice=0 depth_plane=0 clear=0,0,0,1 resolve=null,0,0,0} depth={tex=null load=0 store=0 clear=1} stencil={tex=null load=0 store=0 clear=0} default_samples=0 rt_array=0 tile=0x0 rt=0x0 vis=0,null whole_struct_fnv=811249132ddca0fb -> encoder#4
   record encoder#4 SetFragmentTexture texture=backbuffer index=0
   record encoder#4 SetFragmentTexture texture=texture#1 index=1
   record encoder#4 SetFragmentBytes length=12 index=0 bytes=0000803f00401c460000c842

@@ -1,12 +1,28 @@
-use core::{ffi::c_void, mem::zeroed, ptr};
+use core::{
+    ffi::c_void,
+    mem::zeroed,
+    ptr,
+    sync::atomic::{AtomicUsize, Ordering},
+};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use airconv_ir::container::{self, fourcc};
+use dxmt_core::library::render_pipeline_info;
+use dxmt_util::{com::ComObject, private_data::PrivateData};
+use winemetal_sys::Obj;
+use winemetal_wire::{WMTComputePipelineInfo, WMTRenderPipelineInfo, WMTSize};
 
 use super::{
-    D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, compute_max_tess_factor,
-    compute_patch_per_group, embedded_root_signature, has_bytecode, validate_shader_stages,
+    D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, Graphics, GraphicsIcbRecipe,
+    PsoCommonTarget, compute_max_tess_factor, compute_patch_per_group, embedded_root_signature,
+    geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode, initialize_pso_fields,
+    validate_shader_stages,
 };
-use crate::abi::pipeline::{GraphicsPipelineStateDesc, ShaderBytecode};
+use crate::{
+    abi::pipeline::{GraphicsPipelineStateDesc, ShaderBytecode},
+    device::Device,
+    pipeline::compute::{Compute, ComputeIcbRecipe, compute_pipeline_info},
+};
 
 const fn fake_ptr(val: usize) -> *const c_void {
     ptr::without_provenance(val)
@@ -109,4 +125,330 @@ fn embedded_root_signature_picks_first_rts0_container() {
     assert_eq!(picked, Some(ds.as_slice()));
 
     assert_eq!(embedded_root_signature(&[&vs, &hs]), None);
+}
+
+static RENDER_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LAST_RENDER_ICB: AtomicUsize = AtomicUsize::new(usize::MAX);
+static COMPUTE_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
+static LAST_COMPUTE_ICB: AtomicUsize = AtomicUsize::new(usize::MAX);
+static LAST_COMPUTE_MAX_THREADS: AtomicUsize = AtomicUsize::new(usize::MAX);
+
+#[unsafe(export_name = "MTLDevice_newRenderPipelineState")]
+extern "C-unwind" fn fake_new_render_pso(
+    _device: u64,
+    info: *const WMTRenderPipelineInfo,
+    _err: *mut u64,
+) -> u64 {
+    RENDER_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `info` is a valid `WMTRenderPipelineInfo` from the caller.
+    let icb = unsafe { (*info).support_indirect_command_buffers };
+    LAST_RENDER_ICB.store(usize::from(icb), Ordering::Relaxed);
+    0xA100 + u64::from(icb)
+}
+
+#[unsafe(export_name = "MTLDevice_newComputePipelineState")]
+extern "C-unwind" fn fake_new_compute_pso(
+    _device: u64,
+    info: *const WMTComputePipelineInfo,
+    _err: *mut u64,
+) -> u64 {
+    COMPUTE_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `info` is a valid `WMTComputePipelineInfo` from the caller.
+    let icb = unsafe { (*info).support_indirect_command_buffers };
+    LAST_COMPUTE_ICB.store(usize::from(icb), Ordering::Relaxed);
+    LAST_COMPUTE_MAX_THREADS.store(0, Ordering::Relaxed);
+    0xB100 + u64::from(icb)
+}
+
+#[unsafe(export_name = "wmt_native_new_compute_pipeline_state")]
+extern "C-unwind" fn fake_native_new_compute_pso(
+    _device: u64,
+    info: *const WMTComputePipelineInfo,
+    max_threads: u32,
+    _err: *mut u64,
+) -> u64 {
+    COMPUTE_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `info` is a valid `WMTComputePipelineInfo` from the caller.
+    let icb = unsafe { (*info).support_indirect_command_buffers };
+    LAST_COMPUTE_ICB.store(usize::from(icb), Ordering::Relaxed);
+    LAST_COMPUTE_MAX_THREADS.store(
+        usize::try_from(max_threads).unwrap_or(usize::MAX),
+        Ordering::Relaxed,
+    );
+    0xB100 + u64::from(icb)
+}
+
+#[test]
+fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle (`NSObject_release` is a no-op in tests).
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    // SAFETY: `GraphicsPipelineStateDesc` is an all-zero-valid POD C struct.
+    let desc = unsafe { zeroed::<GraphicsPipelineStateDesc>() };
+    let mut info = render_pipeline_info();
+    let mut dual_source = false;
+    let hr = initialize_pso_fields(
+        &dev,
+        &desc,
+        false,
+        0,
+        &mut PsoCommonTarget {
+            colors: &mut info.colors,
+            depth_pixel_format: &mut info.depth_pixel_format,
+            stencil_pixel_format: &mut info.stencil_pixel_format,
+            input_primitive_topology: Some(&mut info.input_primitive_topology),
+            raster_sample_count: &mut info.raster_sample_count,
+            support_icb: &mut info.support_indirect_command_buffers,
+            alpha_to_coverage_enabled: &mut info.alpha_to_coverage_enabled,
+            dual_source_blending: &mut dual_source,
+        },
+    );
+    assert_eq!(hr, crate::com::S_OK);
+    assert_eq!(info.support_indirect_command_buffers, 0);
+
+    let comp_info = compute_pipeline_info(
+        0x2001,
+        WMTSize {
+            width: 8,
+            height: 1,
+            depth: 1,
+        },
+    );
+    assert_eq!(comp_info.support_indirect_command_buffers, 0);
+
+    let dev_ptr = Box::into_raw(dev);
+    // SAFETY: fake non-zero Metal object handles for unit test.
+    let vs_func = unsafe { Obj::adopt(0x3001) }.expect("non-zero");
+    // SAFETY: fake non-zero Metal object handles for unit test.
+    let cs_func = unsafe { Obj::adopt(0x3002) }.expect("non-zero");
+    // SAFETY: fake non-zero Metal object handles for unit test.
+    let normal_gfx_pso = unsafe { Obj::adopt(0xA100) };
+    // SAFETY: fake non-zero Metal object handles for unit test.
+    let normal_comp_pso = unsafe { Obj::adopt(0xB100) };
+
+    RENDER_PSO_CALLS.store(0, Ordering::Relaxed);
+    COMPUTE_PSO_CALLS.store(0, Ordering::Relaxed);
+    let gfx = Graphics {
+        vtbl: &super::VTBL,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: dev_ptr,
+        is_compute: false,
+        desc_hash: 0,
+        pso: normal_gfx_pso,
+        slot_mask: 0,
+        fill_mode: 0,
+        cull_mode: 0,
+        depth_clip_mode: 0,
+        winding: 0,
+        depth_bias: 0.0,
+        slope_scale: 0.0,
+        depth_bias_clamp: 0.0,
+        forced_sample_count: 0,
+        geometry: false,
+        tessellation: false,
+        has_ps: false,
+        writes_uav: false,
+        depth_reads: false,
+        depth_writes: false,
+        stencil_reads: false,
+        stencil_writes: false,
+        threads_per_patch: 0,
+        patch_per_group: 0,
+        depth_stencil_states: [const { None }; 6],
+        geometry_variants: Mutex::new([const { None }; 6]),
+        geometry_state: None,
+        tessellation_variants: Mutex::new([const { None }; 3]),
+        tessellation_state: None,
+        icb_recipe: Some(Arc::new(GraphicsIcbRecipe {
+            info,
+            vs_func,
+            ps_func: None,
+            dual_source_blending: false,
+            capture_line: String::new(),
+            icb_pso: OnceLock::new(),
+            superset_variants: Mutex::new(Vec::new()),
+        })),
+    };
+    // SAFETY: `dev_ptr` retained for `gfx` (`Graphics::drop` releases one ref).
+    unsafe { crate::com::add_ref_com(dev_ptr) };
+    let comp = Compute {
+        vtbl: &crate::pipeline::compute::VTBL,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: dev_ptr,
+        is_compute: true,
+        desc_hash: 0,
+        pso: normal_comp_pso,
+        threadgroup_size: WMTSize {
+            width: 8,
+            height: 1,
+            depth: 1,
+        },
+        icb_recipe: Some(Arc::new(ComputeIcbRecipe {
+            info: comp_info,
+            cs_func,
+            icb_pso: OnceLock::new(),
+        })),
+    };
+    // SAFETY: `dev_ptr` retained for `comp` (`Compute::drop` releases one ref).
+    unsafe { crate::com::add_ref_com(dev_ptr) };
+
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(COMPUTE_PSO_CALLS.load(Ordering::Relaxed), 0);
+
+    assert_eq!(gfx.icb_pso_handle(), 0xA101);
+    assert_eq!(LAST_RENDER_ICB.load(Ordering::Relaxed), 1);
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 1);
+    // Cached on second call: no second compile.
+    assert_eq!(gfx.icb_pso_handle(), 0xA101);
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 1);
+
+    assert_eq!(comp.icb_pso_handle(), 0xB101);
+    assert_eq!(LAST_COMPUTE_ICB.load(Ordering::Relaxed), 1);
+    assert_eq!(LAST_COMPUTE_MAX_THREADS.load(Ordering::Relaxed), 8);
+    assert_eq!(COMPUTE_PSO_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(comp.icb_pso_handle(), 0xB101);
+    assert_eq!(COMPUTE_PSO_CALLS.load(Ordering::Relaxed), 1);
+
+    drop(gfx);
+    drop(comp);
+    // SAFETY: release initial `Device::new_dummy` ref.
+    unsafe { crate::com::release_com(dev_ptr) };
+}
+
+#[test]
+fn geometry_object_tgsize_is_multiple_of_sgwidth_matches_warp_dispatch() {
+    // (primitive_topology_type, gs_input_primitive, strip, expected)
+    // D3D12_PRIMITIVE_TOPOLOGY_TYPE: 0=UNDEFINED, 1=POINT, 2=LINE, 3=TRIANGLE
+    // GS input primitive: 1=POINT, 2=LINE, 3=TRIANGLE, 6=LINE_ADJ, 7=TRIANGLE_ADJ
+    let cases = [
+        (1, 1, false, true),  // point
+        (2, 2, false, true),  // line
+        (2, 6, false, true),  // line-adj
+        (3, 3, true, true),   // triangle-strip
+        (3, 3, false, false), // triangle-list
+        (3, 7, false, false), // triangle-adj list
+        (0, 1, false, true),  // undefined topo -> GS point
+        (0, 2, false, true),  // undefined topo -> GS line
+        (0, 6, false, true),  // undefined topo -> GS line-adj
+        (0, 3, true, true),   // undefined topo -> GS triangle-strip
+        (0, 3, false, false), // undefined topo -> GS triangle-list
+    ];
+    for (topo, gs_prim, strip, expected) in cases {
+        assert_eq!(
+            geometry_object_tgsize_is_multiple_of_sgwidth(topo, gs_prim, strip),
+            expected,
+            "topo={topo}, gs_prim={gs_prim}, strip={strip}"
+        );
+    }
+}
+
+#[test]
+fn superset_pso_handle_preserves_enabled_rtv_format_and_adapts_disabled_or_invalid() {
+    use winemetal_wire::{WMT_COLOR_WRITE_MASK_ALL, WMT_COLOR_WRITE_MASK_NONE};
+
+    use super::{SupersetPipelineKey, apply_superset_key_to_info};
+
+    // SAFETY: `WMTRenderPipelineInfo` is a `#[repr(C)]` plain-old-data wire struct valid when zeroed.
+    let mut base: WMTRenderPipelineInfo = unsafe { zeroed() };
+    base.colors[0].pixel_format = 70; // RGBA8Unorm (distinct from sRGB view fmt 71)
+    base.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+    base.colors[0].blending_enabled = 1;
+    base.colors[1].pixel_format = 0; // INVALID
+    base.colors[1].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+    base.colors[2].pixel_format = 80;
+    base.colors[2].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+    base.colors[2].blending_enabled = 1;
+
+    let key = SupersetPipelineKey {
+        colors: [71, 115, 81, 0, 0, 0, 0, 0],
+        depth: 252,
+        stencil: 0,
+        disabled_color_mask: 1 << 2,
+    };
+    let adapted = apply_superset_key_to_info(&base, key);
+    assert_eq!(
+        adapted.colors[0].pixel_format, 70,
+        "enabled RTV slot with compiled format must preserve its UNORM vs sRGB format"
+    );
+    assert_eq!(adapted.colors[0].write_mask, WMT_COLOR_WRITE_MASK_ALL);
+    assert_eq!(
+        adapted.colors[1].pixel_format, 115,
+        "INVALID RTV slot must adopt superset pixel format"
+    );
+    assert_eq!(
+        adapted.colors[2].pixel_format, 81,
+        "disabled RTV slot must adopt superset pixel format and disable writes/blend"
+    );
+    assert_eq!(adapted.colors[2].write_mask, WMT_COLOR_WRITE_MASK_NONE);
+    assert_eq!(adapted.colors[2].blending_enabled, 0);
+    assert_eq!(adapted.depth_pixel_format, 252);
+}
+
+#[test]
+fn initialize_pso_fields_skips_rtvs_not_in_valid_render_targets() {
+    use dxmt_util::dxgi_consts::DXGI_FORMAT_R8G8B8A8_UNORM;
+    use winemetal_wire::{WMT_PIXEL_FORMAT_INVALID, WMT_PIXEL_FORMAT_RGBA8_UNORM};
+
+    let dev = Device::new_dummy();
+    // SAFETY: `GraphicsPipelineStateDesc` is an all-zero-valid POD C struct.
+    let mut desc = unsafe { zeroed::<GraphicsPipelineStateDesc>() };
+    desc.num_render_targets = 3;
+    desc.rtv_formats[0] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.rtv_formats[1] = DXGI_FORMAT_R8G8B8A8_UNORM;
+    desc.rtv_formats[2] = DXGI_FORMAT_R8G8B8A8_UNORM;
+
+    // Null PS -> valid_render_targets == 0 skips every RTV slot.
+    let mut no_ps_info = render_pipeline_info();
+    let mut dual_source = false;
+    let hr = initialize_pso_fields(
+        &dev,
+        &desc,
+        false,
+        0,
+        &mut PsoCommonTarget {
+            colors: &mut no_ps_info.colors,
+            depth_pixel_format: &mut no_ps_info.depth_pixel_format,
+            stencil_pixel_format: &mut no_ps_info.stencil_pixel_format,
+            input_primitive_topology: Some(&mut no_ps_info.input_primitive_topology),
+            raster_sample_count: &mut no_ps_info.raster_sample_count,
+            support_icb: &mut no_ps_info.support_indirect_command_buffers,
+            alpha_to_coverage_enabled: &mut no_ps_info.alpha_to_coverage_enabled,
+            dual_source_blending: &mut dual_source,
+        },
+    );
+    assert_eq!(hr, crate::com::S_OK);
+    for c in &no_ps_info.colors {
+        assert_eq!(c.pixel_format, WMT_PIXEL_FORMAT_INVALID);
+    }
+
+    // Only bits 0 and 2 set -> slot 1 stays WMT_PIXEL_FORMAT_INVALID.
+    let mut masked_info = render_pipeline_info();
+    let hr = initialize_pso_fields(
+        &dev,
+        &desc,
+        false,
+        0b101,
+        &mut PsoCommonTarget {
+            colors: &mut masked_info.colors,
+            depth_pixel_format: &mut masked_info.depth_pixel_format,
+            stencil_pixel_format: &mut masked_info.stencil_pixel_format,
+            input_primitive_topology: Some(&mut masked_info.input_primitive_topology),
+            raster_sample_count: &mut masked_info.raster_sample_count,
+            support_icb: &mut masked_info.support_indirect_command_buffers,
+            alpha_to_coverage_enabled: &mut masked_info.alpha_to_coverage_enabled,
+            dual_source_blending: &mut dual_source,
+        },
+    );
+    assert_eq!(hr, crate::com::S_OK);
+    assert_eq!(
+        masked_info.colors[0].pixel_format,
+        WMT_PIXEL_FORMAT_RGBA8_UNORM
+    );
+    assert_eq!(masked_info.colors[1].pixel_format, WMT_PIXEL_FORMAT_INVALID);
+    assert_eq!(
+        masked_info.colors[2].pixel_format,
+        WMT_PIXEL_FORMAT_RGBA8_UNORM
+    );
 }

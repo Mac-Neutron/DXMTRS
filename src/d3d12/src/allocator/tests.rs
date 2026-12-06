@@ -75,6 +75,8 @@ unsafe fn alloc_compute_encoder(alloc: &mut Allocator) -> *mut EncoderData {
         // SAFETY: `WmtcmdComputeNop` is a C POD struct valid when zeroed.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: ptr::null_mut(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
     };
     // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `ComputeEncoderData`.
     unsafe { ptr::write(ptr, init) };
@@ -122,8 +124,7 @@ fn decide_joins_as_cpp() {
     // SAFETY: `alloc_ptr` is valid for the duration of the test before `release_test_allocator`.
     let alloc = unsafe { &mut *alloc_ptr };
 
-    let head = alloc.start_record().expect("start_record should succeed");
-    assert!(!head.is_null());
+    alloc.start_record().expect("start_record should succeed");
 
     let r1 = 0x1000usize as *const c_void;
     let r2 = 0x2000usize as *const c_void;
@@ -174,7 +175,7 @@ fn decide_joins_as_cpp() {
     alloc.writes(r1);
     alloc.invalidate_current_pass();
 
-    let total = alloc.end_record().expect("end_record should succeed");
+    let (_entry, total) = alloc.end_record().expect("end_record should succeed");
     assert_eq!(total, 6);
 
     // SAFETY: `e0` lives in `alloc`'s CPU heap until Reset or Drop.
@@ -190,7 +191,10 @@ fn decide_joins_as_cpp() {
     // SAFETY: `e5` lives in `alloc`'s CPU heap until Reset or Drop.
     let d5 = unsafe { &*e5 };
 
-    assert!(d0.join);
+    assert_eq!(
+        d0.join,
+        !dxmt_core::settings::settings().enabled(dxmt_core::settings::Flags::ORDER_PRECISE)
+    );
     assert_eq!(d0.position, 0);
     assert_eq!(d0.dep_count, 0);
 
@@ -230,7 +234,7 @@ fn fold_clears_as_cpp() {
     // SAFETY: `alloc_ptr` is valid for the duration of the test before `release_test_allocator`.
     let alloc = unsafe { &mut *alloc_ptr };
 
-    let _head = alloc.start_record().expect("start_record should succeed");
+    alloc.start_record().expect("start_record should succeed");
 
     let view_rt0 = make_test_view(70, 0);
     let view_other = make_test_view(80, 1);
@@ -269,6 +273,9 @@ fn fold_clears_as_cpp() {
             width: dim,
             height: dim,
             depth_plane: 0,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         };
         // SAFETY: `ptr` is valid aligned CPU heap memory for `ClearEncoderData`.
         unsafe { ptr::write(ptr, clear) };
@@ -386,12 +393,26 @@ fn fold_clears_as_cpp() {
         cmd_tail: ptr::null_mut(),
         dsv_planar_flags: 3,
         dsv_readonly_flags: 0,
+        dsv_explicit_discard: 0,
         render_target_count: 1,
         use_visibility_result: false,
+        visibility_active: false,
         visibility_buffer: 0,
+        visibility_buffer_key: ptr::null(),
         use_tessellation: false,
         use_geometry: false,
+        has_non_adaptable_pso: false,
+        has_ps: false,
+        simultaneous_color_mask: 0,
+        simultaneous_dsv: false,
         uav_writes: false,
+        depth_read: false,
+        depth_written: false,
+        stencil_read: false,
+        stencil_written: false,
+        suspending_or_resuming: false,
+        dsv_read: ptr::null(),
+        pso_sets: Vec::new(),
         // SAFETY: `WmtcmdComputeNop` is a C POD struct valid when zeroed.
         pre_head: unsafe { core::mem::zeroed() },
         pre_tail: ptr::null_mut(),
@@ -417,7 +438,7 @@ fn fold_clears_as_cpp() {
     assert_eq!(render.stencil.clear_stencil, 7);
 
     alloc.invalidate_current_pass();
-    let remaining_passes = alloc.end_record().expect("end_record should succeed");
+    let (_entry, remaining_passes) = alloc.end_record().expect("end_record should succeed");
     // 1 kept clear (view_other) + 1 render pass = 2 passes.
     assert_eq!(remaining_passes, 2);
 
@@ -433,8 +454,7 @@ fn reset_refused_while_recording() {
     // SAFETY: `raw` points to a valid `Allocator` COM object.
     let vtbl = unsafe { (*raw.cast::<RawAllocatorCom>()).vtbl };
 
-    let head = alloc.start_record().expect("start_record should succeed");
-    assert!(!head.is_null());
+    alloc.start_record().expect("start_record should succeed");
 
     // Starting a second recording while already recording must fail.
     assert!(alloc.start_record().is_err());
@@ -455,7 +475,7 @@ fn reset_refused_while_recording() {
     assert_eq!(hr_busy, com::E_FAIL);
     assert_eq!(alloc.spilled_cpu_heap.len(), 1);
 
-    let count = alloc.end_record().expect("end_record should succeed");
+    let (_entry, count) = alloc.end_record().expect("end_record should succeed");
     assert_eq!(count, 0);
 
     // Resetting after recording has ended must succeed with S_OK and free spilled blocks.
@@ -474,7 +494,7 @@ fn fold_clears_preserves_dont_care_and_drops_dead_clear() {
     let (raw, alloc_ptr) = new_test_allocator();
     // SAFETY: `alloc_ptr` is valid for the duration of the test before `release_test_allocator`.
     let alloc = unsafe { &mut *alloc_ptr };
-    let _head = alloc.start_record().expect("start_record should succeed");
+    alloc.start_record().expect("start_record should succeed");
 
     let view_rt0 = make_test_view(70, 0);
     let view_ds = make_test_view(260, 0);
@@ -510,6 +530,9 @@ fn fold_clears_preserves_dont_care_and_drops_dead_clear() {
             width: 64,
             height: 64,
             depth_plane: 0,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
         };
         // SAFETY: `ptr` is valid aligned CPU heap memory for `ClearEncoderData`.
         unsafe { ptr::write(ptr, clear) };
@@ -564,12 +587,26 @@ fn fold_clears_preserves_dont_care_and_drops_dead_clear() {
         cmd_tail: ptr::null_mut(),
         dsv_planar_flags: 3,
         dsv_readonly_flags: 0,
+        dsv_explicit_discard: 0,
         render_target_count: 1,
         use_visibility_result: false,
+        visibility_active: false,
         visibility_buffer: 0,
+        visibility_buffer_key: ptr::null(),
         use_tessellation: false,
         use_geometry: false,
+        has_non_adaptable_pso: false,
+        has_ps: false,
+        simultaneous_color_mask: 0,
+        simultaneous_dsv: false,
         uav_writes: false,
+        depth_read: false,
+        depth_written: false,
+        stencil_read: false,
+        stencil_written: false,
+        suspending_or_resuming: false,
+        dsv_read: ptr::null(),
+        pso_sets: Vec::new(),
         // SAFETY: `WmtcmdComputeNop` is a C POD struct valid when zeroed.
         pre_head: unsafe { core::mem::zeroed() },
         pre_tail: ptr::null_mut(),
@@ -588,9 +625,158 @@ fn fold_clears_preserves_dont_care_and_drops_dead_clear() {
     assert_eq!(render.stencil.load_action, WMT_LOAD_ACTION_DONT_CARE);
 
     alloc.invalidate_current_pass();
-    let remaining_passes = alloc.end_record().expect("end_record should succeed");
+    let (_entry, remaining_passes) = alloc.end_record().expect("end_record should succeed");
     assert_eq!(remaining_passes, 1);
 
     // SAFETY: `raw` is the allocator COM pointer created at the start of the test.
+    unsafe { release_test_allocator(raw) };
+}
+
+#[test]
+fn clear_compute_pipeline_info_and_buffer_write_barrier_scopes() {
+    use dxmt_core::{
+        library::{ResourceAccess, SimpleCommandContext},
+        resource::{Buffer, BufferViewDescriptor},
+    };
+    use winemetal_wire::{
+        WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
+        WMT_PIXEL_FORMAT_R32_FLOAT, WMTSize, WmtcmdBase, WmtcmdComputeMemoryBarrier,
+    };
+
+    let info = Allocator::clear_compute_pipeline_info(0xDEAD);
+    assert_eq!(
+        info.tgsize_is_multiple_of_sgwidth, 0,
+        "ClearUav uses dispatchThreads and may dispatch partial edge threadgroups"
+    );
+    assert_eq!(
+        info.immutable_buffers,
+        1 << 1,
+        "cs_clear_buffer_* writes [[buffer(0)]]; constants bind at [[buffer(1)]]"
+    );
+
+    let (raw, alloc_ptr) = new_test_allocator();
+    // SAFETY: `alloc_ptr` is valid until `release_test_allocator`.
+    let alloc = unsafe { &mut *alloc_ptr };
+    alloc.start_record().expect("start_record should succeed");
+    // SAFETY: fake non-zero `MTLDevice` handle (`NSObject_release` is a no-op in tests).
+    let dev = unsafe { Obj::adopt(1) }.expect("non-zero handle");
+    let buf_a = Arc::new(Buffer::new(256, &dev));
+    let buf_b = Arc::new(Buffer::new(256, &dev));
+    let view_key = BufferViewDescriptor {
+        format: WMT_PIXEL_FORMAT_R32_FLOAT,
+        texel_size: 4,
+    }
+    .key();
+
+    let size = WMTSize {
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    alloc.start_compute_pass();
+    alloc.set_compute_texel_buffer(0, &buf_a, view_key, ResourceAccess::WRITE);
+    alloc.dispatch(size);
+    alloc.set_compute_texel_buffer(0, &buf_a, view_key, ResourceAccess::WRITE);
+    alloc.set_compute_buffer(0, &buf_b, 0, 256, ResourceAccess::WRITE);
+    alloc.dispatch(size);
+    alloc.set_compute_buffer(0, &buf_b, 0, 256, ResourceAccess::WRITE);
+
+    let enc_ptr = alloc.encoder_current;
+    assert!(!enc_ptr.is_null());
+    // SAFETY: `enc_ptr` is a live `ComputeEncoderData`.
+    let compute = unsafe { &*enc_ptr.cast::<ComputeEncoderData>() };
+    let mut scopes = Vec::new();
+    let mut cur = ptr::with_exposed_provenance::<WmtcmdBase>(
+        usize::try_from(compute.cmd_head.next.ptr).unwrap_or(0),
+    );
+    while !cur.is_null() {
+        // SAFETY: `cur` walks valid command nodes in `alloc`'s CPU heap.
+        let hdr = unsafe { *cur };
+        if hdr.r#type == WMT_COMPUTE_COMMAND_MEMORY_BARRIER {
+            // SAFETY: `r#type == MEMORY_BARRIER` selects `WmtcmdComputeMemoryBarrier`.
+            let mb = unsafe { &*cur.cast::<WmtcmdComputeMemoryBarrier>() };
+            scopes.push(mb.scope);
+        }
+        cur =
+            ptr::with_exposed_provenance::<WmtcmdBase>(usize::try_from(hdr.next.ptr).unwrap_or(0));
+    }
+    assert_eq!(
+        scopes,
+        vec![
+            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+            WMT_BARRIER_SCOPE_BUFFERS,
+        ]
+    );
+
+    alloc.invalidate_current_pass();
+    let _ = alloc.end_record();
+    // SAFETY: `raw` holds one refcount.
+    unsafe { release_test_allocator(raw) };
+}
+
+#[test]
+fn compute_memory_barrier_coalesces_distinct_scopes_and_dedups_same_scope() {
+    use dxmt_core::library::SimpleCommandContext;
+    use winemetal_wire::{
+        WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
+        WMTSize, WmtcmdBase, WmtcmdComputeMemoryBarrier,
+    };
+
+    let (raw, alloc_ptr) = new_test_allocator();
+    // SAFETY: `alloc_ptr` is valid until `release_test_allocator`.
+    let alloc = unsafe { &mut *alloc_ptr };
+    alloc.start_record().expect("start_record should succeed");
+    alloc.start_compute_pass();
+
+    // No dispatch yet: barriers for any scope are suppressed.
+    assert!(!alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS));
+    assert!(!alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_TEXTURES));
+
+    let size = WMTSize {
+        width: 1,
+        height: 1,
+        depth: 1,
+    };
+    alloc.dispatch(size);
+    // Emit BUFFERS, ignore duplicate BUFFERS, coalesce TEXTURES in-place, ignore subset BUFFERS.
+    assert!(alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS));
+    assert!(!alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS));
+    assert!(alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_TEXTURES));
+    assert!(!alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS));
+    assert!(!alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES));
+
+    // Subsequent dispatch resets emitted scopes so a new BUFFERS barrier is emitted.
+    alloc.dispatch(size);
+    assert!(alloc.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS));
+
+    let enc_ptr = alloc.encoder_current;
+    // SAFETY: `enc_ptr` is a live `ComputeEncoderData`.
+    let compute = unsafe { &*enc_ptr.cast::<ComputeEncoderData>() };
+    let mut scopes = Vec::new();
+    let mut cur = ptr::with_exposed_provenance::<WmtcmdBase>(
+        usize::try_from(compute.cmd_head.next.ptr).unwrap_or(0),
+    );
+    while !cur.is_null() {
+        // SAFETY: `cur` walks valid command nodes in `alloc`'s CPU heap.
+        let hdr = unsafe { *cur };
+        if hdr.r#type == WMT_COMPUTE_COMMAND_MEMORY_BARRIER {
+            // SAFETY: `r#type == MEMORY_BARRIER` selects `WmtcmdComputeMemoryBarrier`.
+            let mb = unsafe { &*cur.cast::<WmtcmdComputeMemoryBarrier>() };
+            scopes.push(mb.scope);
+        }
+        cur =
+            ptr::with_exposed_provenance::<WmtcmdBase>(usize::try_from(hdr.next.ptr).unwrap_or(0));
+    }
+    assert_eq!(
+        scopes,
+        vec![
+            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+            WMT_BARRIER_SCOPE_BUFFERS,
+        ]
+    );
+
+    alloc.invalidate_current_pass();
+    let _ = alloc.end_record();
+    // SAFETY: `raw` holds one refcount.
     unsafe { release_test_allocator(raw) };
 }

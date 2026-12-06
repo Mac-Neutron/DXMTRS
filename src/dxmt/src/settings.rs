@@ -32,7 +32,7 @@ impl Compression {
 bitflags::bitflags! {
     /// The on/off flags, each set as the unset variable's default says.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-    pub struct Flags: u16 {
+    pub struct Flags: u32 {
         /// `DXMT_D3D12_PRIVATE`: on unless `0`. Heaps and committed resources in private storage.
         const PRIVATE_HEAP = 1;
         /// `DXMT_D3D12_MERGE`: on unless `0`. Adjacent command lists merge into one pass.
@@ -57,6 +57,42 @@ bitflags::bitflags! {
         const CAPTURE_FRAME_SET = 1 << 10;
         /// `DXMT_D3D12_DISCARD`: on unless `0`. Enables `DONT_CARE` load/store actions.
         const DISCARD_LOAD_STORE = 1 << 11;
+        /// `DXMT_D3D12_MERGE_EXTENDED`: on unless `0`. Exact-attachment extended merging.
+        ///
+        /// Enables `DONT_CARE` load/store, `DepthWrite -> DepthRead` on matching DSV, `Resolve`
+        /// folding, and `ClearFold` without attachment expansion.
+        const MERGE_EXTENDED = 1 << 12;
+        /// `DXMT_D3D12_CONCURRENT_COMPUTE`: on unless `0`. Concurrent Metal compute encoders.
+        const CONCURRENT_COMPUTE = 1 << 13;
+        /// `DXMT_D3D12_GPU_FENCE_SIGNAL`: on unless `0`. Direct GPU fence signals.
+        const GPU_FENCE_SIGNAL = 1 << 14;
+        /// `DXMT_D3D12_UAV_LOSSLESS`: on unless `0`. Lossless compression on typed 32-bit UAVs.
+        const UAV_LOSSLESS = 1 << 15;
+        /// `DXMT_D3D12_UPSCALE_FAST`: on unless `0`. Skip redundant MetalFX blits and depth copies.
+        const UPSCALE_FAST = 1 << 16;
+        /// `DXMT_D3D12_MAX_THREADS_HINT`: on unless `0`. Threadgroup hint on compute PSOs.
+        const MAX_THREADS_HINT = 1 << 17;
+        /// `DXMT_D3D12_BARRIER_PRECISE`: on unless `0`. Precise barrier/merge classification.
+        const BARRIER_PRECISE = 1 << 18;
+        /// `DXMT_D3D12_DSV_PRUNE`: on unless `0`. Prunes unused depth/stencil load & store actions.
+        const DSV_PRUNE = 1 << 19;
+        /// `DXMT_D3D12_DISCARD_STORE`: on unless `0`. Downgrades stores on `DiscardResource`.
+        const DISCARD_STORE = 1 << 20;
+        /// `DXMT_D3D12_NATIVE_16BIT`: off unless `1`. Advertises `Native16BitShaderOpsSupported`.
+        const NATIVE_16BIT_OPS = 1 << 21;
+        /// `DXMT_D3D12_GPU_TIMESTAMPS`: off unless `1`. Resolves and scatters timestamps on GPU.
+        ///
+        /// On Apple Silicon (`AGXG17X`), `MTLBlitCommandEncoder.resolveCounters` after
+        /// `endOfFragmentSampleIndex` returns `0` on ~50% of render passes even across `MTLFence`
+        /// and `MTLEvent` barriers unless `MTLCommandBuffer.waitUntilCompleted` has completed
+        /// first, so CPU-side `resolveCounterRange` in `waiting_thread_loop` is the default.
+        const GPU_TIMESTAMPS = 1 << 22;
+        /// `DXMT_D3D12_SIGNAL_TIMELINE`: on unless `0` (non-Windows). Per-queue shared timeline.
+        const SIGNAL_TIMELINE = 1 << 23;
+        /// `DXMT_D3D12_ORDER_PRECISE`: off unless `1`. Cross-list bindless-sound encoder ordering.
+        const ORDER_PRECISE = 1 << 24;
+        /// `DXMT_D3D12_MERGE_SUPERSET`: off unless `1`. Attachment-superset render-pass expansion.
+        const MERGE_SUPERSET = 1 << 25;
     }
 }
 
@@ -105,6 +141,35 @@ impl Settings {
             (Flags::STATS, is("DXMT_STATS", "1")),
             (Flags::CAPTURE_FRAME_SET, capture_frame.is_some()),
             (Flags::DISCARD_LOAD_STORE, !is("DXMT_D3D12_DISCARD", "0")),
+            (Flags::MERGE_EXTENDED, !is("DXMT_D3D12_MERGE_EXTENDED", "0")),
+            (
+                Flags::CONCURRENT_COMPUTE,
+                !is("DXMT_D3D12_CONCURRENT_COMPUTE", "0"),
+            ),
+            (
+                Flags::GPU_FENCE_SIGNAL,
+                !is("DXMT_D3D12_GPU_FENCE_SIGNAL", "0"),
+            ),
+            (Flags::UAV_LOSSLESS, !is("DXMT_D3D12_UAV_LOSSLESS", "0")),
+            (Flags::UPSCALE_FAST, !is("DXMT_D3D12_UPSCALE_FAST", "0")),
+            (
+                Flags::MAX_THREADS_HINT,
+                !is("DXMT_D3D12_MAX_THREADS_HINT", "0"),
+            ),
+            (
+                Flags::BARRIER_PRECISE,
+                !is("DXMT_D3D12_BARRIER_PRECISE", "0"),
+            ),
+            (Flags::DSV_PRUNE, !is("DXMT_D3D12_DSV_PRUNE", "0")),
+            (Flags::DISCARD_STORE, !is("DXMT_D3D12_DISCARD_STORE", "0")),
+            (Flags::NATIVE_16BIT_OPS, is("DXMT_D3D12_NATIVE_16BIT", "1")),
+            (Flags::GPU_TIMESTAMPS, is("DXMT_D3D12_GPU_TIMESTAMPS", "1")),
+            (
+                Flags::SIGNAL_TIMELINE,
+                cfg!(not(windows)) && !is("DXMT_D3D12_SIGNAL_TIMELINE", "0"),
+            ),
+            (Flags::ORDER_PRECISE, is("DXMT_D3D12_ORDER_PRECISE", "1")),
+            (Flags::MERGE_SUPERSET, is("DXMT_D3D12_MERGE_SUPERSET", "1")),
         ];
         let flags = table
             .into_iter()

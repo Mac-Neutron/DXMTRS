@@ -43,9 +43,9 @@ use crate::{
         IID_ID3D12_GRAPHICS_COMMAND_LIST9, IID_ID3D12_GRAPHICS_COMMAND_LIST10, IID_ID3D12_OBJECT,
         IID_IUNKNOWN, S_OK,
     },
-    descriptor_heap::{self, Heap},
+    descriptor_heap::{self, Heap, RT_DESC_FLAG_SIMULTANEOUS},
     device::{Device, null, residency},
-    encoder::{EncoderData, EncoderType, RenderEncoderData, TextureViewRef},
+    encoder::{EncoderType, RenderEncoderData, TextureViewRef},
     list::{DirtyFlags, List},
     pipeline::{Compute, Graphics},
     root_signature::object::RootSignature,
@@ -638,38 +638,10 @@ pub unsafe fn close(this: *mut c_void) -> Hresult {
     }
     // SAFETY: `this` is a live `List`.
     let list = unsafe { &mut *this.cast::<List>() };
-    if list.submission.encoder_count < usize::MAX || list.allocator.is_null() {
+    if list.allocator.is_null() {
         return E_FAIL;
     }
-    // SAFETY: `list.allocator` is non-null while recording.
-    let alloc = unsafe { &mut *list.allocator };
-    list.submission.barrier_count = alloc.barriers;
-    let res = if alloc.device.is_null() {
-        if alloc.encoder_last.is_null() {
-            Err(E_FAIL)
-        } else {
-            if !alloc.encoder_current.is_null() {
-                // SAFETY: `alloc.encoder_last` is a valid `EncoderData` node.
-                unsafe { (*alloc.encoder_last).next = alloc.encoder_current };
-                alloc.encoder_last = alloc.encoder_current;
-                alloc.encoder_current = ptr::null_mut();
-                alloc.encoder_count += 1;
-            }
-            alloc.encoder_last = ptr::null_mut();
-            let count = alloc.encoder_count;
-            alloc.encoder_count = 0;
-            Ok(count)
-        }
-    } else {
-        alloc.end_record()
-    };
-    match res {
-        Ok(count) => {
-            list.submission.encoder_count = count;
-            S_OK
-        }
-        Err(hr) => hr,
-    }
+    crate::list::submission::finish(list)
 }
 
 unsafe fn initialize(
@@ -704,30 +676,20 @@ unsafe fn initialize(
     list.submission.custom_resolves = false;
     list.submission.barrier_names.clear();
     list.submission.barrier_opaque.clear();
+    list.submission.barrier_transitions.clear();
+    list.submission.barrier_aliasing.clear();
+    list.submission.barrier_events.clear();
+    list.submission.leading_discards.clear();
+    list.submission.had_boundary_hazard_barrier = false;
+    list.submission.leading_hazard_before_first_pass = None;
+    list.submission.trailing_discardable_render = ptr::null_mut();
+    list.submission.trailing_discards.clear();
     // SAFETY: `new_alloc` is non-null and retained by `list`.
     let alloc = unsafe { &mut *new_alloc };
-    let res = if alloc.device.is_null() {
-        if alloc.encoder_last.is_null() {
-            alloc.barriers = 0;
-            alloc.joins.clear();
-            alloc.joins.push(0);
-            alloc.group.clear();
-            alloc.transitions.clear();
-            alloc.clears_from = ptr::null_mut();
-            let mut head = Box::new(EncoderData::new(EncoderType::Null, 0));
-            let head_ptr: *mut EncoderData = &raw mut *head;
-            alloc.encoder_lists.push(head);
-            alloc.encoder_last = head_ptr;
-            Ok(head_ptr)
-        } else {
-            Err(E_INVALIDARG)
-        }
-    } else {
-        alloc.start_record()
-    };
+    let res = alloc.start_record();
     match res {
-        Ok(head) => {
-            list.submission.entry = head;
+        Ok(()) => {
+            list.submission.entry = ptr::null_mut();
             list.submission.encoder_count = usize::MAX;
             S_OK
         }
@@ -1728,6 +1690,9 @@ pub unsafe fn om_set_render_targets(
             color.depth_plane = desc.depth_plane;
             color.load_action = WMT_LOAD_ACTION_LOAD;
             color.store_action = WMT_STORE_ACTION_STORE;
+            if (desc.flags & RT_DESC_FLAG_SIMULTANEOUS) != 0 {
+                new_pass.simultaneous_color_mask |= 1_u8 << i;
+            }
             width = width.min(desc.width);
             height = height.min(desc.height);
             array_length = array_length.max(desc.render_target_array_length);
@@ -1749,9 +1714,6 @@ pub unsafe fn om_set_render_targets(
                 let planar =
                     u8::try_from(depth_stencil_planar_flags(desc.view.format())).unwrap_or(0);
                 let ro = u8::try_from(desc.flags & D3D12_DSV_READONLY_MASK).unwrap_or(0);
-                if (planar & !ro) != 0 {
-                    record_pass_write(&mut new_pass, Arc::as_ptr(&tex).cast::<c_void>());
-                }
                 let allow_discard = settings().flags.contains(Flags::DISCARD_LOAD_STORE);
                 let view_ref = TextureViewRef::from_texture(&tex, desc.view);
                 if (planar & 1) != 0 {
@@ -1776,6 +1738,17 @@ pub unsafe fn om_set_render_targets(
                 }
                 new_pass.dsv_planar_flags = planar;
                 new_pass.dsv_readonly_flags = ro;
+                new_pass.simultaneous_dsv = (desc.flags & RT_DESC_FLAG_SIMULTANEOUS) != 0;
+                new_pass.dsv_read = if planar != 0 {
+                    new_pass
+                        .depth
+                        .attachment
+                        .as_ref()
+                        .or(new_pass.stencil.attachment.as_ref())
+                        .map_or(ptr::null(), crate::encoder::TextureViewRef::descriptor_ptr)
+                } else {
+                    ptr::null()
+                };
                 width = width.min(desc.width);
                 height = height.min(desc.height);
                 array_length = array_length.max(desc.render_target_array_length);

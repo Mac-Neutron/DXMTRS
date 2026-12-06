@@ -253,3 +253,39 @@ fn array_forms_as_cpp() {
         [WMT_PIXEL_FORMAT_BGRA8_UNORM, WMT_TEXTURE_TYPE2D, 1, 2, 3, 4]
     );
 }
+
+#[test]
+fn buffer_texel_view_marks_has_texel_views() {
+    // SAFETY: `crate::fakes` stubs `NSObject_retain` and `NSObject_release` for non-zero handles.
+    let device = unsafe { Obj::adopt(0x1234) }.expect("non-zero fake device handle");
+    let buffer = Buffer::new(256, &device);
+    assert!(
+        !buffer.has_texel_views(),
+        "new Buffer must start with has_texel_views == false"
+    );
+    let info = winemetal_wire::WMTBufferInfo {
+        length: 256,
+        options: 0,
+        memory: winemetal_wire::MemPtr::from_addr(0),
+        gpu_address: 0,
+    };
+    let allocation = buffer::BufferAllocation::finish(
+        None,
+        &info,
+        BufferAllocationFlags::empty(),
+        Suballocation::whole(256),
+        None,
+    );
+    let key = BufferViewDescriptor {
+        format: WMT_PIXEL_FORMAT_RGBA8_UNORM,
+        texel_size: 4,
+    }
+    .key();
+    let view = buffer.view(&allocation, key);
+    assert_eq!(view.texture, 0);
+    assert_eq!(view.suballocation_texel, 64);
+    assert!(
+        buffer.has_texel_views(),
+        "Buffer::view must set has_texel_views == true"
+    );
+}

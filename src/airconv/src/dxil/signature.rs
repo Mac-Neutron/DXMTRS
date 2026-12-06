@@ -180,11 +180,38 @@ impl Io {
     /// # Errors
     ///
     /// `DXIL: <what> not supported` for an element the stage cannot take, [`NAME_NOT_UTF8`].
+    #[cfg(test)]
     pub fn add_signature_handlers(
         &mut self,
         entry: &EntryInfo,
         ops: &BTreeSet<u32>,
         pull_mode_elements: &BTreeSet<u32>,
+        quads_2d: bool,
+        flat_index: bool,
+    ) -> Result<(), Error> {
+        self.add_signature_handlers_with_used_inputs(
+            entry,
+            ops,
+            pull_mode_elements,
+            None,
+            quads_2d,
+            flat_index,
+        )
+    }
+
+    /// `AddSignatureHandlers`, skipping unread pixel `FragmentStageIn` varyings when
+    ///
+    /// `used_pixel_inputs` is `Some`.
+    ///
+    /// # Errors
+    ///
+    /// `DXIL: <what> not supported` for an element the stage cannot take, [`NAME_NOT_UTF8`].
+    pub fn add_signature_handlers_with_used_inputs(
+        &mut self,
+        entry: &EntryInfo,
+        ops: &BTreeSet<u32>,
+        pull_mode_elements: &BTreeSet<u32>,
+        used_pixel_inputs: Option<&BTreeSet<u32>>,
         quads_2d: bool,
         flat_index: bool,
     ) -> Result<(), Error> {
@@ -194,7 +221,7 @@ impl Io {
                 Ok(())
             }
             shader_kind::VERTEX => self.add_vertex(entry),
-            shader_kind::PIXEL => self.add_pixel(entry, pull_mode_elements),
+            shader_kind::PIXEL => self.add_pixel(entry, pull_mode_elements, used_pixel_inputs),
             shader_kind::GEOMETRY => self.add_geometry(entry),
             shader_kind::HULL => self.add_hull(entry),
             shader_kind::DOMAIN => self.add_domain(entry),
@@ -389,7 +416,19 @@ impl Io {
         &mut self,
         entry: &EntryInfo,
         pull_mode_elements: &BTreeSet<u32>,
+        used_inputs: Option<&BTreeSet<u32>>,
     ) -> Result<(), Error> {
+        let has_depth_output = entry.outputs.iter().any(|e| {
+            matches!(
+                e.kind,
+                semantic_kind::DEPTH
+                    | semantic_kind::DEPTH_LESS_EQUAL
+                    | semantic_kind::DEPTH_GREATER_EQUAL
+            )
+        });
+        if (entry.shader_flags & 0x8) != 0 && !has_depth_output {
+            self.func_signature.use_early_fragment_tests();
+        }
         for e in &entry.inputs {
             let (reg, mask) = (e.start_row.cast_unsigned(), mask(e));
             let fs = &mut self.func_signature;
@@ -433,6 +472,9 @@ impl Io {
                     }
                 }
                 semantic_kind::ARBITRARY => {
+                    if used_inputs.is_some_and(|used| !used.contains(&e.id)) {
+                        continue;
+                    }
                     let interp = air_interpolation(e.interpolation);
                     let pull_mode = pull_mode_elements.contains(&e.id)
                         && interp != Interpolation::Flat

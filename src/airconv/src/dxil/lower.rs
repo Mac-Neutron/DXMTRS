@@ -10,6 +10,8 @@
 //! to right). Where the C++ dereferenced a null (an IO map value the stage lacks, an empty
 //! emit), the lowering answers an `invalid operation` error instead (P15).
 
+use rustc_hash::FxHashSet;
+
 use super::{
     initialize::DxilShader,
     metadata::{self, HandleInfo, const_u32, op_code},
@@ -21,7 +23,7 @@ use crate::{
     api::Error,
     dxbc::converter::{Converter, invalid, req},
     dxil::types::{component_type, semantic_kind, shader_kind},
-    llvm::{Block, Builder, Context, Ty, TyCx, TyKind, Val, sys},
+    llvm::{Block, Builder, Context, FastMath, Ty, TyCx, TyKind, Val, builder::FastMathGuard, sys},
 };
 
 /// The function's attribute index (`~0U`).
@@ -36,6 +38,8 @@ pub struct Lowering<'a, 'cx> {
     pub dxil: &'a DxilShader,
     pub entry: &'a EntryInfo,
     pub vertex_outputs: Option<&'a EntryInfo>,
+    pub uav_fences: Option<FxHashSet<sys::ValueRef>>,
+    pub position_slice: Option<FxHashSet<sys::ValueRef>>,
 }
 
 impl<'a, 'cx> Lowering<'a, 'cx> {
@@ -252,6 +256,27 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
     /// The context's types.
     pub const fn tcx(&self) -> &'cx TyCx {
         self.cx().tcx()
+    }
+
+    /// Safe fast-math flags (`reassoc nsz arcp contract afn`, never `nnan` or `ninf`), respecting
+    ///
+    /// `!dx.precise` and pre-raster `SV_Position` determinism.
+    pub(super) fn safe_fast_math_guard(&self, call: Val<'cx>) -> Option<FastMathGuard<'_, 'cx>> {
+        if self.precise(call) {
+            return None;
+        }
+        let strip_pre_raster = self.position_slice.as_ref().map_or_else(
+            || super::converter::pre_raster(self.entry.kind),
+            |slice| slice.contains(&call.raw()),
+        );
+        let mut flags = FastMath::NO_SIGNED_ZEROS.with(FastMath::APPROX_FUNC);
+        if !strip_pre_raster {
+            flags = flags
+                .with(FastMath::ALLOW_REASSOC)
+                .with(FastMath::ALLOW_RECIPROCAL)
+                .with(FastMath::ALLOW_CONTRACT);
+        }
+        Some(self.b().fast_math_guard(flags))
     }
 
     /// The `i32` constant `v`.
@@ -735,12 +760,52 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         if !self.helpers_left_out() {
             return Ok(None);
         }
-        let participates = self.participates()?;
-        Ok(Some(self.simd(
-            b"air.simd_ballot.i64",
-            self.tcx().int(64),
-            &[participates],
+        let (participates, live_ballot, none) = self.participates_and_lanes()?;
+        Ok(Some(self.wave_lanes_from(
+            participates,
+            live_ballot,
+            none,
         )?))
+    }
+
+    fn wave_lanes_from(
+        &self,
+        participates: Val<'cx>,
+        live_ballot: Val<'cx>,
+        none: Val<'cx>,
+    ) -> Result<Val<'cx>, Error> {
+        let i64_ty = self.tcx().int(64);
+        if crate::module::wave3_opt_enabled() {
+            // Keep the fallback all-active ballot convergent and branchless via `select`: branching
+            // on `none` around `air.simd_is_first` / `air.simd_broadcast_first` would introduce
+            // divergent simdgroup control flow or require executing both ops unconditionally.
+            let all = self.simd(b"air.simd_ballot.i64", i64_ty, &[self.air().get_bool(true)])?;
+            Ok(self.b().select(none, all, live_ballot))
+        } else {
+            self.simd(b"air.simd_ballot.i64", i64_ty, &[participates])
+        }
+    }
+
+    /// `(participates, live_ballot, none)` computed once when helper lanes are left out.
+    fn participates_and_lanes(&self) -> Result<(Val<'cx>, Val<'cx>, Val<'cx>), Error> {
+        let b = self.b();
+        let tcx = self.tcx();
+        let i64_ty = tcx.int(64);
+        if !self.helpers_left_out() {
+            let yes = self.air().get_bool(true);
+            let zero = self.cx().const_int(i64_ty, 0, false);
+            return Ok((yes, zero, self.air().get_bool(false)));
+        }
+        let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
+        let live = b.not(helper);
+        let live_ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[live])?;
+        let none = b.icmp(
+            sys::INT_EQ,
+            live_ballot,
+            self.cx().const_int(i64_ty, 0, false),
+        );
+        let participates = b.or(live, none);
+        Ok((participates, live_ballot, none))
     }
 
     /// `i1`: this lane takes part (`Participates`).
@@ -752,20 +817,8 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
     /// wave result must still end for it. Masked to nothing, a waterfall loop's helpers never
     /// leave it (a GPU hang).
     pub fn participates(&self) -> Result<Val<'cx>, Error> {
-        let b = self.b();
-        let tcx = self.tcx();
-        if !self.helpers_left_out() {
-            return Ok(self.air().get_bool(true));
-        }
-        let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
-        let live = b.not(helper);
-        let ballot = self.simd(b"air.simd_ballot.i64", tcx.int(64), &[live])?;
-        let none = b.icmp(
-            sys::INT_EQ,
-            ballot,
-            self.cx().const_int(tcx.int(64), 0, false),
-        );
-        Ok(b.or(live, none))
+        let (participates, _, _) = self.participates_and_lanes()?;
+        Ok(participates)
     }
 
     /// `v`, or `identity` for a lane left out (`masked`).
@@ -845,7 +898,16 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
 
     /// `v` of the first lane taking part (`read_first`).
     fn read_first(&self, v: Val<'cx>) -> Result<Val<'cx>, Error> {
-        if let Some(lanes) = self.wave_lanes()? {
+        let lanes = self.wave_lanes()?;
+        self.read_first_with_lanes(v, lanes)
+    }
+
+    fn read_first_with_lanes(
+        &self,
+        v: Val<'cx>,
+        lanes: Option<Val<'cx>>,
+    ) -> Result<Val<'cx>, Error> {
+        if let Some(lanes) = lanes {
             let first = self.first_lane(lanes)?;
             let lane = self.b().trunc(first, self.tcx().int(16));
             return self.simd_shuffle(b"air.simd_shuffle", v, lane);
@@ -1181,17 +1243,27 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             // (115, T)
             op::WAVE_ACTIVE_ALL_EQUAL => {
                 let v = arg(1)?;
-                let first = self.read_first(v)?;
+                let (first, participates) =
+                    if self.helpers_left_out() && crate::module::wave3_opt_enabled() {
+                        let (participates, live_ballot, none) = self.participates_and_lanes()?;
+                        let lanes = self.wave_lanes_from(participates, live_ballot, none)?;
+                        (
+                            self.read_first_with_lanes(v, Some(lanes))?,
+                            Some(participates),
+                        )
+                    } else {
+                        (self.read_first(v)?, None)
+                    };
                 let same = if is_fp(tcx, v.ty()) {
                     b.fcmp(sys::REAL_OEQ, v, first)
                 } else {
                     b.icmp(sys::INT_EQ, v, first)
                 };
-                let all = self.simd(
-                    b"air.simd_all",
-                    i1,
-                    &[self.masked(same, air.get_bool(true))?],
-                )?;
+                let masked = match participates {
+                    Some(p) => b.select(p, same, air.get_bool(true)),
+                    None => self.masked(same, air.get_bool(true))?,
+                };
+                let all = self.simd(b"air.simd_all", i1, &[masked])?;
                 Ok(Some(all))
             }
             // (116, i1) -> %dx.types.fouri32 {lanes 0-31, lanes 32-63, 0, 0}
@@ -1399,8 +1471,13 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                     4 => cx.const_int(ty, 1, false),
                     _ => cx.null(ty),
                 };
-                let participates = self.participates()?;
-                let ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[participates])?;
+                let ballot = if self.helpers_left_out() && crate::module::wave3_opt_enabled() {
+                    let (participates, live_ballot, none) = self.participates_and_lanes()?;
+                    self.wave_lanes_from(participates, live_ballot, none)?
+                } else {
+                    let participates = self.participates()?;
+                    self.simd(b"air.simd_ballot.i64", i64_ty, &[participates])?
+                };
                 let from = b.and(below, b.trunc(ballot, i32_ty));
                 // ponytail: 32 shuffles a call; a partitioned scan if a shader ever leans on it
                 for j in 0..32_u32 {

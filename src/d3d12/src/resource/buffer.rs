@@ -14,7 +14,8 @@ use crate::{
     abi::{
         resource::{
             D3D12_DEFAULT_RESOURCE_PLACEMENT_ALIGNMENT, D3D12_RESOURCE_DIMENSION_BUFFER,
-            D3D12_TEXTURE_LAYOUT_ROW_MAJOR, HeapProperties, ResourceDesc,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            HeapProperties, ResourceDesc,
         },
         views::{
             D3D12_BUFFER_SRV_FLAG_RAW, D3D12_BUFFER_UAV_FLAG_RAW, D3D12_HEAP_FLAG_DENY_BUFFERS,
@@ -195,12 +196,16 @@ pub unsafe fn create(
         norm_desc.alignment = default_align;
     }
 
+    if (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL) != 0 {
+        return E_INVALIDARG;
+    }
+
     // SAFETY: if non-null, `device` is a valid `Device` pointer.
     let mtl = (!device.is_null())
         .then(|| unsafe { (*device).mtl.as_ref() })
         .flatten();
 
-    if let Some((heap_ptr, offset)) = placed
+    let (placed_offset, placed_size) = if let Some((heap_ptr, offset)) = placed
         && !heap_ptr.is_null()
     {
         // SAFETY: `heap_ptr` is a valid `HeapObject` pointer from the caller.
@@ -216,7 +221,10 @@ pub unsafe fn create(
         if req_size.saturating_add(offset) > hdesc.size_in_bytes {
             return E_INVALIDARG;
         }
-    }
+        (offset, req_size)
+    } else {
+        (0, 0)
+    };
 
     if out.is_null() {
         return S_FALSE;
@@ -226,7 +234,7 @@ pub unsafe fn create(
     let buffer = if let Some(mtl_dev) = mtl {
         let buf = Arc::new(Buffer::new(norm_desc.width, mtl_dev));
         let mut flags = BufferAllocationFlags::empty();
-        if placed.is_some() && is_private_heap(heap_props, super::private_heap_enabled()) {
+        if is_private_heap(heap_props, super::private_heap_enabled()) {
             flags |= BufferAllocationFlags::CPU_INVISIBLE;
         }
         if let Some((heap_ptr, offset)) = placed
@@ -291,6 +299,17 @@ pub unsafe fn create(
         texture: None,
         buffer,
         placed_heap,
+        placed_offset: if placed_heap.is_null() {
+            0
+        } else {
+            placed_offset
+        },
+        placed_size: if placed_heap.is_null() {
+            0
+        } else {
+            placed_size
+        },
+        swapchain_flip_discard_queue: None,
         desc: norm_desc,
         heap_props: super::clone_heap_props(heap_props),
     });
@@ -495,8 +514,7 @@ pub fn create_dsv(
     _descriptor: D3d12CpuDescriptorHandle,
 ) -> Hresult {
     crate::scope!("buffer.CreateDepthStencilView");
-    let (): () = crate::not_implemented!("Buffer::CreateDepthStencilView");
-    S_OK
+    E_INVALIDARG
 }
 
 /// `MTLD3D12Buffer::GetResourceTiling` (`d3d12_buffer.cpp:278-284`).

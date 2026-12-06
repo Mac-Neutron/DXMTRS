@@ -347,11 +347,11 @@ fn build_msl_source(
         source,
         "[[kernel]] void resolve_indirect_commands([[thread_position_in_grid]] uint x, constant {cmd_data} &command_data [[buffer(30)]]) {{"
     );
-    source.push_str("if (x != 0) return;\n");
+    source.push_str("if (x >= command_data.max_count) return;\n");
+    source.push_str("uint i = x;\n");
     source.push_str(
         "uint count = command_data.max_count_buffer ? command_data.max_count_buffer[0] : command_data.max_count;\n",
     );
-    source.push_str("for (uint i = 0; i < command_data.max_count; i++) {\n");
     let _ = writeln!(
         source,
         "device d3d12_arguments& arg = reinterpret_cast<device d3d12_arguments *>(command_data.argument_buffer + i * {byte_stride})[0];"
@@ -362,7 +362,7 @@ fn build_msl_source(
         source.push_str("render_command cmd(command_data.cmd_buf, i);\n");
     }
     source.push_str("cmd.reset();\n");
-    source.push_str("if (i >= count) continue;\n");
+    source.push_str("if (i >= count) return;\n");
     source.push_str(
         "device ulong * rootsig_qwords = command_data.rootsig_qwords + (i * command_data.rootsig_qwords_stride);\n",
     );
@@ -494,7 +494,7 @@ fn build_msl_source(
         }
     }
 
-    source.push_str("}\n};\n");
+    source.push_str("};\n");
 
     Ok(ParsedSignature {
         source,

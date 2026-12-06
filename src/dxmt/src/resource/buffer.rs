@@ -2,7 +2,7 @@
 
 use core::{
     ptr,
-    sync::atomic::{AtomicU32, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, Ordering},
 };
 use std::sync::{Arc, Mutex, RwLock};
 
@@ -58,6 +58,7 @@ pub struct Buffer {
     length: u64,
     device: Obj,
     current: RwLock<Option<Arc<BufferAllocation>>>,
+    has_texel_views: AtomicBool,
 }
 
 impl Buffer {
@@ -68,12 +69,24 @@ impl Buffer {
             length,
             device: another_ref(device),
             current: RwLock::new(None),
+            has_texel_views: AtomicBool::new(false),
         }
     }
 
     #[must_use]
     pub const fn length(&self) -> u64 {
         self.length
+    }
+
+    /// Whether a typed texture buffer view has been created from this buffer.
+    #[must_use]
+    pub fn has_texel_views(&self) -> bool {
+        self.has_texel_views.load(Ordering::Acquire)
+    }
+
+    /// Records that this buffer has been viewed as a typed texel buffer.
+    pub fn mark_texel_view(&self) {
+        self.has_texel_views.store(true, Ordering::Release);
     }
 
     /// The allocation [`Self::rename`] last made current.
@@ -158,6 +171,7 @@ impl Buffer {
     /// The view covers every suballocation; [`BufferView::suballocation_texel`] steps between
     /// them. Its handle lives as long as `allocation`.
     pub fn view(&self, allocation: &BufferAllocation, key: BufferViewKey) -> BufferView {
+        self.mark_texel_view();
         let sub = &allocation.sub;
         let texel = u64::from(key.texel_size());
         debug_assert!(texel != 0, "a buffer view's texel size");
@@ -380,7 +394,7 @@ impl BufferAllocation {
         Self::finish(obj, &info, flags, sub, placed)
     }
 
-    fn finish(
+    pub(super) fn finish(
         obj: Option<Obj>,
         info: &WMTBufferInfo,
         flags: BufferAllocationFlags,

@@ -134,6 +134,7 @@ fn texel64_atomic_writes_depend_on_their_read() {
         bytecode_length: container.len(),
     };
     // SAFETY: a chain of one node, which outlives it, as is its bytecode.
+    // SAFETY: a chain of one node, which outlives it, as is its bytecode.
     let args = unsafe { ArgChain::walk((&raw const root).cast()) };
     let metallib = ok(compile(&shader, &args, c"main"));
     let (bitcode, _) = metallib::parse(&metallib).unwrap();
@@ -778,6 +779,11 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
     assert!(hull_ir.contains("hs_pcf_start:"), "{hull_ir}");
     assert!(hull_ir.contains("call void @air.wg.barrier("), "{hull_ir}");
     assert!(hull_ir.contains("!air.object"), "{hull_ir}");
+    assert!(hull_ir.contains("%payload = type <{"), "{hull_ir}");
+    assert!(
+        hull_ir.contains("air.max_mesh_work_groups\", i32 96"),
+        "{hull_ir}"
+    );
 
     // Passthrough HS still emits hs_cp_start guard + semantic copy before hs_pcf_start.
     let pass_cx = Context::new();
@@ -1224,5 +1230,893 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             .any(|l| l.contains("getelementptr [5 x <4 x i32>], ptr %")
                 && l.contains(", i32 0, i32 4, i32 0")),
         "{dom_ir}"
+    );
+}
+
+#[test]
+fn vs_fast_math_strips_position_slice_and_keeps_uv_fma() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{Declarations, ShaderInfo};
+
+    use crate::{
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{EntryInfo, SignatureElement, component_type, op, semantic_kind, shader_kind},
+        },
+        llvm::{FastMath, Module},
+    };
+
+    let fast_all = FastMath::ALLOW_REASSOC
+        .with(FastMath::NO_NANS)
+        .with(FastMath::NO_INFS)
+        .with(FastMath::NO_SIGNED_ZEROS)
+        .with(FastMath::ALLOW_RECIPROCAL)
+        .with(FastMath::ALLOW_CONTRACT)
+        .with(FastMath::APPROX_FUNC);
+
+    let compile_vs = |nested: bool| -> String {
+        let mod_name = if nested { c"vs_fm_nested" } else { c"vs_fm" };
+        let cx = Context::new();
+        let m = Module::new(&cx, mod_name);
+        let tcx = cx.tcx();
+        let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+        let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+        let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+        let load_in = ok(m.add_function(
+            b"dx.op.loadInput.f32",
+            tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        ));
+        let store_out = ok(m.add_function(
+            b"dx.op.storeOutput.f32",
+            tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        ));
+        let vs_fn = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+        let entry_bb = vs_fn.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+
+        b.position_at_end(entry_bb);
+        let in_pos = b.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(0), cx.undef(i32_ty)],
+        );
+        let in_uv = b.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(1), c32(0), c8(0), cx.undef(i32_ty)],
+        );
+        let cond_val = {
+            let _fm = b.fast_math_guard(fast_all);
+            b.fadd(in_pos, cx.const_real(f32_ty, 1.0))
+        };
+        let cmp = {
+            let _fm = b.fast_math_guard(fast_all);
+            b.fcmp(sys::REAL_OGT, cond_val, cx.const_real(f32_ty, 0.0))
+        };
+
+        if nested {
+            let inner_bb = vs_fn.append_block(&cx, c"inner").unwrap();
+            let pos_bb = vs_fn.append_block(&cx, c"pos_leaf").unwrap();
+            let exit_bb = vs_fn.append_block(&cx, c"exit").unwrap();
+            b.cond_br(cmp, inner_bb, exit_bb);
+
+            b.position_at_end(inner_bb);
+            let inner_fp = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fmul(in_pos, cx.const_real(f32_ty, 2.0))
+            };
+            let inner_cmp = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fcmp(sys::REAL_OGT, inner_fp, cx.const_real(f32_ty, 0.0))
+            };
+            b.cond_br(inner_cmp, pos_bb, exit_bb);
+
+            b.position_at_end(pos_bb);
+            let pos_val = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fadd(in_pos, cx.const_real(f32_ty, 3.0))
+            };
+            let _ = b.call(
+                store_out,
+                &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(0), pos_val],
+            );
+            b.br(exit_bb);
+
+            b.position_at_end(exit_bb);
+            let uv_scaled = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fdiv(in_uv, cx.const_real(f32_ty, 4.0))
+            };
+            let _ = b.call(
+                store_out,
+                &[c32(op::STORE_OUTPUT), c32(1), c32(0), c8(0), uv_scaled],
+            );
+        } else {
+            let then_bb = vs_fn.append_block(&cx, c"then").unwrap();
+            let else_bb = vs_fn.append_block(&cx, c"else").unwrap();
+            let merge_bb = vs_fn.append_block(&cx, c"merge").unwrap();
+            b.cond_br(cmp, then_bb, else_bb);
+
+            b.position_at_end(then_bb);
+            let pos_a = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fmul(in_pos, cx.const_real(f32_ty, 2.0))
+            };
+            b.br(merge_bb);
+
+            b.position_at_end(else_bb);
+            let pos_b = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fdiv(in_pos, cx.const_real(f32_ty, 2.0))
+            };
+            b.br(merge_bb);
+
+            b.position_at_end(merge_bb);
+            let pos_phi = b.phi(f32_ty);
+            b.add_incoming(pos_phi, pos_a, then_bb);
+            b.add_incoming(pos_phi, pos_b, else_bb);
+            let pos_out = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fadd(pos_phi, cx.const_real(f32_ty, 3.0))
+            };
+            let _ = b.call(
+                store_out,
+                &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(0), pos_out],
+            );
+            let uv_scaled = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fdiv(in_uv, cx.const_real(f32_ty, 4.0))
+            };
+            let uv_out = {
+                let _fm = b.fast_math_guard(fast_all);
+                b.fadd(uv_scaled, cx.const_real(f32_ty, 0.5))
+            };
+            let _ = b.call(
+                store_out,
+                &[c32(op::STORE_OUTPUT), c32(1), c32(0), c8(0), uv_out],
+            );
+        }
+        b.ret_void();
+
+        let ml = ok(writer::write(&m, &[]));
+        let vs_bc = metallib::parse(&ml).unwrap().0;
+        let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+            id,
+            name: name.to_vec(),
+            semantic_indices: vec![0],
+            ty: component_type::F32,
+            kind,
+            interpolation: 1,
+            rows: 1,
+            cols: 4,
+            start_row,
+            start_col: 0,
+        };
+        let vs_entry = EntryInfo {
+            kind: shader_kind::VERTEX,
+            sm_major: 6,
+            sm_minor: 0,
+            name: b"vsmain".to_vec(),
+            inputs: vec![
+                sig_el(0, b"POSITION", semantic_kind::ARBITRARY, 0),
+                sig_el(1, b"TEXCOORD", semantic_kind::ARBITRARY, 1),
+            ],
+            outputs: vec![
+                sig_el(0, b"SV_Position", semantic_kind::POSITION, 0),
+                sig_el(1, b"TEXCOORD", semantic_kind::ARBITRARY, 1),
+            ],
+            ..EntryInfo::default()
+        };
+        let mut vs_io = Io::default();
+        ok(vs_io.add_signature_handlers(
+            &vs_entry,
+            &BTreeSet::new(),
+            &BTreeSet::new(),
+            false,
+            false,
+        ));
+        let vs_shader = DxilShader {
+            program_type: shader_kind::VERTEX,
+            info: ShaderInfo::default(),
+            decls: Declarations::default(),
+            io: vs_io,
+            bitcode: vs_bc,
+            entry: vs_entry,
+            lane_index_arg: u32::MAX,
+            lane_count_arg: u32::MAX,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+        };
+        // SAFETY: a null chain is the empty one.
+        let args = unsafe { ArgChain::walk(core::ptr::null()) };
+        let out_cx = Context::new();
+        let out_m = ok(convert(&vs_shader, b"vsmain", &out_cx, &args));
+        String::from_utf8(out_m.print()).unwrap()
+    };
+
+    let assert_uv_div_kept = |ir: &str| {
+        // Unrelated TEXCOORD0 math must retain contract + arcp (while stripping nnan/ninf).
+        let uv_div_line = ir
+            .lines()
+            .find(|l| l.contains("fdiv ") && l.contains("4.000000e+00"))
+            .expect(ir);
+        assert!(uv_div_line.contains("arcp"), "{uv_div_line}");
+        assert!(uv_div_line.contains("contract"), "{uv_div_line}");
+        assert!(!uv_div_line.contains("nnan"), "{uv_div_line}");
+        assert!(!uv_div_line.contains("ninf"), "{uv_div_line}");
+    };
+
+    // 1. 1-level diamond + phi + fcmp.
+    let ir = compile_vs(false);
+
+    // Position slice (including control-dependent cond_val = fadd ... 1.0) must strip contract/reassoc/arcp.
+    let pos_cond_line = ir
+        .lines()
+        .find(|l| l.contains("fadd ") && l.contains("1.000000e+00"))
+        .expect(&ir);
+    assert!(!pos_cond_line.contains("contract"), "{pos_cond_line}");
+    assert!(!pos_cond_line.contains("reassoc"), "{pos_cond_line}");
+
+    let pos_div_line = ir
+        .lines()
+        .find(|l| l.contains("fdiv ") && l.contains("2.000000e+00"))
+        .expect(&ir);
+    assert!(!pos_div_line.contains("arcp"), "{pos_div_line}");
+    assert!(!pos_div_line.contains("contract"), "{pos_div_line}");
+
+    // Compare must strip all fast-math flags.
+    let fcmp_line = ir.lines().find(|l| l.contains("fcmp ")).expect(&ir);
+    assert!(fcmp_line.contains("fcmp ogt float"), "{fcmp_line}");
+
+    assert_uv_div_kept(&ir);
+
+    let uv_add_line = ir
+        .lines()
+        .find(|l| l.contains("fadd ") && l.contains("5.000000e-01"))
+        .expect(&ir);
+    assert!(uv_add_line.contains("contract"), "{uv_add_line}");
+
+    // 2. 2-level nested branch: outer and inner control-dependent float ops must both strip reassoc/contract/arcp.
+    let nested_ir = compile_vs(true);
+
+    let outer_line = nested_ir
+        .lines()
+        .find(|l| l.contains("fadd ") && l.contains("1.000000e+00"))
+        .expect(&nested_ir);
+    assert!(!outer_line.contains("reassoc"), "{outer_line}");
+    assert!(!outer_line.contains("contract"), "{outer_line}");
+    assert!(!outer_line.contains("arcp"), "{outer_line}");
+
+    let inner_line = nested_ir
+        .lines()
+        .find(|l| l.contains("fmul ") && l.contains("2.000000e+00"))
+        .expect(&nested_ir);
+    assert!(!inner_line.contains("reassoc"), "{inner_line}");
+    assert!(!inner_line.contains("contract"), "{inner_line}");
+    assert!(!inner_line.contains("arcp"), "{inner_line}");
+
+    assert_uv_div_kept(&nested_ir);
+}
+
+#[test]
+fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{Declarations, ShaderInfo};
+
+    use super::convert_geometry_pipeline;
+    use crate::{
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{EntryInfo, SignatureElement, component_type, op, semantic_kind, shader_kind},
+        },
+        llvm::{FastMath, Module},
+        shader::{Dxil, EntryView, Shader},
+    };
+
+    let empty_view = |stage| EntryView {
+        is_dxil: true,
+        stage,
+        inputs: Vec::new(),
+        outputs: Vec::new(),
+        resources: Vec::new(),
+        _names: Vec::new(),
+        _semantic_indices: Box::new([]),
+    };
+
+    let build_bc = |build: &dyn Fn(&Context, &Module<'_>)| -> Vec<u8> {
+        let cx = Context::new();
+        let m = Module::new(&cx, c"vs_full_strip");
+        build(&cx, &m);
+        let ml = ok(writer::write(&m, &[]));
+        metallib::parse(&ml).unwrap().0
+    };
+    let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let fast_all = FastMath::ALLOW_REASSOC
+        .with(FastMath::NO_NANS)
+        .with(FastMath::NO_INFS)
+        .with(FastMath::NO_SIGNED_ZEROS)
+        .with(FastMath::ALLOW_RECIPROCAL)
+        .with(FastMath::ALLOW_CONTRACT)
+        .with(FastMath::APPROX_FUNC);
+
+    let vs_bc = build_bc(&|cx, m| {
+        let tcx = cx.tcx();
+        let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+        let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+        let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+        let load_in = ok(m.add_function(
+            b"dx.op.loadInput.f32",
+            tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        ));
+        let store_out = ok(m.add_function(
+            b"dx.op.storeOutput.f32",
+            tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        ));
+        let vs_fn = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+        let bb = vs_fn.append_block(cx, c"entry").unwrap();
+        let b = Builder::new(cx);
+        b.position_at_end(bb);
+        let in_val = b.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(0), cx.undef(i32_ty)],
+        );
+        let scaled = {
+            let _fm = b.fast_math_guard(fast_all);
+            b.fdiv(in_val, cx.const_real(f32_ty, 4.0))
+        };
+        let _ = b.call(
+            store_out,
+            &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(0), scaled],
+        );
+        b.ret_void();
+    });
+
+    // 1. Standalone VS without SV_Position output falls back to full pre-raster strip.
+    let no_pos_entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"vsmain".to_vec(),
+        inputs: vec![sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0)],
+        outputs: vec![sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0)],
+        ..EntryInfo::default()
+    };
+    let mut no_pos_io = Io::default();
+    ok(no_pos_io.add_signature_handlers(
+        &no_pos_entry,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+        false,
+    ));
+    let no_pos_shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: no_pos_io,
+        bitcode: vs_bc.clone(),
+        entry: no_pos_entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+    };
+    // SAFETY: a null chain is the empty one.
+    let args = unsafe { ArgChain::walk(core::ptr::null()) };
+    let cx = Context::new();
+    let m = ok(convert(&no_pos_shader, b"vsmain", &cx, &args));
+    let ir = String::from_utf8(m.print()).unwrap();
+    let div_line = ir
+        .lines()
+        .find(|l| l.contains("fdiv ") && l.contains("4.000000e+00"))
+        .expect(&ir);
+    assert!(!div_line.contains("arcp"), "{div_line}");
+    assert!(!div_line.contains("contract"), "{div_line}");
+    assert!(!div_line.contains("reassoc"), "{div_line}");
+
+    // 2. Non-standalone VS in geometry pipeline (`object = true`) strips full pre-raster even
+    // when SV_Position is present in outputs.
+    let gs_vs_entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"vsmain".to_vec(),
+        inputs: vec![sig_el(0, b"POSITION", semantic_kind::ARBITRARY, 0)],
+        outputs: vec![sig_el(0, b"SV_Position", semantic_kind::POSITION, 0)],
+        ..EntryInfo::default()
+    };
+    let mut gs_vs_io = Io::default();
+    ok(gs_vs_io.add_signature_handlers(
+        &gs_vs_entry,
+        &BTreeSet::new(),
+        &BTreeSet::new(),
+        false,
+        false,
+    ));
+    let gs_vs_shader = Shader::Dxil(Dxil {
+        ir: DxilShader {
+            program_type: shader_kind::VERTEX,
+            info: ShaderInfo::default(),
+            decls: Declarations::default(),
+            io: gs_vs_io,
+            bitcode: vs_bc,
+            entry: gs_vs_entry,
+            lane_index_arg: u32::MAX,
+            lane_count_arg: u32::MAX,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+        },
+        entry: empty_view(shader_kind::VERTEX),
+    });
+    let gs_entry = EntryInfo {
+        kind: shader_kind::GEOMETRY,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"gsmain".to_vec(),
+        gs_input_primitive: 1,
+        gs_output_topology: 1,
+        gs_max_vertex_count: 1,
+        inputs: vec![sig_el(0, b"SV_Position", semantic_kind::POSITION, 0)],
+        outputs: vec![sig_el(0, b"SV_Position", semantic_kind::POSITION, 0)],
+        ..EntryInfo::default()
+    };
+    let mut gs_io = Io::default();
+    ok(gs_io.add_signature_handlers(&gs_entry, &BTreeSet::new(), &BTreeSet::new(), false, false));
+    let gs_shader = Shader::Dxil(Dxil {
+        ir: DxilShader {
+            program_type: shader_kind::GEOMETRY,
+            info: ShaderInfo::default(),
+            decls: Declarations {
+                gs_input_primitive: 1,
+                gs_output_topology: 1,
+                gs_max_vertex_output: 1,
+                ..Declarations::default()
+            },
+            io: gs_io,
+            bitcode: Vec::new(),
+            entry: gs_entry,
+            lane_index_arg: u32::MAX,
+            lane_count_arg: u32::MAX,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+        },
+        entry: empty_view(shader_kind::GEOMETRY),
+    });
+    let gs_cx = Context::new();
+    let gs_m = ok(convert_geometry_pipeline(
+        true,
+        &gs_vs_shader,
+        &gs_shader,
+        b"vs_obj",
+        &gs_cx,
+        &args,
+    ));
+    let gs_printed = String::from_utf8(gs_m.print()).unwrap();
+    let gs_div = gs_printed
+        .lines()
+        .find(|l| l.contains("fdiv ") && l.contains("4.000000e+00"))
+        .expect(&gs_printed);
+    assert!(!gs_div.contains("arcp"), "{gs_div}");
+    assert!(!gs_div.contains("contract"), "{gs_div}");
+    assert!(!gs_div.contains("reassoc"), "{gs_div}");
+}
+
+#[test]
+fn non_exiting_branch_component_propagates_control_dependence() {
+    use super::position_fast_math_slice;
+    use crate::{
+        dxil::{lower::walk_blocks, types::op},
+        llvm::Module,
+    };
+
+    let cx = Context::new();
+    let m = Module::new(&cx, c"non_exit_cd");
+    let tcx = cx.tcx();
+    let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let store_out = ok(m.add_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+    ));
+    let f = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[f32_ty], false)));
+    let entry_bb = f.append_block(&cx, c"entry").unwrap();
+    let loop_a = f.append_block(&cx, c"loop_a").unwrap();
+    let loop_b = f.append_block(&cx, c"loop_b").unwrap();
+    let exit_bb = f.append_block(&cx, c"exit").unwrap();
+    let b = Builder::new(&cx);
+
+    b.position_at_end(entry_bb);
+    let p = f.param(tcx, 0).unwrap();
+    let cond = b.fcmp(sys::REAL_OGT, p, cx.const_real(f32_ty, 0.0));
+    b.cond_br(cond, loop_a, exit_bb);
+
+    b.position_at_end(loop_a);
+    b.br(loop_b);
+
+    b.position_at_end(loop_b);
+    let _ = b.call(
+        store_out,
+        &[
+            c32(op::STORE_OUTPUT),
+            c32(0),
+            c32(0),
+            c8(0),
+            cx.const_real(f32_ty, 1.0),
+        ],
+    );
+    b.br(loop_a);
+
+    b.position_at_end(exit_bb);
+    b.ret_void();
+
+    // SAFETY: `f` is a defined function of `m`.
+    let blocks: Vec<_> =
+        walk_blocks(unsafe { sys::get_first_basic_block(f.val().raw()) }).collect();
+    let mut pos_ids = rustc_hash::FxHashSet::default();
+    pos_ids.insert(0);
+    let slice = position_fast_math_slice(&blocks, &pos_ids);
+    assert!(
+        slice.contains(&cond.raw()),
+        "entry branch condition must be control-dependent for non-exiting loop_b"
+    );
+}
+
+#[test]
+fn compiled_air_sets_denorms_disable_unless_module_uses_f64() {
+    use crate::air::metadata::set_denorms_disable;
+
+    let bytes = include_bytes!("../../../ir/tests/data/cache.cs.dxil");
+    // SAFETY: no reflection is asked for.
+    let shader = ok(unsafe { initialize(bytes, core::ptr::null_mut()) });
+    // SAFETY: a null chain is the empty one.
+    let args = unsafe { ArgChain::walk(core::ptr::null()) };
+    let compiled = ok(compile(&shader, &args, c"main"));
+    let (bitcode, _) = metallib::parse(&compiled).unwrap();
+    let cx = Context::new();
+    let m = ok(module::parse(
+        &cx,
+        &bitcode,
+        b"compiled.air",
+        b"dxil:",
+        module::Layout::Keep,
+    ));
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(
+        ir.contains("air.compile_options") && ir.contains("air.compile.denorms_disable"),
+        "expected !air.compile_options denorms_disable in compiled FP32 metallib:\n{ir}"
+    );
+    assert!(
+        !ir.contains("air.compile.fast_math_enable"),
+        "must never enable fast_math_enable:\n{ir}"
+    );
+
+    // Modules containing double (f64) must not receive denorms_disable.
+    let f64_mod = module::initialize(&cx, c"with_f64.air");
+    let f64_ty = cx.tcx().double();
+    let _ = ok(f64_mod.add_function(b"use_f64", cx.tcx().function(f64_ty, &[f64_ty], false)));
+    set_denorms_disable(&f64_mod);
+    let f64_ir = String::from_utf8(f64_mod.print()).unwrap();
+    assert!(
+        !f64_ir.contains("air.compile.denorms_disable"),
+        "modules with f64 must not set denorms_disable:\n{f64_ir}"
+    );
+}
+
+#[test]
+fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
+    use airconv_ir::shader_info::{
+        ConstantBufferInfo, Declarations, ResourceRange, ShaderInfo, UnorderedAccessViewInfo,
+    };
+
+    use crate::{
+        abi::{SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderRootSignatureData},
+        dxil::{
+            initialize::DxilShader,
+            metadata::{self, read_entry},
+            signature::Io,
+            types::{
+                EntryInfo, Resource, ResourceFlags, SignatureElement, component_type,
+                resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    let cx = Context::new();
+    let tcx = cx.tcx();
+    let i32_ty = tcx.int(32);
+    let i8_ty = tcx.int(8);
+    let i1_ty = tcx.int(1);
+    let f32_ty = tcx.float();
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let cb_ret = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty], false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+
+    let dxil_mod = crate::llvm::Module::new(&cx, c"ps_opt");
+    let main_fn = ok(dxil_mod.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let bb = main_fn.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+
+    let decl = |name: &[u8], ret, params: &[_]| {
+        ok(dxil_mod.add_function(name, tcx.function(ret, params, false)))
+    };
+    let create_handle = decl(
+        b"dx.op.createHandle",
+        handle_ty,
+        &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty],
+    );
+    let load_in = decl(
+        b"dx.op.loadInput.f32",
+        f32_ty,
+        &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+    );
+    let cb_load = decl(
+        b"dx.op.cbufferLoadLegacy.f32",
+        cb_ret,
+        &[i32_ty, handle_ty, i32_ty],
+    );
+    let uav_store = decl(
+        b"dx.op.bufferStore.i32",
+        tcx.void(),
+        &[
+            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i8_ty,
+        ],
+    );
+    let store_out = decl(
+        b"dx.op.storeOutput.f32",
+        tcx.void(),
+        &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty],
+    );
+
+    let cb = b.call(create_handle, &[c32(57), c8(2), c32(0), c32(0), c1(false)]);
+    let uav = b.call(create_handle, &[c32(57), c8(1), c32(0), c32(0), c1(false)]);
+    // Input id 0 (TEXCOORD0) is unread; only input id 1 (TEXCOORD1) is loaded.
+    let uv1 = b.call(load_in, &[c32(4), c32(1), c32(0), c8(0), cx.undef(i32_ty)]);
+    let cb0 = b.extract_value(b.call(cb_load, &[c32(59), cb, c32(0)]), 0);
+    let _ = b.call(
+        uav_store,
+        &[
+            c32(69),
+            uav,
+            c32(0),
+            c32(0),
+            c32(1),
+            c32(0),
+            c32(0),
+            c32(0),
+            c8(1),
+        ],
+    );
+    // Same CBV load repeated after UAV store: GVN should eliminate it with !invariant.load.
+    let cb1 = b.extract_value(b.call(cb_load, &[c32(59), cb, c32(0)]), 0);
+    let out = b.fadd(uv1, b.fadd(cb0, cb1));
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), out]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&dxil_mod, &[]));
+    let ps_bc = metallib::parse(&ml).unwrap().0;
+    let _ = read_entry;
+    let mut info = ShaderInfo::default();
+    info.cbuffer_map.insert(
+        0,
+        ConstantBufferInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            size_in_vec4: 1,
+            arg_index: 0,
+        },
+    );
+    info.uav_map.insert(
+        0,
+        UnorderedAccessViewInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            resource_type: airconv_ir::shader_info::ResourceType::TextureBuffer,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Uint,
+            flags: airconv_ir::shader_info::UavFlags::default(),
+            structure_stride: 0,
+            arg_index: 1,
+            arg_counter_index: u32::MAX,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        sm_major: 6,
+        sm_minor: 0,
+        shader_flags: 0x8, // ForceEarlyDepthStencil
+        name: b"psmain".to_vec(),
+        inputs: vec![
+            SignatureElement {
+                id: 0,
+                name: b"TEXCOORD".to_vec(),
+                semantic_indices: vec![0],
+                ty: component_type::F32,
+                kind: semantic_kind::ARBITRARY,
+                interpolation: 2,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            },
+            SignatureElement {
+                id: 1,
+                name: b"TEXCOORD".to_vec(),
+                semantic_indices: vec![1],
+                ty: component_type::F32,
+                kind: semantic_kind::ARBITRARY,
+                interpolation: 2,
+                rows: 1,
+                cols: 2,
+                start_row: 1,
+                start_col: 0,
+            },
+        ],
+        outputs: vec![SignatureElement {
+            id: 0,
+            name: b"SV_Target".to_vec(),
+            semantic_indices: vec![0],
+            ty: component_type::F32,
+            kind: semantic_kind::TARGET,
+            interpolation: 0,
+            rows: 1,
+            cols: 1,
+            start_row: 0,
+            start_col: 0,
+        }],
+        resources: vec![
+            Resource {
+                id: 0,
+                cls: resource_class::CBUFFER,
+                kind: resource_kind::CBUFFER,
+                space: 0,
+                lower_bound: 0,
+                size: 1,
+                element_type: 0,
+                stride: 0,
+                cbuffer_size: 16,
+                flags: ResourceFlags::NONE,
+                heap_props: [0; 2],
+            },
+            Resource {
+                id: 0,
+                cls: resource_class::UAV,
+                kind: resource_kind::RAW_BUFFER,
+                space: 0,
+                lower_bound: 0,
+                size: 1,
+                element_type: 0,
+                stride: 0,
+                cbuffer_size: 0,
+                flags: ResourceFlags::NONE,
+                heap_props: [0; 2],
+            },
+        ],
+        ..EntryInfo::default()
+    };
+
+    let tmp_cx = Context::new();
+    let parsed_dxil = ok(module::parse(
+        &tmp_cx,
+        &ps_bc,
+        b"tmp_dxil",
+        b"dxil:",
+        module::Layout::Keep,
+    ));
+    let used = crate::dxil::initialize::used_pixel_inputs(&parsed_dxil);
+    assert_eq!(
+        used.as_ref().map(|s| s.iter().copied().collect::<Vec<_>>()),
+        Some(vec![1])
+    );
+    let mut io = Io::default();
+    let ops = [4, 5, 57, 59, 69].into_iter().collect();
+    ok(io.add_signature_handlers_with_used_inputs(
+        &entry,
+        &ops,
+        &std::collections::BTreeSet::new(),
+        used.as_ref(),
+        false,
+        false,
+    ));
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: ps_bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: true,
+    };
+
+    // RTS0 1.0: 1 descriptor table with CBV(b0 @ offset 0) + UAV(u0 @ offset 1).
+    let rts0: Vec<u32> = vec![
+        1, 1, 24, 0, 0, 0, 0, 0, 36, 2, 44, 2, 1, 0, 0, 0, 1, 1, 0, 0, 1,
+    ];
+    let _ = metadata::read_entry;
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let container = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+    let root = Sm50ShaderRootSignatureData {
+        next: core::ptr::null_mut(),
+        r#type: SM50_SHADER_ROOT_SIGNATURE,
+        bytecode: container.as_ptr().cast(),
+        bytecode_length: container.len(),
+    };
+    // SAFETY: a chain of one node, which outlives it, as is its bytecode.
+    let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+    let m = ok(convert(&shader, b"psmain", &cx, &args));
+    ok(module::optimize(&m));
+    crate::air::metadata::set_denorms_disable(&m);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(
+        !ir.contains("TEXCOORD0"),
+        "dead TEXCOORD0 must be stripped:\n{ir}"
+    );
+    assert!(
+        ir.contains("TEXCOORD1"),
+        "live TEXCOORD1 must remain:\n{ir}"
+    );
+    assert!(
+        ir.contains("early_fragment_tests"),
+        "ForceEarlyDepthStencil must emit early_fragment_tests:\n{ir}"
+    );
+    assert!(ir.contains("air.compile.denorms_disable"), "{ir}");
+    let const_loads = ir
+        .lines()
+        .filter(|l| {
+            l.contains("load ")
+                && l.contains(", ptr addrspace(2) ")
+                && l.contains("!invariant.load")
+        })
+        .count();
+    assert_eq!(
+        const_loads, 3,
+        "expected exactly 3 invariant addrspace(2) loads (table, cbv ptr, cbv vec4) with duplicate CBV load CSE'd:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("load <4 x float>, ptr addrspace(2)").count(),
+        1,
+        "{ir}"
     );
 }

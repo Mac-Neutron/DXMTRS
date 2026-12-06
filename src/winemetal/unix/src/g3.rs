@@ -8,6 +8,7 @@
 
 use core::{
     ffi::c_void,
+    mem::MaybeUninit,
     ptr::{NonNull, null_mut},
 };
 
@@ -33,8 +34,8 @@ use winemetal_wire::{
     UnixcallMtlcountersamplebufferNewtimestampbuffer,
     UnixcallMtlcountersamplebufferResolvecounterrange, WMT_COMMAND_BUFFER_PROPERTY_GPU_END_TIME,
     WMT_COMMAND_BUFFER_PROPERTY_GPU_START_TIME, WMT_COMMAND_BUFFER_PROPERTY_KERNEL_END_TIME,
-    WMT_COMMAND_BUFFER_PROPERTY_KERNEL_START_TIME, WMTOrigin, WMTRenderPassInfo,
-    WMTSampleBufferAttachmentInfo, WMTSize,
+    WMT_COMMAND_BUFFER_PROPERTY_KERNEL_START_TIME, WMT_LOAD_ACTION_CLEAR, WMTOrigin,
+    WMTRenderPassInfo, WMTSampleBufferAttachmentInfo, WMTSize,
 };
 
 use crate::{
@@ -492,16 +493,23 @@ pub unsafe extern "C-unwind" fn command_buffer_blit_command_encoder_with_sample_
         return STATUS_SUCCESS;
     };
     let descriptor = MTLBlitPassDescriptor::new();
-    let array = descriptor.sampleBufferAttachments();
-    for (i, a) in attachments.iter().enumerate() {
-        // SAFETY: the C's index, unclamped: Metal checks it.
-        let d = unsafe { array.objectAtIndexedSubscript(i) };
-        // SAFETY: as above.
-        d.setSampleBuffer(unsafe { obj(a.sample_buffer) });
-        // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
-        unsafe { d.setStartOfEncoderSampleIndex(u64_to_usize(a.start_of_encoder_sample_index)) };
-        // SAFETY: as above.
-        unsafe { d.setEndOfEncoderSampleIndex(u64_to_usize(a.end_of_encoder_sample_index)) };
+    if attachments.iter().any(|a| a.sample_buffer != 0) {
+        let array = descriptor.sampleBufferAttachments();
+        for (i, a) in attachments.iter().enumerate() {
+            if a.sample_buffer == 0 {
+                continue;
+            }
+            // SAFETY: the C's index, unclamped: Metal checks it.
+            let d = unsafe { array.objectAtIndexedSubscript(i) };
+            // SAFETY: as above.
+            d.setSampleBuffer(unsafe { obj(a.sample_buffer) });
+            // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
+            unsafe {
+                d.setStartOfEncoderSampleIndex(u64_to_usize(a.start_of_encoder_sample_index));
+            };
+            // SAFETY: as above.
+            unsafe { d.setEndOfEncoderSampleIndex(u64_to_usize(a.end_of_encoder_sample_index)) };
+        }
     }
     p.ret = ret_passthrough(cb.map_or(null_mut(), |cb| cb.blit_command_encoder_with(&descriptor)));
     STATUS_SUCCESS
@@ -570,16 +578,23 @@ pub unsafe extern "C-unwind" fn command_buffer_compute_command_encoder_with_samp
     } else {
         MTLDispatchType::Concurrent
     });
-    let array = descriptor.sampleBufferAttachments();
-    for (i, a) in attachments.iter().enumerate() {
-        // SAFETY: the C's index, unclamped: Metal checks it.
-        let d = unsafe { array.objectAtIndexedSubscript(i) };
-        // SAFETY: as above.
-        d.setSampleBuffer(unsafe { obj(a.sample_buffer) });
-        // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
-        unsafe { d.setStartOfEncoderSampleIndex(u64_to_usize(a.start_of_encoder_sample_index)) };
-        // SAFETY: as above.
-        unsafe { d.setEndOfEncoderSampleIndex(u64_to_usize(a.end_of_encoder_sample_index)) };
+    if attachments.iter().any(|a| a.sample_buffer != 0) {
+        let array = descriptor.sampleBufferAttachments();
+        for (i, a) in attachments.iter().enumerate() {
+            if a.sample_buffer == 0 {
+                continue;
+            }
+            // SAFETY: the C's index, unclamped: Metal checks it.
+            let d = unsafe { array.objectAtIndexedSubscript(i) };
+            // SAFETY: as above.
+            d.setSampleBuffer(unsafe { obj(a.sample_buffer) });
+            // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
+            unsafe {
+                d.setStartOfEncoderSampleIndex(u64_to_usize(a.start_of_encoder_sample_index));
+            };
+            // SAFETY: as above.
+            unsafe { d.setEndOfEncoderSampleIndex(u64_to_usize(a.end_of_encoder_sample_index)) };
+        }
     }
     p.ret = ret_passthrough(cb.map_or(null_mut(), |cb| {
         cb.compute_command_encoder_with(&descriptor)
@@ -710,15 +725,23 @@ unsafe fn render_pass_descriptor(info: &WMTRenderPassInfo) -> Retained<MTLRender
         }
         // SAFETY: one of the descriptor's 8 colour attachments.
         let a = unsafe { colors.objectAtIndexedSubscript(i) };
-        a.setClearColor(MTLClearColor {
-            red: c.clear_color.r,
-            green: c.clear_color.g,
-            blue: c.clear_color.b,
-            alpha: c.clear_color.a,
-        });
-        a.setLevel(usize::from(c.level));
-        a.setSlice(usize::from(c.slice));
-        a.setDepthPlane(c.depth_plane as usize);
+        if c.load_action == WMT_LOAD_ACTION_CLEAR {
+            a.setClearColor(MTLClearColor {
+                red: c.clear_color.r,
+                green: c.clear_color.g,
+                blue: c.clear_color.b,
+                alpha: c.clear_color.a,
+            });
+        }
+        if c.level != 0 {
+            a.setLevel(usize::from(c.level));
+        }
+        if c.slice != 0 {
+            a.setSlice(usize::from(c.slice));
+        }
+        if c.depth_plane != 0 {
+            a.setDepthPlane(c.depth_plane as usize);
+        }
         // SAFETY: the caller's contract.
         a.setTexture(unsafe { obj(c.texture) });
         a.setLoadAction(MTLLoadAction(c.load_action as usize));
@@ -726,18 +749,32 @@ unsafe fn render_pass_descriptor(info: &WMTRenderPassInfo) -> Retained<MTLRender
         if c.resolve_texture != 0 {
             // SAFETY: as above.
             a.setResolveTexture(unsafe { obj(c.resolve_texture) });
-            a.setResolveLevel(usize::from(c.resolve_level));
-            a.setResolveSlice(usize::from(c.resolve_slice));
-            a.setResolveDepthPlane(c.resolve_depth_plane as usize);
+            if c.resolve_level != 0 {
+                a.setResolveLevel(usize::from(c.resolve_level));
+            }
+            if c.resolve_slice != 0 {
+                a.setResolveSlice(usize::from(c.resolve_slice));
+            }
+            if c.resolve_depth_plane != 0 {
+                a.setResolveDepthPlane(c.resolve_depth_plane as usize);
+            }
         }
     }
     let depth = &info.depth;
     if depth.texture != 0 {
         let a = descriptor.depthAttachment();
-        a.setClearDepth(f64::from(depth.clear_depth));
-        a.setDepthPlane(depth.depth_plane as usize);
-        a.setLevel(usize::from(depth.level));
-        a.setSlice(usize::from(depth.slice));
+        if depth.load_action == WMT_LOAD_ACTION_CLEAR {
+            a.setClearDepth(f64::from(depth.clear_depth));
+        }
+        if depth.depth_plane != 0 {
+            a.setDepthPlane(depth.depth_plane as usize);
+        }
+        if depth.level != 0 {
+            a.setLevel(usize::from(depth.level));
+        }
+        if depth.slice != 0 {
+            a.setSlice(usize::from(depth.slice));
+        }
         // SAFETY: as above.
         a.setTexture(unsafe { obj(depth.texture) });
         a.setLoadAction(MTLLoadAction(depth.load_action as usize));
@@ -746,10 +783,18 @@ unsafe fn render_pass_descriptor(info: &WMTRenderPassInfo) -> Retained<MTLRender
     let stencil = &info.stencil;
     if stencil.texture != 0 {
         let a = descriptor.stencilAttachment();
-        a.setClearStencil(u32::from(stencil.clear_stencil));
-        a.setDepthPlane(stencil.depth_plane as usize);
-        a.setLevel(usize::from(stencil.level));
-        a.setSlice(usize::from(stencil.slice));
+        if stencil.load_action == WMT_LOAD_ACTION_CLEAR {
+            a.setClearStencil(u32::from(stencil.clear_stencil));
+        }
+        if stencil.depth_plane != 0 {
+            a.setDepthPlane(stencil.depth_plane as usize);
+        }
+        if stencil.level != 0 {
+            a.setLevel(usize::from(stencil.level));
+        }
+        if stencil.slice != 0 {
+            a.setSlice(usize::from(stencil.slice));
+        }
         // SAFETY: as above.
         a.setTexture(unsafe { obj(stencil.texture) });
         a.setLoadAction(MTLLoadAction(stencil.load_action as usize));
@@ -768,23 +813,25 @@ unsafe fn render_pass_descriptor(info: &WMTRenderPassInfo) -> Retained<MTLRender
         descriptor.setVisibilityResultBuffer(unsafe { obj(info.visibility_buffer) });
     }
     // Timestamps at the pass's end.
-    let samples = descriptor.sampleBufferAttachments();
-    for (i, s) in info.sample_buffers.iter().enumerate() {
-        if s.sample_buffer == 0 {
-            continue;
+    if info.sample_buffers.iter().any(|s| s.sample_buffer != 0) {
+        let samples = descriptor.sampleBufferAttachments();
+        for (i, s) in info.sample_buffers.iter().enumerate() {
+            if s.sample_buffer == 0 {
+                continue;
+            }
+            // SAFETY: one of the descriptor's 4 sample buffer attachments.
+            let a = unsafe { samples.objectAtIndexedSubscript(i) };
+            // SAFETY: the caller's contract.
+            a.setSampleBuffer(unsafe { obj(s.sample_buffer) });
+            // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
+            unsafe { a.setStartOfVertexSampleIndex(u64_to_usize(s.start_of_vertex_sample_index)) };
+            // SAFETY: Metal's value for no sample.
+            unsafe { a.setEndOfVertexSampleIndex(MTLCounterDontSample) };
+            // SAFETY: as above.
+            unsafe { a.setStartOfFragmentSampleIndex(MTLCounterDontSample) };
+            // SAFETY: the C's send of the guest's index, as above.
+            unsafe { a.setEndOfFragmentSampleIndex(u64_to_usize(s.end_of_fragment_sample_index)) };
         }
-        // SAFETY: one of the descriptor's 4 sample buffer attachments.
-        let a = unsafe { samples.objectAtIndexedSubscript(i) };
-        // SAFETY: the caller's contract.
-        a.setSampleBuffer(unsafe { obj(s.sample_buffer) });
-        // SAFETY: the C's send of the guest's index: Metal checks it when it makes the encoder.
-        unsafe { a.setStartOfVertexSampleIndex(u64_to_usize(s.start_of_vertex_sample_index)) };
-        // SAFETY: Metal's value for no sample.
-        unsafe { a.setEndOfVertexSampleIndex(MTLCounterDontSample) };
-        // SAFETY: as above.
-        unsafe { a.setStartOfFragmentSampleIndex(MTLCounterDontSample) };
-        // SAFETY: the C's send of the guest's index, as above.
-        unsafe { a.setEndOfFragmentSampleIndex(u64_to_usize(s.end_of_fragment_sample_index)) };
     }
     if info.visibility_accumulate != 0 {
         descriptor.setVisibilityResultType(MTLVisibilityResultType::Accumulate);
@@ -814,6 +861,72 @@ fn present_hook(cmdbuf: u64, drawable: u64) {
 /// No present hook outside the native build.
 #[cfg(not(feature = "native"))]
 const fn present_hook(_cmdbuf: u64, _drawable: u64) {}
+
+/// Action returned by [`BufferCache::set_buffer`].
+pub(super) enum BufferAction {
+    Skip,
+    SetOffset,
+    SetBuffer,
+}
+
+/// Zero-`_memset` per-stage 32-slot `(buffer, offset)` cache using a `u32` validity bitmask.
+pub(super) struct BufferCache {
+    valid_mask: u32,
+    slots: [MaybeUninit<(u64, usize)>; 32],
+}
+
+impl BufferCache {
+    pub(super) const fn new() -> Self {
+        Self {
+            valid_mask: 0,
+            slots: [const { MaybeUninit::uninit() }; 32],
+        }
+    }
+
+    pub(super) fn set_buffer(&mut self, index: usize, buffer: u64, offset: usize) -> BufferAction {
+        if index >= 32 {
+            return BufferAction::SetBuffer;
+        }
+        let bit = 1_u32 << index;
+        if (self.valid_mask & bit) != 0 {
+            // SAFETY: `self.valid_mask` bit `index` guarantees `self.slots[index]` is initialized.
+            let slot = unsafe { self.slots[index].assume_init_mut() };
+            if *slot == (buffer, offset) {
+                return BufferAction::Skip;
+            }
+            if slot.0 == buffer && buffer != 0 {
+                slot.1 = offset;
+                return BufferAction::SetOffset;
+            }
+            *slot = (buffer, offset);
+        } else {
+            self.slots[index].write((buffer, offset));
+            self.valid_mask |= bit;
+        }
+        BufferAction::SetBuffer
+    }
+
+    pub(super) const fn set_offset(&mut self, index: usize, offset: usize) -> bool {
+        if index < 32 {
+            let bit = 1_u32 << index;
+            if (self.valid_mask & bit) != 0 {
+                // SAFETY: `self.valid_mask` bit `index` guarantees `self.slots[index]` is initialized.
+                let slot = unsafe { self.slots[index].assume_init_mut() };
+                if slot.1 == offset {
+                    return false;
+                }
+                slot.1 = offset;
+            }
+        }
+        true
+    }
+
+    pub(super) const fn invalidate(&mut self, index: usize) {
+        if index < 32 {
+            self.valid_mask &= !(1_u32 << index);
+        }
+    }
+}
 
 /// The command at `at`, as its type's structure.
 ///

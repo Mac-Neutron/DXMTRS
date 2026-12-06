@@ -34,12 +34,26 @@ fn empty_render(id: u64) -> RenderEncoderData {
         cmd_tail: ptr::null_mut(),
         dsv_planar_flags: 0,
         dsv_readonly_flags: 0,
+        dsv_explicit_discard: 0,
         render_target_count: 0,
         use_visibility_result: false,
+        visibility_active: false,
         visibility_buffer: 0,
+        visibility_buffer_key: ptr::null(),
         use_tessellation: false,
         use_geometry: false,
+        has_non_adaptable_pso: false,
+        has_ps: false,
+        simultaneous_color_mask: 0,
+        simultaneous_dsv: false,
         uav_writes: false,
+        depth_read: false,
+        depth_written: false,
+        stencil_read: false,
+        stencil_written: false,
+        suspending_or_resuming: false,
+        dsv_read: ptr::null(),
+        pso_sets: Vec::new(),
         pre_head: WmtcmdComputeNop {
             r#type: 0,
             reserved: [0; 3],
@@ -89,6 +103,12 @@ fn passes_txt_as_cpp() {
             next: MemPtr::from_ptr(&raw mut copy_buf),
         },
         cmd_tail: ptr::null_mut(),
+        reads: [ptr::null(); 8],
+        read_count: 0,
+        reads_unknown: false,
+        has_query_resolve: false,
+        deferred_present_copy: None,
+        retained_objs: Vec::new(),
     };
 
     let mut ts_blit = BlitEncoderData {
@@ -99,6 +119,12 @@ fn passes_txt_as_cpp() {
             next: MemPtr::NULL,
         },
         cmd_tail: ptr::null_mut(),
+        reads: [ptr::null(); 8],
+        read_count: 0,
+        reads_unknown: false,
+        has_query_resolve: false,
+        deferred_present_copy: None,
+        retained_objs: Vec::new(),
     };
     ts_blit.base.timestamp_only = true;
     ts_blit.base.query_resolve_only = true;

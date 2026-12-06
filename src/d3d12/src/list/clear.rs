@@ -17,7 +17,7 @@ use dxmt_core::{
 use winemetal_wire::{
     WMT_LOAD_ACTION_DONT_CARE, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_MULTISAMPLE_RESOLVE,
     WMT_STORE_ACTION_STORE, WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_TYPE2D,
-    WMTClearColor, WMTScissorRect, original_format,
+    WMT_TEXTURE_USAGE_SHADER_WRITE, WMTClearColor, WMTScissorRect, original_format,
 };
 
 use crate::{
@@ -41,7 +41,7 @@ use crate::{
     allocator::Allocator,
     descriptor_heap::{self, ShaderVisibleDescriptor},
     encoder::{ClearEncoderData, EncoderData, EncoderType, RenderEncoderData, TextureViewRef},
-    list::{DiscardedSubresource, List, PendingResolve, copy, state},
+    list::{DirtyFlags, DiscardedSubresource, List, PendingResolve, copy, draw, state},
     resource::Resource,
     resource_math::decompose_subresource,
 };
@@ -115,6 +115,7 @@ pub unsafe fn clear_depth_stencil_view(
     let alloc = unsafe { &mut *list.allocator };
 
     if !rects.is_null() {
+        list.inside_render_pass = false;
         let Some(mut clear_rtv) = alloc.clear_rtv.take() else {
             return;
         };
@@ -149,6 +150,7 @@ pub unsafe fn clear_depth_stencil_view(
         return;
     }
 
+    list.inside_render_pass = false;
     alloc.invalidate_current_pass();
     let barriers = alloc.barriers;
     let ptr = alloc
@@ -177,6 +179,9 @@ pub unsafe fn clear_depth_stencil_view(
         width: attachment_desc.width,
         height: attachment_desc.height,
         depth_plane: 0,
+        placed_heap: attachment_desc.placed_heap,
+        placed_offset: attachment_desc.placed_offset,
+        placed_size: attachment_desc.placed_size,
     };
     // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `ClearEncoderData`.
     unsafe { ptr::write(ptr, init) };
@@ -222,6 +227,7 @@ pub unsafe fn clear_render_target_view(
     let alloc = unsafe { &mut *list.allocator };
 
     if !rects.is_null() {
+        list.inside_render_pass = false;
         let Some(mut clear_rtv) = alloc.clear_rtv.take() else {
             return;
         };
@@ -262,6 +268,7 @@ pub unsafe fn clear_render_target_view(
         return;
     }
 
+    list.inside_render_pass = false;
     alloc.invalidate_current_pass();
     let barriers = alloc.barriers;
     let ptr = alloc
@@ -292,6 +299,9 @@ pub unsafe fn clear_render_target_view(
         width: attachment_desc.width,
         height: attachment_desc.height,
         depth_plane: attachment_desc.depth_plane,
+        placed_heap: attachment_desc.placed_heap,
+        placed_offset: attachment_desc.placed_offset,
+        placed_size: attachment_desc.placed_size,
     };
     // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `ClearEncoderData`.
     unsafe { ptr::write(ptr, init) };
@@ -362,6 +372,7 @@ pub unsafe fn clear_unordered_access_view_uint(
             texture: Some(texture),
             view,
         } => {
+            alloc.last_discardable_render = ptr::null_mut();
             clear_uav.begin_texture_u32(alloc, color, &texture, view);
             let [w, h, _] = texture.view_size(view);
             Rect {
@@ -423,6 +434,10 @@ pub unsafe fn clear_unordered_access_view_uint(
 
     clear_uav.end(alloc);
     alloc.clear_uav = Some(clear_uav);
+    list.inside_render_pass = false;
+    list.dirty_state.insert(
+        DirtyFlags::COMPUTE_ROOT_ARGS | DirtyFlags::COMPUTE_STATIC_SAMPLERS | DirtyFlags::PSO,
+    );
 }
 
 /// `ID3D12GraphicsCommandList::ClearUnorderedAccessViewFloat` (`d3d12_command_list.cpp:1787`).
@@ -487,6 +502,7 @@ pub unsafe fn clear_unordered_access_view_float(
             texture: Some(texture),
             view,
         } => {
+            alloc.last_discardable_render = ptr::null_mut();
             clear_uav.begin_texture_f32(alloc, color, &texture, view);
             let [w, h, _] = texture.view_size(view);
             Rect {
@@ -548,13 +564,80 @@ pub unsafe fn clear_unordered_access_view_float(
 
     clear_uav.end(alloc);
     alloc.clear_uav = Some(clear_uav);
+    list.inside_render_pass = false;
+    list.dirty_state.insert(
+        DirtyFlags::COMPUTE_ROOT_ARGS | DirtyFlags::COMPUTE_STATIC_SAMPLERS | DirtyFlags::PSO,
+    );
 }
 
-/// `ID3D12GraphicsCommandList::DiscardResource` (`d3d12_command_list.cpp:1842`).
-///
-/// # Safety
-///
-/// `this`, `resource`, and `region` are caller-supplied pointers.
+fn downgrade_attachment_store(
+    entries: &[DiscardedSubresource],
+    att: Option<&TextureViewRef>,
+    level: u16,
+    slice: u16,
+    plane: u32,
+    store_action: &mut u32,
+) -> bool {
+    if let Some(view) = att
+        && draw::discard_covers_attachment(entries, view, level, slice, plane)
+    {
+        if *store_action == WMT_STORE_ACTION_STORE {
+            *store_action = WMT_STORE_ACTION_DONT_CARE;
+            return true;
+        }
+        if *store_action == WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE {
+            *store_action = WMT_STORE_ACTION_MULTISAMPLE_RESOLVE;
+            return true;
+        }
+    }
+    false
+}
+
+/// Downgrades `STORE` actions on matching attachments in `render` to `DONT_CARE`.
+pub fn downgrade_render_pass_stores(
+    render: &mut RenderEncoderData,
+    entries: &[DiscardedSubresource],
+) -> bool {
+    if render.suspending_or_resuming {
+        return false;
+    }
+    let mut changed = false;
+    for color in &mut render.colors {
+        changed |= downgrade_attachment_store(
+            entries,
+            color.attachment.as_ref(),
+            color.level,
+            color.slice,
+            0,
+            &mut color.store_action,
+        );
+    }
+    if downgrade_attachment_store(
+        entries,
+        render.depth.attachment.as_ref(),
+        render.depth.level,
+        render.depth.slice,
+        0,
+        &mut render.depth.store_action,
+    ) {
+        render.dsv_explicit_discard |= 1;
+        changed = true;
+    }
+    let stencil_plane = u32::from((render.dsv_planar_flags & 1) != 0);
+    if downgrade_attachment_store(
+        entries,
+        render.stencil.attachment.as_ref(),
+        render.stencil.level,
+        render.stencil.slice,
+        stencil_plane,
+        &mut render.stencil.store_action,
+    ) {
+        render.dsv_explicit_discard |= 2;
+        changed = true;
+    }
+    changed
+}
+
 /// `ID3D12GraphicsCommandList::DiscardResource` (`d3d12_command_list.cpp`).
 ///
 /// # Safety
@@ -574,7 +657,27 @@ pub unsafe fn discard_resource(this: *mut c_void, resource: *mut c_void, region:
         return;
     };
     let tex_ptr = Arc::as_ptr(tex).cast::<c_void>();
-    if list.inside_render_pass && render_encoder_binds_tex(&list.render_pass, tex_ptr) {
+    let in_active_pass = if list.render_pass_state.active {
+        true
+    } else if list.inside_render_pass {
+        let mut live_render = false;
+        if !list.allocator.is_null() {
+            // SAFETY: `list.allocator` is valid while `list` is recording.
+            let enc = unsafe { (*list.allocator).encoder_current };
+            if !enc.is_null() {
+                // SAFETY: `enc` points to the active encoder node on `alloc`.
+                let kind = unsafe { (*enc).kind };
+                live_render = kind == EncoderType::Render;
+            }
+        }
+        if !live_render {
+            list.inside_render_pass = false;
+        }
+        live_render
+    } else {
+        false
+    };
+    if in_active_pass && render_encoder_binds_tex(&list.render_pass, tex_ptr) {
         return;
     }
     if !list.allocator.is_null() {
@@ -592,13 +695,17 @@ pub unsafe fn discard_resource(this: *mut c_void, resource: *mut c_void, region:
             }
         }
     }
+
+    let allow_uav = (tex.info().usage() & WMT_TEXTURE_USAGE_SHADER_WRITE) != 0;
+    let mut new_entries = Vec::new();
     if region.is_null() {
-        list.discarded_resources.push(DiscardedSubresource {
+        new_entries.push(DiscardedSubresource {
             tex_ptr,
             mip: 0,
             slice: 0,
             plane: 0,
             all: true,
+            allow_uav,
         });
     } else {
         // SAFETY: `region` points to a readable `DiscardRegion`.
@@ -622,12 +729,13 @@ pub unsafe fn discard_resource(this: *mut c_void, resource: *mut c_void, region:
         let max_expand = 64_u32;
         if reg.num_subresources > max_expand {
             if reg.first_subresource == 0 && reg.num_subresources >= total_subresources {
-                list.discarded_resources.push(DiscardedSubresource {
+                new_entries.push(DiscardedSubresource {
                     tex_ptr,
                     mip: 0,
                     slice: 0,
                     plane: 0,
                     all: true,
+                    allow_uav,
                 });
             } else {
                 return;
@@ -639,21 +747,43 @@ pub unsafe fn discard_resource(this: *mut c_void, resource: *mut c_void, region:
                 let rem = sub % plane_stride;
                 let slice = rem / mip_levels;
                 let mip = rem % mip_levels;
-                list.discarded_resources.push(DiscardedSubresource {
+                new_entries.push(DiscardedSubresource {
                     tex_ptr,
                     mip,
                     slice,
                     plane,
                     all: false,
+                    allow_uav,
                 });
             }
         }
     }
+
+    let discard_store = settings().flags.contains(Flags::DISCARD_STORE);
     if !list.allocator.is_null() {
         // SAFETY: `list.allocator` is valid while `list` is recording.
         let alloc = unsafe { &mut *list.allocator };
+        if discard_store
+            && alloc.encoder_current.is_null()
+            && !alloc.last_discardable_render.is_null()
+        {
+            // SAFETY: `alloc.last_discardable_render` points to the most recent closed
+            // `RenderEncoderData` not followed by any non-`timestamp_only` pass or readable
+            // barrier.
+            let render = unsafe { &mut *alloc.last_discardable_render };
+            downgrade_render_pass_stores(render, &new_entries);
+        }
+        if alloc.encoder_count == 0
+            && alloc.encoder_current.is_null()
+            && !list.submission.had_boundary_hazard_barrier
+        {
+            list.submission
+                .leading_discards
+                .extend_from_slice(&new_entries);
+        }
         alloc.discard_tracking = true;
     }
+    list.discarded_resources.extend(new_entries);
 }
 
 unsafe fn keep_ending_resolve(list: &mut List, end: &RenderPassEndingAccess, is_color: bool) {
@@ -805,32 +935,14 @@ fn apply_ro_dsv_render_pass_flags(list: &mut List, flags: u32) {
             WMT_STORE_ACTION_STORE
         };
     }
-    let ro = list.render_pass.dsv_readonly_flags;
-    if (list.render_pass.dsv_planar_flags & !ro) == 0
+    if list.render_pass.dsv_planar_flags != 0
         && let Some(dsv_att) = list.render_pass.depth.attachment.as_ref().or(list
             .render_pass
             .stencil
             .attachment
             .as_ref())
     {
-        let dsv_ptr_key = dsv_att.descriptor_ptr();
-        let rtv_also_uses = list.render_pass.colors.iter().any(|c| {
-            c.attachment
-                .as_ref()
-                .is_some_and(|a| a.descriptor_ptr() == dsv_ptr_key)
-        });
-        if !rtv_also_uses {
-            let count = usize::from(list.render_pass.base.write_count);
-            if let Some(pos) = list.render_pass.base.writes[..count]
-                .iter()
-                .position(|&p| p == dsv_ptr_key)
-            {
-                let tail_idx = count - 1;
-                list.render_pass.base.writes[pos] = list.render_pass.base.writes[tail_idx];
-                list.render_pass.base.writes[tail_idx] = ptr::null();
-                list.render_pass.base.write_count -= 1;
-            }
-        }
+        list.render_pass.dsv_read = dsv_att.descriptor_ptr();
     }
 }
 
@@ -978,6 +1090,7 @@ pub unsafe fn begin_render_pass(
             dsv_ptr,
         );
     };
+    list.render_pass.suspending_or_resuming = suspending || resuming;
     if !depth_stencil.is_null() && bind_dsv {
         apply_ro_dsv_render_pass_flags(list, flags);
     }
@@ -1031,16 +1144,21 @@ pub unsafe fn end_render_pass(this: *mut c_void) {
                 for (slot, color) in render.colors.iter_mut().enumerate() {
                     if (rp_state.color_ending_discard & (1_u8 << slot)) != 0
                         && color.attachment.is_some()
-                        && color.resolve_attachment.is_none()
                     {
-                        color.store_action = WMT_STORE_ACTION_DONT_CARE;
+                        if color.store_action == WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE {
+                            color.store_action = WMT_STORE_ACTION_MULTISAMPLE_RESOLVE;
+                        } else if color.resolve_attachment.is_none() {
+                            color.store_action = WMT_STORE_ACTION_DONT_CARE;
+                        }
                     }
                 }
                 if (rp_state.dsv_ending_discard & 1) != 0 && render.depth.attachment.is_some() {
                     render.depth.store_action = WMT_STORE_ACTION_DONT_CARE;
+                    render.dsv_explicit_discard |= 1;
                 }
                 if (rp_state.dsv_ending_discard & 2) != 0 && render.stencil.attachment.is_some() {
                     render.stencil.store_action = WMT_STORE_ACTION_DONT_CARE;
+                    render.dsv_explicit_discard |= 2;
                 }
             }
         }

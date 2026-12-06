@@ -9,11 +9,14 @@ use std::sync::Arc;
 
 pub use dxmt_core::presenter::framegen::{CameraParams, FrameGenUi, TemporalScaler};
 use dxmt_core::resource::{Texture, TextureAllocation, TextureViewKey};
+use winemetal_sys::Obj;
 use winemetal_wire::{
     WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE, WMTClearColor,
     WMTFXTemporalDenoisedScalerProps, WMTFXTemporalScalerProps, WmtcmdBase, WmtcmdBlitNop,
-    WmtcmdComputeNop, WmtcmdRenderNop,
+    WmtcmdComputeMemoryBarrier, WmtcmdComputeNop, WmtcmdRenderNop, WmtcmdRenderSetpso,
 };
+
+use crate::{pipeline::graphics::GraphicsIcbRecipe, query_heap::QueryValues};
 
 /// Strong reference to a [`Texture`], its [`TextureAllocation`], and a cached view key.
 ///
@@ -97,8 +100,16 @@ pub struct EncoderSample {
     pub buffer: u64,
     /// Query index inside the counter sample buffer.
     pub index: u32,
-    /// CPU-side query slot written by the queue when `buffer == 0` (or alongside it).
-    pub value: *mut u64,
+    /// Shared query-heap value store written by the queue when retiring ring samples.
+    pub values: Option<Arc<QueryValues>>,
+    /// Slot index inside `values`.
+    pub value_slot: u32,
+    /// Query heap's Metal results buffer (`STORAGE_MODE_SHARED`) for GPU timestamp scatter.
+    pub results_obj: Option<Obj>,
+    /// GPU virtual address of `results_obj`.
+    pub results_gpu_address: u64,
+    /// Resource key of `heap.results` for `OrderState` WAR dependencies.
+    pub results_key: usize,
 }
 
 impl EncoderSample {
@@ -106,7 +117,11 @@ impl EncoderSample {
     pub const EMPTY: Self = Self {
         buffer: 0,
         index: 0,
-        value: ptr::null_mut(),
+        values: None,
+        value_slot: 0,
+        results_obj: None,
+        results_gpu_address: 0,
+        results_key: 0,
     };
 }
 
@@ -115,7 +130,14 @@ impl Clone for EncoderSample {
         Self {
             buffer: self.buffer,
             index: self.index,
-            value: self.value,
+            values: self.values.clone(),
+            value_slot: self.value_slot,
+            results_obj: self.results_obj.as_ref().and_then(|o| {
+                // SAFETY: `o` is a live `MTLBuffer` whose retain count is incremented.
+                unsafe { Obj::retain(o.handle()) }
+            }),
+            results_gpu_address: self.results_gpu_address,
+            results_key: self.results_key,
         }
     }
 }
@@ -133,6 +155,7 @@ pub struct EncoderData {
     pub next: *mut Self,
     pub id: u64,
     pub samples: [EncoderSample; 4],
+    pub extra_samples: Vec<EncoderSample>,
     pub num_samples: u8,
     pub barriers: u32,
     pub barriers_last: u32,
@@ -156,6 +179,7 @@ impl EncoderData {
             next: ptr::null_mut(),
             id,
             samples: [EncoderSample::EMPTY; 4],
+            extra_samples: Vec::new(),
             num_samples: 0,
             barriers: 0,
             barriers_last: 0,
@@ -172,6 +196,40 @@ impl EncoderData {
     }
 }
 
+/// Byte range of a placed resource within its backing [`HeapObject`](crate::heap::HeapObject).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(C)]
+pub struct PlacedRange {
+    pub heap: *const c_void,
+    pub offset: u64,
+    pub size: u64,
+}
+
+impl PlacedRange {
+    /// Empty / committed-resource range (`heap = null`).
+    pub const EMPTY: Self = Self {
+        heap: ptr::null(),
+        offset: 0,
+        size: 0,
+    };
+
+    /// Returns `true` if `self` and `other` overlap on the same non-null placed heap.
+    ///
+    /// Byte ranges `[offset, offset + size)` intersect, or either `size == 0` (unknown extent).
+    #[must_use]
+    pub fn overlaps(&self, other: &Self) -> bool {
+        if self.heap.is_null() || self.heap != other.heap {
+            return false;
+        }
+        if self.size == 0 || other.size == 0 {
+            return true;
+        }
+        let self_end = self.offset.saturating_add(self.size);
+        let other_end = other.offset.saturating_add(other.size);
+        self.offset < other_end && other.offset < self_end
+    }
+}
+
 /// Clear-only pass (`ClearEncoderData`, `d3d12_command_encoder.hpp:67`).
 #[repr(C)]
 pub struct ClearEncoderData {
@@ -184,6 +242,21 @@ pub struct ClearEncoderData {
     pub width: u32,
     pub height: u32,
     pub depth_plane: u32,
+    pub placed_heap: *const c_void,
+    pub placed_offset: u64,
+    pub placed_size: u64,
+}
+
+impl ClearEncoderData {
+    /// Placed-heap byte range of this clear's target (`PlacedRange::EMPTY` for committed).
+    #[must_use]
+    pub const fn placed_range(&self) -> PlacedRange {
+        PlacedRange {
+            heap: self.placed_heap,
+            offset: self.placed_offset,
+            size: self.placed_size,
+        }
+    }
 }
 
 /// Color attachment state on a [`RenderEncoderData`] (`d3d12_command_encoder.hpp:82`).
@@ -335,12 +408,26 @@ pub struct RenderEncoderData {
     pub cmd_tail: *mut WmtcmdBase,
     pub dsv_planar_flags: u8,
     pub dsv_readonly_flags: u8,
+    pub dsv_explicit_discard: u8,
     pub render_target_count: u8,
     pub use_visibility_result: bool,
+    pub visibility_active: bool,
     pub visibility_buffer: u64,
+    pub visibility_buffer_key: *const c_void,
     pub use_tessellation: bool,
     pub use_geometry: bool,
+    pub has_non_adaptable_pso: bool,
+    pub has_ps: bool,
+    pub simultaneous_color_mask: u8,
+    pub simultaneous_dsv: bool,
     pub uav_writes: bool,
+    pub depth_read: bool,
+    pub depth_written: bool,
+    pub stencil_read: bool,
+    pub stencil_written: bool,
+    pub suspending_or_resuming: bool,
+    pub dsv_read: *const c_void,
+    pub pso_sets: Vec<(*mut WmtcmdRenderSetpso, Arc<GraphicsIcbRecipe>)>,
     pub pre_head: WmtcmdComputeNop,
     pub pre_tail: *mut WmtcmdBase,
 }
@@ -361,10 +448,8 @@ pub fn clear_slot(c: &ClearEncoderData, r: &RenderEncoderData) -> i32 {
         return -1;
     }
     if c.clear_dsv != 0 {
-        let depth_mismatch = (c.clear_dsv & 1) != 0
-            && (r.depth.attachment != c.attachment || (r.dsv_readonly_flags & 1) != 0);
-        let stencil_mismatch = (c.clear_dsv & 2) != 0
-            && (r.stencil.attachment != c.attachment || (r.dsv_readonly_flags & 2) != 0);
+        let depth_mismatch = (c.clear_dsv & 1) != 0 && r.depth.attachment != c.attachment;
+        let stencil_mismatch = (c.clear_dsv & 2) != 0 && r.stencil.attachment != c.attachment;
         return if depth_mismatch || stencil_mismatch {
             -1
         } else {
@@ -382,12 +467,58 @@ pub fn clear_slot(c: &ClearEncoderData, r: &RenderEncoderData) -> i32 {
     -1
 }
 
+/// Standalone `CopyResource` into a `FLIP_DISCARD` non-UAV swapchain backbuffer.
+pub struct DeferredPresentCopyDesc {
+    pub queue_pool_id: usize,
+    pub src_tex: Arc<Texture>,
+    pub dst_tex: Arc<Texture>,
+    pub src_handle: u64,
+    pub dst_handle: u64,
+}
+
+impl Clone for DeferredPresentCopyDesc {
+    fn clone(&self) -> Self {
+        Self {
+            queue_pool_id: self.queue_pool_id,
+            src_tex: Arc::clone(&self.src_tex),
+            dst_tex: Arc::clone(&self.dst_tex),
+            src_handle: self.src_handle,
+            dst_handle: self.dst_handle,
+        }
+    }
+}
+
 /// Blit pass encoder record (`BlitEncoderData`, `d3d12_command_encoder.hpp:160`).
 #[repr(C)]
 pub struct BlitEncoderData {
     pub base: EncoderData,
     pub cmd_head: WmtcmdBlitNop,
     pub cmd_tail: *mut WmtcmdBase,
+    pub reads: [*const c_void; 8],
+    pub read_count: u8,
+    pub reads_unknown: bool,
+    pub has_query_resolve: bool,
+    pub deferred_present_copy: Option<DeferredPresentCopyDesc>,
+    pub retained_objs: Vec<Obj>,
+}
+
+impl BlitEncoderData {
+    /// Records a source resource key read by this blit pass for `OrderState` WAR tracking.
+    pub fn add_read(&mut self, key: *const c_void) {
+        if key.is_null() {
+            return;
+        }
+        let n = usize::from(self.read_count);
+        if self.reads[..n].contains(&key) {
+            return;
+        }
+        if n < self.reads.len() {
+            self.reads[n] = key;
+            self.read_count += 1;
+        } else {
+            self.reads_unknown = true;
+        }
+    }
 }
 
 /// Compute pass encoder record (`ComputeEncoderData`, `d3d12_command_encoder.hpp:165`).
@@ -396,6 +527,8 @@ pub struct ComputeEncoderData {
     pub base: EncoderData,
     pub cmd_head: WmtcmdComputeNop,
     pub cmd_tail: *mut WmtcmdBase,
+    pub emitted_barrier_scopes: u8,
+    pub last_barrier_cmd: *mut WmtcmdComputeMemoryBarrier,
 }
 
 /// MSAA resolve pass encoder record (`ResolveEncoderData`, `d3d12_command_encoder.hpp:169`).
@@ -476,7 +609,8 @@ pub struct TimestampResolve {
     pub count: u32,
     pub dst: *mut c_void,
     pub aliases: Vec<(u32, u32)>,
-    pub values: *const u64,
+    pub values: Option<Arc<QueryValues>>,
+    pub values_base: u32,
 }
 
 /// Reason a barrier call blocks render-pass merging (`d3d12_device.hpp:81-93`).
@@ -499,6 +633,51 @@ impl BarrierOpacity {
     pub const ALWAYS: Self = Self::SplitEnd;
 }
 
+/// Payload of an ordered `ResourceBarrier` event on [`Submission`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BarrierEventKind {
+    Transition {
+        key: *const c_void,
+        before: u32,
+        after: u32,
+        all_subresources: bool,
+    },
+    Uav {
+        key: *const c_void,
+    },
+    Opaque {
+        opacity: BarrierOpacity,
+    },
+}
+
+/// Ordered barrier event emitted by `ResourceBarrier` (`submission.barrier_events`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BarrierEvent {
+    pub barrier_id: u32,
+    pub kind: BarrierEventKind,
+}
+
+/// Recorded aliasing barrier with resource keys and placed-heap byte ranges.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct AliasingBarrier {
+    pub call: u32,
+    pub before: *const c_void,
+    pub after: *const c_void,
+    pub before_range: PlacedRange,
+    pub after_range: PlacedRange,
+}
+
+/// Discarded subresource entry awaiting its next render-pass load or store downgrade.
+#[derive(Clone, Copy)]
+pub struct DiscardedSubresource {
+    pub tex_ptr: *const c_void,
+    pub mip: u32,
+    pub slice: u32,
+    pub plane: u32,
+    pub all: bool,
+    pub allow_uav: bool,
+}
+
 /// Closed command-list fields read by the command queue (`d3d12_device.hpp:68-95`).
 pub struct Submission {
     pub entry: *mut EncoderData,
@@ -509,6 +688,14 @@ pub struct Submission {
     pub custom_resolves: bool,
     pub barrier_names: Vec<(u32, *const c_void)>,
     pub barrier_opaque: Vec<(u32, BarrierOpacity)>,
+    pub barrier_transitions: Vec<(u32, *const c_void, u32, u32)>,
+    pub barrier_aliasing: Vec<AliasingBarrier>,
+    pub barrier_events: Vec<BarrierEvent>,
+    pub leading_discards: Vec<DiscardedSubresource>,
+    pub had_boundary_hazard_barrier: bool,
+    pub leading_hazard_before_first_pass: Option<u32>,
+    pub trailing_discardable_render: *mut RenderEncoderData,
+    pub trailing_discards: Vec<DiscardedSubresource>,
 }
 
 impl Submission {
@@ -524,6 +711,14 @@ impl Submission {
             custom_resolves: false,
             barrier_names: Vec::new(),
             barrier_opaque: Vec::new(),
+            barrier_transitions: Vec::new(),
+            barrier_aliasing: Vec::new(),
+            barrier_events: Vec::new(),
+            leading_discards: Vec::new(),
+            had_boundary_hazard_barrier: false,
+            leading_hazard_before_first_pass: None,
+            trailing_discardable_render: ptr::null_mut(),
+            trailing_discards: Vec::new(),
         }
     }
 }

@@ -12,11 +12,17 @@ use core::{
     cell::{Cell, UnsafeCell},
     ffi::{c_int, c_void},
     mem::MaybeUninit,
-    ptr,
+    ptr::{self, NonNull},
     sync::atomic::{AtomicI32, Ordering},
 };
+use std::sync::LazyLock;
 
-use crate::{ffi::AbortOnPanic, float_cast::usize_to_u32};
+use block2::RcBlock;
+use dispatch2::{DispatchQoS, DispatchQueue, DispatchQueueAttr};
+use objc2::{AnyThread, rc::Retained, runtime::ProtocolObject};
+use objc2_metal::{MTLSharedEvent, MTLSharedEventListener};
+
+use crate::{ffi::AbortOnPanic, float_cast::usize_to_u32, handle::obj};
 
 mod abi;
 
@@ -568,6 +574,69 @@ fn uptime_ns() -> u64 {
         .cast_unsigned()
         .wrapping_mul(1_000_000_000)
         .wrapping_add(now.tv_nsec.cast_unsigned())
+}
+
+struct SharedTimelineListener(Retained<MTLSharedEventListener>);
+
+// SAFETY: `MTLSharedEventListener` backed by a serial `DispatchQueue` is thread-safe for
+// registering notifications from any thread.
+unsafe impl Send for SharedTimelineListener {}
+// SAFETY: see above.
+unsafe impl Sync for SharedTimelineListener {}
+
+static TIMELINE_LISTENER: LazyLock<SharedTimelineListener> = LazyLock::new(|| {
+    let attr = DispatchQueueAttr::with_qos_class(
+        DispatchQueueAttr::SERIAL,
+        DispatchQoS::UserInteractive,
+        0,
+    );
+    let queue = DispatchQueue::new("dxmt.shared-timeline-listener", Some(&attr));
+    // SAFETY: `queue` is a serial `DispatchQueue` with `UserInteractive` QoS; Metal retains it.
+    let listener = unsafe {
+        MTLSharedEventListener::initWithDispatchQueue(MTLSharedEventListener::alloc(), &queue)
+    };
+    SharedTimelineListener(listener)
+});
+
+struct SendCtx(*mut c_void);
+
+// SAFETY: the caller of `wmt_native_notify_shared_event` guarantees `ctx` can be sent to the
+// listener queue and passed once to `cb`.
+unsafe impl Send for SendCtx {}
+// SAFETY: see above.
+unsafe impl Sync for SendCtx {}
+
+/// Registers a one-shot callback `cb(ctx)` to run when `shared` reaches `value`.
+///
+/// # Safety
+///
+/// `shared` must be 0 or a live `MTLSharedEvent` handle; `cb` must be safe to call once on the
+/// listener's `UserInteractive` serial queue with `ctx`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C-unwind" fn wmt_native_notify_shared_event(
+    shared: u64,
+    value: u64,
+    cb: extern "C" fn(*mut c_void),
+    ctx: *mut c_void,
+) {
+    let _guard = AbortOnPanic;
+    // SAFETY: caller guarantees `shared` is 0 or a live `MTLSharedEvent` handle.
+    let Some(event) = (unsafe { obj::<ProtocolObject<dyn MTLSharedEvent>>(shared) }) else {
+        cb(ctx);
+        return;
+    };
+    let send_ctx = SendCtx(ctx);
+    let block = RcBlock::new(
+        move |_: NonNull<ProtocolObject<dyn MTLSharedEvent>>, _: u64| {
+            let _guard = AbortOnPanic;
+            let raw = &send_ctx;
+            cb(raw.0);
+        },
+    );
+    // SAFETY: `TIMELINE_LISTENER.0` and `block` are live; Metal copies the block.
+    unsafe {
+        event.notifyListener_atValue_block(&TIMELINE_LISTENER.0, value, RcBlock::as_ptr(&block));
+    }
 }
 
 #[cfg(test)]

@@ -336,6 +336,8 @@ pub struct EntryInfo {
     pub sm_minor: u32,
     /// The entry function's name.
     pub name: Vec<u8>,
+    /// DXIL entry property Tag 0 (`ShaderFlags`), bit `0x8` is `ForceEarlyDepthStencil`.
+    pub shader_flags: u64,
     pub numthreads: [u32; 3],
     /// `[WaveSize]`'s widths, 0 without it; [`MALFORMED_WAVE_SIZE`] for a node too short.
     pub wave_size_min: u32,
@@ -370,6 +372,7 @@ impl Default for EntryInfo {
             sm_major: 0,
             sm_minor: 0,
             name: Vec::new(),
+            shader_flags: 0,
             numthreads: [0; 3],
             wave_size_min: 0,
             wave_size_max: 0,

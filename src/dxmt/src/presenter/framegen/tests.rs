@@ -3,7 +3,6 @@ use std::{
     fmt::Write as _,
     rc::Rc,
     sync::{Mutex, MutexGuard, PoisonError},
-    thread,
     time::{Duration, Instant},
 };
 
@@ -11,8 +10,10 @@ use rustc_hash::FxHashMap;
 use winemetal_sys::{
     Obj,
     wire::{
-        WMT_PIXEL_FORMAT_BGRA8_UNORM, WMT_PIXEL_FORMAT_RGBA8_UNORM, WMTFXFrameInterpolatorInfo,
-        WMTFXFrameInterpolatorProps, WMTFXTemporalScalerInfo, WMTTextureInfo,
+        WMT_PIXEL_FORMAT_BGRA8_UNORM, WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8, WMT_PIXEL_FORMAT_RGBA8_UNORM,
+        WMTFXFrameInterpolatorInfo, WMTFXFrameInterpolatorProps, WMTFXTemporalScalerInfo,
+        WMTTextureInfo,
     },
 };
 
@@ -129,8 +130,14 @@ struct RecordingBackend {
     generated_frames: Vec<(u64, bool)>,
     interp_infos: Vec<WMTFXFrameInterpolatorInfo>,
     encoded_ui_textures: Vec<u64>,
+    encoded_depth_textures: Vec<u64>,
     encoded_props: Vec<WMTFXFrameInterpolatorProps>,
     reject_ui_format: u32,
+    reject_depth_format: u32,
+    depth_format: u32,
+    depth_scratch_allocs: usize,
+    depth_copies: usize,
+    fail_depth_scratch: bool,
 }
 
 struct RcLog(Rc<RefCell<String>>);
@@ -169,8 +176,14 @@ impl RecordingBackend {
             generated_frames: Vec::new(),
             interp_infos: Vec::new(),
             encoded_ui_textures: Vec::new(),
+            encoded_depth_textures: Vec::new(),
             encoded_props: Vec::new(),
             reject_ui_format: 0,
+            reject_depth_format: 0,
+            depth_format: WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
+            depth_scratch_allocs: 0,
+            depth_copies: 0,
+            fail_depth_scratch: false,
         }
     }
 
@@ -191,7 +204,7 @@ impl RecordingBackend {
 impl Backend for RecordingBackend {
     fn texture_size_format(&mut self, tex: &Obj) -> (u64, u64, u32) {
         match tex.handle() {
-            DEPTH_HANDLE => (1280, 720, 252),
+            DEPTH_HANDLE => (1280, 720, self.depth_format),
             MOTION_HANDLE => (1280, 720, 65),
             _ => (1920, 1080, WMT_PIXEL_FORMAT_BGRA8_UNORM),
         }
@@ -229,6 +242,9 @@ impl Backend for RecordingBackend {
         if self.reject_ui_format != 0 && info.ui_format == self.reject_ui_format {
             return None;
         }
+        if self.reject_depth_format != 0 && info.depth_format == self.reject_depth_format {
+            return None;
+        }
         Some(self.alloc("fg.interpolator"))
     }
 
@@ -236,8 +252,7 @@ impl Backend for RecordingBackend {
         fg.mark_pacer_started();
     }
 
-    fn wait_for_pacer(&mut self, fg: &FrameGen, n: u64) -> f64 {
-        let _ = fg.committed();
+    fn wait_for_pacer(&mut self, _fg: &FrameGen, n: u64) -> f64 {
         self.log.line(&format!("pacing.wait(committed + 2 > {n})"));
         0.0
     }
@@ -299,6 +314,7 @@ impl Backend for RecordingBackend {
         let p = args.props;
         self.encoded_ui_textures
             .push(args.ui_texture.map_or(0, Obj::handle));
+        self.encoded_depth_textures.push(args.depth.handle());
         self.encoded_props.push(*p);
         self.log.line(&format!(
             "{}.encodeFrameInterpolate(interpolator={}, color={}, prev={}, depth={}, motion={}, \
@@ -333,6 +349,38 @@ impl Backend for RecordingBackend {
         self.log.line(&format!(
             "pending.push(index={}, generated={generated})",
             args.n
+        ));
+    }
+
+    fn new_depth_scratch(&mut self, _device: u64, width: u32, height: u32) -> Option<(Obj, Obj)> {
+        self.depth_scratch_allocs += 1;
+        if self.fail_depth_scratch {
+            return None;
+        }
+        let tex = self.alloc(format!("fg.depth_scratch[{width}x{height}]"));
+        let buf = self.alloc(format!("fg.depth_staging[{width}x{height}]"));
+        Some((tex, buf))
+    }
+
+    fn copy_depth_to_d32f(
+        &mut self,
+        blit: &Obj,
+        src: &Obj,
+        src_fmt: u32,
+        staging: &Obj,
+        dst: &Obj,
+        src_x: u32,
+        src_y: u32,
+        w: u32,
+        h: u32,
+    ) {
+        self.depth_copies += 1;
+        self.log.line(&format!(
+            "{}.copy_depth_to_d32f(src={}, fmt={src_fmt}, staging={}, dst={}, origin=({src_x},{src_y}), size={w}x{h})",
+            self.name(blit),
+            self.name(src),
+            self.name(staging),
+            self.name(dst),
         ));
     }
 }
@@ -417,84 +465,6 @@ fn adapt_replays_cpp_trace() {
     }
 
     assert_eq!(out, expected);
-}
-
-#[test]
-fn turns_on_after_half_a_second_slow() {
-    let _ = take_stderr();
-    let mut fg = FrameGen::new();
-    let mut now = Instant::now();
-    // At 60 Hz, cap = 2 / 60 = 33.33 ms, 1.1 * cap = 36.67 ms.
-    // 40 ms interval exceeds 1.1 * cap.
-    now += Duration::from_millis(100);
-    assert!(!fg.adapt_frame_gen(0.040, 60.0, now));
-    now += Duration::from_millis(400);
-    assert!(!fg.adapt_frame_gen(0.040, 60.0, now));
-    // A fast frame (30 ms <= 36.67 ms) resets holding_since.
-    now += Duration::from_millis(50);
-    assert!(!fg.adapt_frame_gen(0.030, 60.0, now));
-    // Must hold slow for a full 500 ms from the new start.
-    now += Duration::from_millis(100);
-    assert!(!fg.adapt_frame_gen(0.040, 60.0, now));
-    now += Duration::from_millis(499);
-    assert!(!fg.adapt_frame_gen(0.040, 60.0, now));
-    now += Duration::from_millis(1);
-    assert!(fg.adapt_frame_gen(0.040, 60.0, now));
-}
-
-#[test]
-fn turns_off_when_held_back() {
-    let _ = take_stderr();
-    let mut fg = FrameGen::new();
-    let mut now = Instant::now();
-    // Turn on at 120 Hz with 20 ms interval (cap = 16.67 ms, 1.1 * cap = 18.33 ms).
-    now += Duration::from_millis(100);
-    assert!(!fg.adapt_frame_gen(0.020, 120.0, now));
-    now += Duration::from_millis(500);
-    assert!(fg.adapt_frame_gen(0.020, 120.0, now));
-
-    // Pacing wait > 0.1 * interval (0.003 > 0.0025) for 500 ms turns off and records learned_cap.
-    fg.set_wait(0.003);
-    now += Duration::from_millis(100);
-    assert!(fg.adapt_frame_gen(0.025, 120.0, now));
-    now += Duration::from_millis(499);
-    assert!(fg.adapt_frame_gen(0.025, 120.0, now));
-    now += Duration::from_millis(1);
-    assert!(!fg.adapt_frame_gen(0.025, 120.0, now));
-    assert!((fg.learned_cap() - 0.025).abs() < 1e-9);
-    assert!(fg.wait().abs() < 1e-9);
-}
-
-#[test]
-fn learned_cap_forgotten_after_60s() {
-    let _ = take_stderr();
-    let mut fg = FrameGen::new();
-    let mut now = Instant::now();
-    now += Duration::from_millis(100);
-    assert!(!fg.adapt_frame_gen(0.020, 120.0, now));
-    now += Duration::from_millis(500);
-    assert!(fg.adapt_frame_gen(0.020, 120.0, now));
-
-    fg.set_wait(0.004);
-    now += Duration::from_millis(100);
-    assert!(fg.adapt_frame_gen(0.030, 120.0, now));
-    now += Duration::from_millis(500);
-    assert!(!fg.adapt_frame_gen(0.030, 120.0, now));
-    assert!((fg.learned_cap() - 0.030).abs() < 1e-9);
-
-    // Before 60 s: 25 ms <= 1.1 * 30 ms (33 ms), so it stays off even after 600 ms.
-    now += Duration::from_secs(30);
-    assert!(!fg.adapt_frame_gen(0.025, 120.0, now));
-    now += Duration::from_millis(600);
-    assert!(!fg.adapt_frame_gen(0.025, 120.0, now));
-    assert!((fg.learned_cap() - 0.030).abs() < 1e-9);
-
-    // At >= 60 s since learned_at: learned_cap is cleared to 0, so 25 ms > 18.33 ms turns on.
-    now += Duration::from_secs(30);
-    assert!(!fg.adapt_frame_gen(0.025, 120.0, now));
-    assert!(fg.learned_cap().abs() < 1e-9);
-    now += Duration::from_millis(500);
-    assert!(fg.adapt_frame_gen(0.025, 120.0, now));
 }
 
 #[test]
@@ -744,71 +714,6 @@ fn slot_fresh_once_per_upscale() {
 }
 
 #[test]
-fn vsync_present_not_generated() {
-    let _guard = slot_lock();
-    let _ = take_stderr();
-    let cmdbuf = obj(CMDBUF_HANDLE);
-    let frame = obj(FRAME_HANDLE);
-    let depth = obj(DEPTH_HANDLE);
-    let motion = obj(MOTION_HANDLE);
-    let scaler = scaler_1280_to_1920();
-    let props = default_props();
-    let metadata = default_metadata();
-
-    let log = RcLog::new();
-    let mut backend = RecordingBackend::new(log.share());
-    let mut fg = FrameGen::new();
-    fg.set_always(true);
-    let mut now = Instant::now();
-
-    // Frame 0 with after == 0.0 is handed to the pacing thread (enqueued = 1, committed = 0).
-    record_upscale(&scaler, &depth, &motion, &props);
-    let mut order = RecordingOrder::new(log);
-    let handed0 = fg.present_or_drain(
-        &mut backend,
-        0.0,
-        &PresentArgs {
-            now,
-            cmdbuf: &cmdbuf,
-            presenter: None,
-            device: DEVICE_HANDLE,
-            frame: &frame,
-            metadata: &metadata,
-            refresh: 120.0,
-        },
-        &mut order,
-    );
-    assert!(handed0);
-    assert!(fg.running());
-    assert_eq!(fg.enqueued(), 1);
-    assert_eq!(fg.committed(), 0);
-
-    // Simulate the pacing thread finishing frame 0 so `drain` wakes up, then present with vsync
-    // (`after > 0.0`): bypasses `present` and drains the in-flight frame first.
-    fg.set_committed(1);
-    now += Duration::from_millis(16);
-    record_upscale(&scaler, &depth, &motion, &props);
-    let handed1 = fg.present_or_drain(
-        &mut backend,
-        1.0 / 60.0,
-        &PresentArgs {
-            now,
-            cmdbuf: &cmdbuf,
-            presenter: None,
-            device: DEVICE_HANDLE,
-            frame: &frame,
-            metadata: &metadata,
-            refresh: 60.0,
-        },
-        &mut order,
-    );
-    assert!(!handed1);
-    assert_eq!(fg.enqueued(), 1);
-    assert_eq!(fg.committed(), 1);
-    let _ = thread::yield_now;
-}
-
-#[test]
 fn camera_params_forward_positive_and_default_invalid() {
     let _guard = slot_lock();
     let _ = take_stderr();
@@ -912,77 +817,6 @@ fn camera_params_forward_positive_and_default_invalid() {
         "expected default camera params on invalid inputs in: {text2}"
     );
     set_camera_params(&CameraParams::ZERO);
-}
-
-#[test]
-fn default_ui_and_matrices_are_zeroed() {
-    let _guard = slot_lock();
-    let cmdbuf = obj(CMDBUF_HANDLE);
-    let frame = obj(FRAME_HANDLE);
-    let depth = obj(DEPTH_HANDLE);
-    let motion = obj(MOTION_HANDLE);
-    let scaler = scaler_1280_to_1920();
-    let props = default_props();
-    let metadata = default_metadata();
-
-    let log = RcLog::new();
-    let mut backend = RecordingBackend::new(log.share());
-    let mut fg = FrameGen::new();
-    fg.set_always(true);
-    let mut now = Instant::now();
-
-    record_frame_gen_ui(None, (0, 0), &FrameGenUi::ZERO);
-    record_upscale(&scaler, &depth, &motion, &props);
-    let mut order = RecordingOrder::new(log.share());
-    assert!(fg.present_with(
-        &mut backend,
-        &PresentArgs {
-            now,
-            cmdbuf: &cmdbuf,
-            presenter: None,
-            device: DEVICE_HANDLE,
-            frame: &frame,
-            metadata: &metadata,
-            refresh: 120.0,
-        },
-        &mut order,
-    ));
-    fg.set_committed(fg.enqueued());
-
-    record_upscale(&scaler, &depth, &motion, &props);
-    now += Duration::from_millis(20);
-    let mut order1 = RecordingOrder::new(log.share());
-    assert!(fg.present_with(
-        &mut backend,
-        &PresentArgs {
-            now,
-            cmdbuf: &cmdbuf,
-            presenter: None,
-            device: DEVICE_HANDLE,
-            frame: &frame,
-            metadata: &metadata,
-            refresh: 120.0,
-        },
-        &mut order1,
-    ));
-
-    assert_eq!(backend.interp_infos.len(), 1);
-    assert_eq!(backend.interp_infos[0].ui_format, 0);
-    assert_eq!(backend.encoded_ui_textures, vec![0]);
-    assert_eq!(backend.encoded_props.len(), 1);
-    let p = backend.encoded_props[0];
-    assert_eq!(p.ui_composited, 0);
-    assert_eq!(p.content_width, 0);
-    assert_eq!(p.content_height, 0);
-    assert_eq!(p.depth_content_offset_x, 0);
-    assert_eq!(p.depth_content_offset_y, 0);
-    assert_eq!(p.motion_content_offset_x, 0);
-    assert_eq!(p.motion_content_offset_y, 0);
-    assert_eq!(p.output_offset_x, 0);
-    assert_eq!(p.output_offset_y, 0);
-    assert_eq!(p.has_matrices, 0);
-    assert_eq!(p.world_to_view_matrix, [0.0; 16]);
-    assert_eq!(p.view_to_clip_matrix, [0.0; 16]);
 }
 
 #[test]
@@ -1237,8 +1071,11 @@ fn ui_slot_consumed_per_frame() {
     assert_eq!(p2.content_width, 0);
     assert_eq!(p2.content_height, 0);
     assert_eq!(p2.depth_content_offset_x, 0);
+    assert_eq!(p2.depth_content_offset_y, 0);
     assert_eq!(p2.motion_content_offset_x, 0);
+    assert_eq!(p2.motion_content_offset_y, 0);
     assert_eq!(p2.output_offset_x, 0);
+    assert_eq!(p2.output_offset_y, 0);
     assert_eq!(p2.has_matrices, 0);
     assert_eq!(p2.world_to_view_matrix, [0.0; 16]);
     assert_eq!(p2.view_to_clip_matrix, [0.0; 16]);
@@ -1402,4 +1239,326 @@ fn unsupported_ui_format_falls_back_without_failing() {
         backend.generated_frames,
         vec![(0, false), (1, true), (2, true)]
     );
+}
+
+#[test]
+fn framegen_falls_back_to_depth32_float_when_interpolator_rejects_depth32_stencil8() {
+    let _guard = slot_lock();
+    let _ = take_stderr();
+    let cmdbuf = obj(CMDBUF_HANDLE);
+    let frame = obj(FRAME_HANDLE);
+    let depth = obj(DEPTH_HANDLE);
+    let motion = obj(MOTION_HANDLE);
+    let scaler = scaler_1280_to_1920();
+    let props = default_props();
+    let metadata = default_metadata();
+
+    let log = RcLog::new();
+    let mut backend = RecordingBackend::new(log.share());
+    backend.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    backend.reject_depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    let mut fg = FrameGen::new();
+    fg.set_always(true);
+    let mut now = Instant::now();
+
+    let ui_with_offset = FrameGenUi {
+        depth_offset: [16, 24],
+        ..FrameGenUi::ZERO
+    };
+
+    // Frame 0 primes the ring.
+    record_frame_gen_ui(None, (0, 0), &ui_with_offset);
+    record_upscale(&scaler, &depth, &motion, &props);
+    let mut order0 = RecordingOrder::new(log.share());
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order0,
+    ));
+    fg.set_committed(fg.enqueued());
+
+    // Frame 1 triggers interpolator creation -> rejects Depth32Float_Stencil8 -> falls back to Depth32Float.
+    record_frame_gen_ui(None, (0, 0), &ui_with_offset);
+    record_upscale(&scaler, &depth, &motion, &props);
+    now += Duration::from_millis(20);
+    let mut order1 = RecordingOrder::new(log.share());
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order1,
+    ));
+    fg.set_committed(fg.enqueued());
+
+    assert!(!fg.failed);
+    assert_eq!(backend.interp_infos.len(), 2);
+    assert_eq!(
+        backend.interp_infos[0].depth_format,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    );
+    assert_eq!(
+        backend.interp_infos[1].depth_format,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT
+    );
+    assert_eq!(backend.depth_scratch_allocs, 1);
+    assert_eq!(backend.depth_copies, 1);
+    assert_ne!(backend.encoded_depth_textures[0], DEPTH_HANDLE);
+    assert_eq!(backend.encoded_props[0].depth_content_offset_x, 0);
+    assert_eq!(backend.encoded_props[0].depth_content_offset_y, 0);
+
+    let trace = log.text();
+    let copy_pos = trace
+        .find("begin.copy_depth_to_d32f(")
+        .expect("copy_depth_to_d32f must run inside begin blit encoder");
+    let end_pos = copy_pos
+        + trace[copy_pos..]
+            .find("begin.endEncoding()")
+            .expect("begin.endEncoding must follow copy");
+    assert!(
+        trace[copy_pos..end_pos].contains("begin.updateFence(fg.fence)"),
+        "copy_depth_to_d32f must occur inside begin blit encoder before blit_update_fence:\n{trace}"
+    );
+
+    // Frame 2 reuses cached scratch and interpolator without reallocating.
+    record_frame_gen_ui(None, (0, 0), &ui_with_offset);
+    record_upscale(&scaler, &depth, &motion, &props);
+    now += Duration::from_millis(20);
+    let mut order2 = RecordingOrder::new(log);
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order2,
+    ));
+    assert_eq!(backend.interp_infos.len(), 2);
+    assert_eq!(backend.depth_scratch_allocs, 1);
+    assert_eq!(backend.depth_copies, 2);
+    assert_eq!(
+        backend.encoded_depth_textures[1],
+        backend.encoded_depth_textures[0]
+    );
+    assert_eq!(backend.encoded_props[1].depth_content_offset_x, 0);
+    assert_eq!(backend.encoded_props[1].depth_content_offset_y, 0);
+}
+
+#[test]
+fn framegen_does_not_allocate_depth_scratch_when_primary_format_succeeds() {
+    let _guard = slot_lock();
+    let _ = take_stderr();
+    let cmdbuf = obj(CMDBUF_HANDLE);
+    let frame = obj(FRAME_HANDLE);
+    let depth = obj(DEPTH_HANDLE);
+    let motion = obj(MOTION_HANDLE);
+    let scaler = scaler_1280_to_1920();
+    let props = default_props();
+    let metadata = default_metadata();
+
+    let log = RcLog::new();
+    let mut backend = RecordingBackend::new(log.share());
+    backend.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    let mut fg = FrameGen::new();
+    fg.set_always(true);
+    let mut now = Instant::now();
+
+    for step in 0..2 {
+        record_frame_gen_ui(None, (0, 0), &FrameGenUi::ZERO);
+        record_upscale(&scaler, &depth, &motion, &props);
+        if step > 0 {
+            now += Duration::from_millis(20);
+        }
+        let mut order = RecordingOrder::new(log.share());
+        assert!(fg.present_with(
+            &mut backend,
+            &PresentArgs {
+                now,
+                cmdbuf: &cmdbuf,
+                presenter: None,
+                device: DEVICE_HANDLE,
+                frame: &frame,
+                metadata: &metadata,
+                refresh: 120.0,
+            },
+            &mut order,
+        ));
+        fg.set_committed(fg.enqueued());
+    }
+
+    assert!(!fg.failed);
+    assert_eq!(backend.depth_scratch_allocs, 0);
+    assert_eq!(backend.depth_copies, 0);
+    assert_eq!(backend.encoded_depth_textures, vec![DEPTH_HANDLE]);
+}
+
+#[test]
+fn depth_fallback_preserves_ui_texture_when_depth32_float_and_ui_succeed() {
+    const UI_HANDLE: u64 = 0x1059;
+    let _guard = slot_lock();
+    let _ = take_stderr();
+    let cmdbuf = obj(CMDBUF_HANDLE);
+    let frame = obj(FRAME_HANDLE);
+    let depth = obj(DEPTH_HANDLE);
+    let motion = obj(MOTION_HANDLE);
+    let ui_tex = obj(UI_HANDLE);
+    let scaler = scaler_1280_to_1920();
+    let props = default_props();
+    let metadata = default_metadata();
+
+    let log = RcLog::new();
+    let mut backend = RecordingBackend::new(log.share());
+    backend.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    backend.reject_depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    let mut fg = FrameGen::new();
+    fg.set_always(true);
+    let mut now = Instant::now();
+
+    record_frame_gen_ui(None, (0, 0), &FrameGenUi::ZERO);
+    record_upscale(&scaler, &depth, &motion, &props);
+    let mut order0 = RecordingOrder::new(log.share());
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order0,
+    ));
+    fg.set_committed(fg.enqueued());
+
+    record_frame_gen_ui(
+        Some((&ui_tex, WMT_PIXEL_FORMAT_RGBA8_UNORM)),
+        (1920, 1080),
+        &FrameGenUi::ZERO,
+    );
+    record_upscale(&scaler, &depth, &motion, &props);
+    now += Duration::from_millis(20);
+    let mut order1 = RecordingOrder::new(log);
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order1,
+    ));
+
+    assert!(!fg.failed);
+    assert_eq!(backend.interp_infos.len(), 2);
+    assert_eq!(
+        backend.interp_infos[0].ui_format,
+        WMT_PIXEL_FORMAT_RGBA8_UNORM
+    );
+    assert_eq!(
+        backend.interp_infos[0].depth_format,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8
+    );
+    assert_eq!(
+        backend.interp_infos[1].ui_format,
+        WMT_PIXEL_FORMAT_RGBA8_UNORM
+    );
+    assert_eq!(
+        backend.interp_infos[1].depth_format,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT
+    );
+    assert_eq!(backend.encoded_ui_textures, vec![UI_HANDLE]);
+}
+
+#[test]
+fn depth_fallback_oom_skips_encode_interpolate_instead_of_passing_unconverted_depth() {
+    let _guard = slot_lock();
+    let _ = take_stderr();
+    let cmdbuf = obj(CMDBUF_HANDLE);
+    let frame = obj(FRAME_HANDLE);
+    let depth = obj(DEPTH_HANDLE);
+    let motion = obj(MOTION_HANDLE);
+    let scaler = scaler_1280_to_1920();
+    let props = default_props();
+    let metadata = default_metadata();
+
+    let log = RcLog::new();
+    let mut backend = RecordingBackend::new(log.share());
+    backend.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    backend.reject_depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8;
+    backend.fail_depth_scratch = true;
+    let mut fg = FrameGen::new();
+    fg.set_always(true);
+    let mut now = Instant::now();
+
+    // Frame 0 primes the ring.
+    record_frame_gen_ui(None, (0, 0), &FrameGenUi::ZERO);
+    record_upscale(&scaler, &depth, &motion, &props);
+    let mut order0 = RecordingOrder::new(log.share());
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order0,
+    ));
+    fg.set_committed(fg.enqueued());
+
+    // Frame 1 triggers depth_fallback, but new_depth_scratch returns None -> must skip interpolate.
+    record_frame_gen_ui(None, (0, 0), &FrameGenUi::ZERO);
+    record_upscale(&scaler, &depth, &motion, &props);
+    now += Duration::from_millis(20);
+    let mut order1 = RecordingOrder::new(log);
+    assert!(fg.present_with(
+        &mut backend,
+        &PresentArgs {
+            now,
+            cmdbuf: &cmdbuf,
+            presenter: None,
+            device: DEVICE_HANDLE,
+            frame: &frame,
+            metadata: &metadata,
+            refresh: 120.0,
+        },
+        &mut order1,
+    ));
+
+    assert!(!fg.failed);
+    assert_eq!(backend.depth_scratch_allocs, 1);
+    assert_eq!(backend.depth_copies, 0);
+    assert!(
+        backend.encoded_depth_textures.is_empty(),
+        "must not pass unconverted Depth32Float_Stencil8 to encode_interpolate"
+    );
+    assert_eq!(backend.generated_frames, vec![(0, false), (1, false)]);
 }

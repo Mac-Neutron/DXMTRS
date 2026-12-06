@@ -72,10 +72,12 @@ const VISIBILITY_PIXEL: u32 = 5;
 ///
 /// `arg_index` is its root argument field; `offset` where its descriptor sits
 /// ([`ROOT_DESCRIPTOR`], [`ROOT_CONSTANTS`], else a table's descriptor offset).
+/// `mip_lod_bias` holds the static sampler's compile-time `MipLODBias` (`0.0` otherwise).
 pub struct Bound<'s, T> {
     pub info: &'s T,
     pub arg_index: u32,
     pub offset: u32,
+    pub mip_lod_bias: f32,
 }
 
 /// A shader's bindings through a root signature (`RootSignatureBindingMap`).
@@ -156,6 +158,7 @@ impl<'cx> BindingMap<'cx> for RootSignatureBindings<'_> {
                 index,
                 s.info.range.lower_bound,
                 s.arg_index,
+                Some(s.mip_lod_bias),
             )));
         }
         if self.root_signature_argument_index == u32::MAX {
@@ -173,6 +176,7 @@ impl<'cx> BindingMap<'cx> for RootSignatureBindings<'_> {
             index,
             s.info.range.lower_bound,
             s.offset,
+            None,
         )))
     }
 
@@ -366,9 +370,9 @@ impl<'cx> BindingMap<'cx> for RootSignatureBindings<'_> {
         let idx = descriptor_index(air, index, uav.info.range.lower_bound, uav.offset);
         let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
         let field = b.gep(descriptor_ty, cast, &[idx, air.get_int(2)]);
-        Ok(Some(CounterDescriptor {
-            pointer: b.load(counter_ty, field),
-        }))
+        let pointer = b.aligned_load(counter_ty, field, 8);
+        b.mark_invariant_load(pointer);
+        Ok(Some(CounterDescriptor { pointer }))
     }
 
     fn atomic64_locks(
@@ -753,6 +757,7 @@ pub fn setup_binding_rootsig_with_extras<'s>(
                     info: sampler,
                     arg_index: i,
                     offset: ROOT_DESCRIPTOR,
+                    mip_lod_bias: state.mip_lod_bias,
                 },
             );
         }
@@ -867,6 +872,7 @@ fn bind_range<'s, T>(
                     info,
                     arg_index,
                     offset,
+                    mip_lod_bias: 0.0,
                 },
             );
         }
@@ -932,7 +938,9 @@ fn buffer_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let field = |i: u32, ty: Ty| {
         let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
-        b.load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]))
+        let load = b.aligned_load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]), 8);
+        b.mark_invariant_load(load);
+        load
     };
     let pointer = field(0, handle_ty);
     (pointer, field(1, long))
@@ -975,6 +983,7 @@ fn sampler_descriptor<'cx>(
     index: Val<'cx>,
     range: u32,
     offset: u32,
+    static_bias: Option<f32>,
 ) -> SamplerDescriptor<'cx> {
     let b = air.builder();
     let tcx = b.cx().tcx();
@@ -984,14 +993,20 @@ fn sampler_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let field = |i: u32, ty: Ty| {
         let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
-        b.load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]))
+        let load = b.aligned_load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]), 8);
+        b.mark_invariant_load(load);
+        load
     };
     let sampler = field(0, sampler_ty);
     let cube_sampler = field(1, sampler_ty);
+    let metadata = static_bias.map_or_else(
+        || field(2, long),
+        |bias| b.cx().const_int(long, u64::from(bias.to_bits()), false),
+    );
     SamplerDescriptor {
         sampler,
         cube_sampler,
-        metadata: field(2, long),
+        metadata,
     }
 }
 
@@ -1014,8 +1029,10 @@ fn texture_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
     let field = b.gep(descriptor_ty, cast, &[idx, air.get_int(handle_field)]);
-    let handle = b.load(handle_ty, b.pointer_cast(field, tcx.ptr(handle_ty, 2)));
+    let handle = b.aligned_load(handle_ty, b.pointer_cast(field, tcx.ptr(handle_ty, 2)), 8);
+    b.mark_invariant_load(handle);
     let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
-    let metadata = b.load(long, b.gep(descriptor_ty, cast, &[idx, air.get_int(1)]));
+    let metadata = b.aligned_load(long, b.gep(descriptor_ty, cast, &[idx, air.get_int(1)]), 8);
+    b.mark_invariant_load(metadata);
     (handle, metadata)
 }

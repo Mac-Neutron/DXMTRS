@@ -197,7 +197,7 @@ pub fn convert_hull<'cx>(
 
     let max_workload_count =
         estimators::max_potential_workload_count(factor_int, decls.tessellation_domain);
-    desc.use_max_mesh_work_group_size(max_workload_count);
+    desc.use_max_mesh_work_group_size(max_workload_count.wrapping_mul(patch_per_group));
 
     let payload_ty = hs.payload_type(tcx, &types, max_workload_count, patch_per_group);
     let payload_size = alloc_size(m, payload_ty)?;
@@ -252,7 +252,7 @@ pub fn convert_hull<'cx>(
     let vertex_stage_end = block(c"vertex_end")?;
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
-    let air = AirBuilder::new(&b, m, &types, shader_flags);
+    let air = AirBuilder::new(&b, m, &types, shader_flags).with_fragment(false);
     let param = |index| {
         function
             .param(tcx, index)
@@ -876,7 +876,7 @@ pub fn convert_domain<'cx>(
     let real_return = block(c"real_return")?;
     let b = Builder::new(cx);
     b.position_at_end(entry_bb);
-    let air = AirBuilder::new(&b, m, &types, shader_flags);
+    let air = AirBuilder::new(&b, m, &types, shader_flags).with_fragment(false);
     let param = |index| {
         function
             .param(tcx, index)
@@ -1231,7 +1231,7 @@ impl HullTypes {
                     types.int,
                     tcx.array(types.int, workload_words),
                 ],
-                false,
+                true,
             )),
         )
     }

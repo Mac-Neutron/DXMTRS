@@ -8,8 +8,12 @@ use core::{
     ptr,
     sync::atomic::{AtomicBool, Ordering},
 };
+use std::sync::Arc;
 
-use dxmt_core::topology;
+use dxmt_core::{
+    settings::{Flags, settings},
+    topology,
+};
 use winemetal_sys::{
     Obj,
     sm50::{
@@ -20,9 +24,11 @@ use winemetal_sys::{
 use winemetal_wire::{
     MemPtr, SM50_BINDING_INDEX_DRAW_ARGUMENTS, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
     SM50_BINDING_INDEX_STATIC_SAMPLERS, SM50_BINDING_INDEX_VERTEX_BUFFER,
-    WMT_COMPUTE_COMMAND_DISPATCH, WMT_COMPUTE_COMMAND_NOP, WMT_COMPUTE_COMMAND_SET_BUFFER,
-    WMT_COMPUTE_COMMAND_SET_PSO, WMT_INDEX_TYPE_U_INT32, WMT_LOAD_ACTION_DONT_CARE,
-    WMT_LOAD_ACTION_LOAD, WMT_RENDER_COMMAND_DRAW, WMT_RENDER_COMMAND_DRAW_INDEXED,
+    WMT_COMPUTE_COMMAND_DISPATCH, WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT,
+    WMT_COMPUTE_COMMAND_DISPATCH_THREADS, WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
+    WMT_COMPUTE_COMMAND_NOP, WMT_COMPUTE_COMMAND_SET_BUFFER, WMT_COMPUTE_COMMAND_SET_PSO,
+    WMT_INDEX_TYPE_U_INT32, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
+    WMT_RENDER_COMMAND_DRAW, WMT_RENDER_COMMAND_DRAW_INDEXED,
     WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW, WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW_INDEXED,
     WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW,
     WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW_INDEXED, WMT_RENDER_COMMAND_NOP,
@@ -54,9 +60,10 @@ use crate::{
 
 const MAX_SCISSOR_DIM: u64 = 16384;
 
-fn match_and_mark_discarded(
+/// Returns true when every slice of `att` at `(mip_offset, slice_offset, plane)` is discarded.
+#[must_use]
+pub fn discard_covers_attachment(
     discarded: &[DiscardedSubresource],
-    consumed: &mut [bool],
     att: &TextureViewRef,
     mip_offset: u16,
     slice_offset: u16,
@@ -69,67 +76,68 @@ fn match_and_mark_discarded(
         .first_slice()
         .saturating_add(u32::from(slice_offset));
     let array_size = att.key.array_size().max(1);
-    if array_size > 1 {
-        let slice_end = slice.saturating_add(array_size);
-        let covered = (0..array_size).all(|off| {
-            let target = slice.saturating_add(off);
-            discarded.iter().any(|entry| {
-                entry.tex_ptr == tex_ptr
-                    && (entry.all
-                        || (entry.mip == mip && entry.slice == target && entry.plane == plane))
-            })
-        });
-        if !covered {
-            return false;
-        }
-        for (idx, entry) in discarded.iter().enumerate() {
-            if entry.tex_ptr == tex_ptr
+    (0..array_size).all(|off| {
+        let target = slice.saturating_add(off);
+        discarded.iter().any(|entry| {
+            entry.tex_ptr == tex_ptr
                 && (entry.all
-                    || (entry.mip == mip
-                        && entry.slice >= slice
-                        && entry.slice < slice_end
-                        && entry.plane == plane))
-            {
-                consumed[idx] = true;
-            }
-        }
-        return true;
-    }
-    let mut matched = false;
-    for (idx, entry) in discarded.iter().enumerate() {
-        if entry.tex_ptr == tex_ptr
-            && (entry.all || (entry.mip == mip && entry.slice == slice && entry.plane == plane))
-        {
-            consumed[idx] = true;
-            matched = true;
-        }
-    }
-    matched
+                    || (entry.mip == mip && entry.slice == target && entry.plane == plane))
+        })
+    })
 }
 
-fn apply_discarded_resources(list: &mut List, alloc: &mut Allocator, pass: &mut RenderEncoderData) {
-    if !alloc.discard_purges.is_empty() {
-        list.discarded_resources
-            .retain(|entry| !alloc.discard_purges.contains(&entry.tex_ptr));
-        alloc.discard_purges.clear();
+fn match_and_mark_discarded(
+    discarded: &[DiscardedSubresource],
+    consumed: &mut [bool],
+    att: &TextureViewRef,
+    mip_offset: u16,
+    slice_offset: u16,
+    plane: u32,
+) -> bool {
+    if !discard_covers_attachment(discarded, att, mip_offset, slice_offset, plane) {
+        return false;
     }
-    if list.discarded_resources.is_empty() {
-        alloc.discard_tracking = false;
+    let tex_ptr = att.descriptor_ptr();
+    let mip = att.key.first_mip().saturating_add(u32::from(mip_offset));
+    let slice = att
+        .key
+        .first_slice()
+        .saturating_add(u32::from(slice_offset));
+    let slice_end = slice.saturating_add(att.key.array_size().max(1));
+    for (idx, entry) in discarded.iter().enumerate() {
+        if entry.tex_ptr == tex_ptr
+            && (entry.all
+                || (entry.mip == mip
+                    && entry.slice >= slice
+                    && entry.slice < slice_end
+                    && entry.plane == plane))
+        {
+            consumed[idx] = true;
+        }
+    }
+    true
+}
+
+fn purge_uav_discarded_resources(list: &mut List, alloc: &mut Allocator) {
+    list.discarded_resources.retain(|d| !d.allow_uav);
+    alloc.discard_tracking = !list.discarded_resources.is_empty();
+    alloc.discard_purges.clear();
+}
+
+/// Applies `discarded` entries to `pass`'s `LOAD` attachments, consuming matched entries.
+pub fn apply_discarded_to_render_slots(
+    discarded: &mut Vec<DiscardedSubresource>,
+    pass: &mut RenderEncoderData,
+) {
+    if discarded.is_empty() {
         return;
     }
 
-    let mut consumed = vec![false; list.discarded_resources.len()];
+    let mut consumed = vec![false; discarded.len()];
     for color in &mut pass.colors {
         if color.load_action == WMT_LOAD_ACTION_LOAD
             && let Some(att) = color.attachment.as_ref()
-            && match_and_mark_discarded(
-                &list.discarded_resources,
-                &mut consumed,
-                att,
-                color.level,
-                color.slice,
-                0,
-            )
+            && match_and_mark_discarded(discarded, &mut consumed, att, color.level, color.slice, 0)
         {
             color.load_action = WMT_LOAD_ACTION_DONT_CARE;
         }
@@ -137,7 +145,7 @@ fn apply_discarded_resources(list: &mut List, alloc: &mut Allocator, pass: &mut 
     if pass.depth.load_action == WMT_LOAD_ACTION_LOAD
         && let Some(att) = pass.depth.attachment.as_ref()
         && match_and_mark_discarded(
-            &list.discarded_resources,
+            discarded,
             &mut consumed,
             att,
             pass.depth.level,
@@ -151,7 +159,7 @@ fn apply_discarded_resources(list: &mut List, alloc: &mut Allocator, pass: &mut 
     if pass.stencil.load_action == WMT_LOAD_ACTION_LOAD
         && let Some(att) = pass.stencil.attachment.as_ref()
         && match_and_mark_discarded(
-            &list.discarded_resources,
+            discarded,
             &mut consumed,
             att,
             pass.stencil.level,
@@ -163,11 +171,20 @@ fn apply_discarded_resources(list: &mut List, alloc: &mut Allocator, pass: &mut 
     }
 
     let mut idx = 0_usize;
-    list.discarded_resources.retain(|_| {
+    discarded.retain(|_| {
         let keep = !consumed[idx];
         idx += 1;
         keep
     });
+}
+
+fn apply_discarded_resources(list: &mut List, alloc: &mut Allocator, pass: &mut RenderEncoderData) {
+    if !alloc.discard_purges.is_empty() {
+        list.discarded_resources
+            .retain(|entry| !alloc.discard_purges.contains(&entry.tex_ptr));
+        alloc.discard_purges.clear();
+    }
+    apply_discarded_to_render_slots(&mut list.discarded_resources, pass);
     alloc.discard_tracking = !list.discarded_resources.is_empty();
 }
 
@@ -270,12 +287,24 @@ pub fn encode_compute_cmd<T>(alloc: &mut Allocator, cmd: T) -> *mut T {
     let base_ptr = ptr.cast::<WmtcmdBase>();
     // SAFETY: `T` is a `WmtcmdCompute*` struct with `WmtcmdBase` at offset 0.
     unsafe { (*base_ptr).next = MemPtr::NULL };
+    // SAFETY: `T` is a `WmtcmdCompute*` struct with `WmtcmdBase` at offset 0.
+    let cmd_type = unsafe { (*base_ptr).r#type };
     // SAFETY: `alloc.encoder_current` is a live `ComputeEncoderData`.
     let compute = unsafe { &mut *alloc.encoder_current.cast::<ComputeEncoderData>() };
     // SAFETY: `compute.cmd_tail` points to the last command in `compute`'s chain.
     unsafe { (*compute.cmd_tail).next = MemPtr::from_ptr(base_ptr.cast::<u8>()) };
     compute.cmd_tail = base_ptr;
     compute.base.barriers_last = alloc.barriers;
+    if matches!(
+        cmd_type,
+        WMT_COMPUTE_COMMAND_DISPATCH
+            | WMT_COMPUTE_COMMAND_DISPATCH_THREADS
+            | WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT
+            | WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER
+    ) {
+        compute.emitted_barrier_scopes = 0;
+        compute.last_barrier_cmd = ptr::null_mut();
+    }
     ptr
 }
 
@@ -432,12 +461,28 @@ pub fn populate_vertex_buffer_table(
     (offset, stride_u32)
 }
 
+fn bind_render_fragment_heap_buffer(alloc: &mut Allocator, index: u8, offset: u64) {
+    let buffer = alloc.gpu_heap_buffer.as_ref().map_or(0, Obj::handle);
+    encode_render_cmd(
+        alloc,
+        WmtcmdRenderSetbuffer {
+            r#type: WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER,
+            reserved: [0; 3],
+            next: MemPtr::NULL,
+            buffer,
+            offset,
+            index,
+        },
+    );
+}
+
 fn bind_render_heap_buffer(
     alloc: &mut Allocator,
     geometry: bool,
     index: u8,
     offset: u64,
     vertex_input: bool,
+    fragment: bool,
 ) {
     let buffer = alloc.gpu_heap_buffer.as_ref().map_or(0, Obj::handle);
     let first_stage = if geometry {
@@ -472,17 +517,19 @@ fn bind_render_heap_buffer(
             },
         );
     }
-    encode_render_cmd(
-        alloc,
-        WmtcmdRenderSetbuffer {
-            r#type: WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER,
-            reserved: [0; 3],
-            next: MemPtr::NULL,
-            buffer,
-            offset,
-            index,
-        },
-    );
+    if fragment {
+        encode_render_cmd(
+            alloc,
+            WmtcmdRenderSetbuffer {
+                r#type: WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+                buffer,
+                offset,
+                index,
+            },
+        );
+    }
 }
 
 /// Core `PreDraw` implementation (`d3d12_command_list.cpp:410`).
@@ -553,12 +600,26 @@ pub fn pre_draw_with_options(
             cmd_tail: ptr::null_mut(),
             dsv_planar_flags: list.render_pass.dsv_planar_flags,
             dsv_readonly_flags: list.render_pass.dsv_readonly_flags,
+            dsv_explicit_discard: 0,
             render_target_count: list.render_pass.render_target_count,
             use_visibility_result: false,
+            visibility_active: false,
             visibility_buffer: 0,
+            visibility_buffer_key: ptr::null(),
             use_tessellation: false,
             use_geometry: false,
+            has_non_adaptable_pso: false,
+            has_ps: false,
+            simultaneous_color_mask: list.render_pass.simultaneous_color_mask,
+            simultaneous_dsv: list.render_pass.simultaneous_dsv,
             uav_writes: false,
+            depth_read: false,
+            depth_written: false,
+            stencil_read: false,
+            stencil_written: false,
+            suspending_or_resuming: list.render_pass.suspending_or_resuming,
+            dsv_read: list.render_pass.dsv_read,
+            pso_sets: Vec::new(),
             pre_head: WmtcmdComputeNop {
                 r#type: WMT_COMPUTE_COMMAND_NOP,
                 reserved: [0; 3],
@@ -612,13 +673,13 @@ pub fn pre_draw_with_options(
         list.bound_geometry = false;
         list.bound_tessellation = false;
 
-        if !alloc.encoder_last.is_null() && !alloc.clears_from.is_null() {
+        if !alloc.encoder_last.is_null() {
             let folded = alloc.fold_clears(render);
             if folded > 0 {
                 crate::count!("#clears folded", u64::from(folded));
             }
         }
-        if render.base.write_count == 0 {
+        if render.base.write_count == 0 && render.dsv_planar_flags == 0 {
             let forced = if list.pso_graphics.is_null() {
                 1
             } else {
@@ -638,6 +699,8 @@ pub fn pre_draw_with_options(
                 | DirtyFlags::PSO
                 | DirtyFlags::RASTERIZER,
         );
+        list.dirty_state
+            .remove(DirtyFlags::FRAGMENT_ROOT_ARGS | DirtyFlags::FRAGMENT_STATIC_SAMPLERS);
         if list.active_visibility_offset != u64::MAX {
             list.dirty_state.insert(DirtyFlags::VISIBILITY_BUFFER);
         }
@@ -651,18 +714,19 @@ pub fn pre_draw_with_options(
             && render.visibility_buffer == 0
         {
             render.visibility_buffer = list.render_pass_visibility_buffer;
-            render.use_visibility_result = true;
-            alloc_writes(
-                alloc,
-                ptr::with_exposed_provenance(
-                    usize::try_from(render.visibility_buffer).unwrap_or(0),
-                ),
+            let vis_key = ptr::with_exposed_provenance(
+                usize::try_from(render.visibility_buffer).unwrap_or(0),
             );
+            render.visibility_buffer_key = vis_key;
+            render.use_visibility_result = true;
+            alloc_writes(alloc, vis_key);
         }
         if render.visibility_buffer != 0 {
             let (mode, offset) = if list.active_visibility_offset == u64::MAX {
+                render.visibility_active = false;
                 (WMT_VISIBILITY_RESULT_MODE_DISABLED, 0)
             } else {
+                render.visibility_active = true;
                 let is_boolean = (list.active_visibility_offset & 1) != 0;
                 let mode = if is_boolean {
                     WMT_VISIBILITY_RESULT_MODE_BOOLEAN
@@ -719,12 +783,34 @@ pub fn pre_draw_with_options(
     } else {
         pso_gfx.pso.as_ref().map_or(0, Obj::handle)
     };
+    // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
+    let dsv_write_ptr = unsafe {
+        let render = &mut *alloc.encoder_current.cast::<RenderEncoderData>();
+        render.has_ps |= pso_gfx.has_ps;
+        render.depth_read |= pso_gfx.depth_reads;
+        render.depth_written |= pso_gfx.depth_writes;
+        render.stencil_read |= pso_gfx.stencil_reads;
+        render.stencil_written |= pso_gfx.stencil_writes;
+        let writes_active_plane = (pso_gfx.depth_writes && (render.dsv_readonly_flags & 1) == 0)
+            || (pso_gfx.stencil_writes && (render.dsv_readonly_flags & 2) == 0);
+        if writes_active_plane {
+            render
+                .depth
+                .attachment
+                .as_ref()
+                .or(render.stencil.attachment.as_ref())
+                .map(TextureViewRef::descriptor_ptr)
+        } else {
+            None
+        }
+    };
+    if let Some(dsv_ptr) = dsv_write_ptr {
+        alloc.writes(dsv_ptr);
+    }
     if pso_gfx.writes_uav {
         // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
         unsafe { (*alloc.encoder_current.cast::<RenderEncoderData>()).uav_writes = true };
-        list.discarded_resources.clear();
-        alloc.discard_tracking = false;
-        alloc.discard_purges.clear();
+        purge_uav_discarded_resources(list, alloc);
     }
     if geometry != list.bound_geometry || tessellation != list.bound_tessellation {
         list.bound_vb_slot_mask = u32::MAX;
@@ -739,7 +825,7 @@ pub fn pre_draw_with_options(
     }
 
     if list.dirty_state.contains(DirtyFlags::PSO) {
-        encode_render_cmd(
+        let cmd_ptr = encode_render_cmd(
             alloc,
             WmtcmdRenderSetpso {
                 r#type: WMT_RENDER_COMMAND_SET_PSO,
@@ -748,6 +834,22 @@ pub fn pre_draw_with_options(
                 pso: pso_handle,
             },
         );
+        if settings().enabled(Flags::MERGE_SUPERSET) {
+            // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
+            let render = unsafe { &mut *alloc.encoder_current.cast::<RenderEncoderData>() };
+            if geometry
+                || tessellation
+                || pso_handle == 0
+                || pso_gfx
+                    .icb_recipe
+                    .as_ref()
+                    .is_none_or(|r| r.dual_source_blending)
+            {
+                render.has_non_adaptable_pso = true;
+            } else if let Some(recipe) = pso_gfx.icb_recipe.as_ref() {
+                render.pso_sets.push((cmd_ptr, Arc::clone(recipe)));
+            }
+        }
         list.bound_pso = pso_handle;
         if mesh_pipeline {
             let buffer = alloc.gpu_heap_buffer.as_ref().map_or(0, Obj::handle);
@@ -835,6 +937,7 @@ pub fn pre_draw_with_options(
                 u8::try_from(SM50_BINDING_INDEX_VERTEX_BUFFER).unwrap_or(0),
                 offset as u64,
                 true,
+                false,
             );
         }
         list.bound_vb_slot_mask = slot_mask;
@@ -842,7 +945,9 @@ pub fn pre_draw_with_options(
     }
 
     if list.dirty_state.contains(DirtyFlags::ROOT_ARGS) && !skip_resource_binding {
-        if !list.root_sig_graphics.is_null() {
+        if list.root_sig_graphics.is_null() {
+            list.dirty_state.remove(DirtyFlags::FRAGMENT_ROOT_ARGS);
+        } else {
             // SAFETY: `list.root_sig_graphics` is a valid `RootSignature`.
             let rs = unsafe { &*list.root_sig_graphics };
             let offset = if let Some((cached_rs, cached_off)) = list.gpu_graphics_root_args_offset
@@ -860,16 +965,48 @@ pub fn pre_draw_with_options(
                 u8::try_from(SM50_BINDING_INDEX_ROOT_ARGUMENTS).unwrap_or(0),
                 offset,
                 false,
+                pso_gfx.has_ps,
             );
+            list.dirty_state
+                .set(DirtyFlags::FRAGMENT_ROOT_ARGS, !pso_gfx.has_ps);
         }
         list.dirty_state.remove(DirtyFlags::ROOT_ARGS);
-    }
-
-    if list.dirty_state.contains(DirtyFlags::STATIC_SAMPLERS) && !skip_resource_binding {
+    } else if pso_gfx.has_ps
+        && list.dirty_state.contains(DirtyFlags::FRAGMENT_ROOT_ARGS)
+        && !skip_resource_binding
+    {
         if !list.root_sig_graphics.is_null() {
             // SAFETY: `list.root_sig_graphics` is a valid `RootSignature`.
             let rs = unsafe { &*list.root_sig_graphics };
-            if !rs.encoded_static_samplers().is_empty() {
+            let offset = if let Some((cached_rs, cached_off)) = list.gpu_graphics_root_args_offset
+                && ptr::eq(cached_rs, rs)
+            {
+                cached_off
+            } else {
+                let off = encode_root_argument(alloc, rs, &list.root_args_graphics, 1) as u64;
+                list.gpu_graphics_root_args_offset = Some((ptr::from_ref(rs), off));
+                off
+            };
+            bind_render_fragment_heap_buffer(
+                alloc,
+                u8::try_from(SM50_BINDING_INDEX_ROOT_ARGUMENTS).unwrap_or(0),
+                offset,
+            );
+        }
+        list.dirty_state.remove(DirtyFlags::FRAGMENT_ROOT_ARGS);
+    }
+
+    if list.dirty_state.contains(DirtyFlags::STATIC_SAMPLERS) && !skip_resource_binding {
+        if list.root_sig_graphics.is_null() {
+            list.dirty_state
+                .remove(DirtyFlags::FRAGMENT_STATIC_SAMPLERS);
+        } else {
+            // SAFETY: `list.root_sig_graphics` is a valid `RootSignature`.
+            let rs = unsafe { &*list.root_sig_graphics };
+            if rs.encoded_static_samplers().is_empty() {
+                list.dirty_state
+                    .remove(DirtyFlags::FRAGMENT_STATIC_SAMPLERS);
+            } else {
                 let offset = encode_static_samplers_cached(list, alloc, rs);
                 bind_render_heap_buffer(
                     alloc,
@@ -877,10 +1014,33 @@ pub fn pre_draw_with_options(
                     u8::try_from(SM50_BINDING_INDEX_STATIC_SAMPLERS).unwrap_or(0),
                     offset as u64,
                     false,
+                    pso_gfx.has_ps,
                 );
+                list.dirty_state
+                    .set(DirtyFlags::FRAGMENT_STATIC_SAMPLERS, !pso_gfx.has_ps);
             }
         }
         list.dirty_state.remove(DirtyFlags::STATIC_SAMPLERS);
+    } else if pso_gfx.has_ps
+        && list
+            .dirty_state
+            .contains(DirtyFlags::FRAGMENT_STATIC_SAMPLERS)
+        && !skip_resource_binding
+    {
+        if !list.root_sig_graphics.is_null() {
+            // SAFETY: `list.root_sig_graphics` is a valid `RootSignature`.
+            let rs = unsafe { &*list.root_sig_graphics };
+            if !rs.encoded_static_samplers().is_empty() {
+                let offset = encode_static_samplers_cached(list, alloc, rs);
+                bind_render_fragment_heap_buffer(
+                    alloc,
+                    u8::try_from(SM50_BINDING_INDEX_STATIC_SAMPLERS).unwrap_or(0),
+                    offset as u64,
+                );
+            }
+        }
+        list.dirty_state
+            .remove(DirtyFlags::FRAGMENT_STATIC_SAMPLERS);
     }
 
     if list.dirty_state.contains(DirtyFlags::VIEWPORT) {
@@ -1007,9 +1167,7 @@ pub fn pre_dispatch_with_options(list: &mut List, skip_resource_binding: bool) -
     }
     // SAFETY: `list.allocator` is valid while recording.
     let alloc = unsafe { &mut *list.allocator };
-    list.discarded_resources.clear();
-    alloc.discard_tracking = false;
-    alloc.discard_purges.clear();
+    purge_uav_discarded_resources(list, alloc);
     let need_new_pass = if alloc.encoder_current.is_null() {
         true
     } else {
@@ -1043,6 +1201,8 @@ pub fn pre_dispatch_with_options(list: &mut List, skip_resource_binding: bool) -
                 next: MemPtr::NULL,
             },
             cmd_tail: ptr::null_mut(),
+            emitted_barrier_scopes: 0xFF,
+            last_barrier_cmd: ptr::null_mut(),
         };
         // SAFETY: `compute_ptr` points to freshly allocated aligned CPU heap storage.
         unsafe { ptr::write(compute_ptr, pass) };
@@ -1154,7 +1314,7 @@ pub unsafe fn draw_instanced(
     start_instance_location: u32,
 ) {
     crate::scope!("list.DrawInstanced");
-    if this.is_null() {
+    if this.is_null() || vertex_count_per_instance == 0 || instance_count == 0 {
         return;
     }
     // SAFETY: `this` is a live `List`.
@@ -1164,7 +1324,7 @@ pub unsafe fn draw_instanced(
         return;
     };
     let status = pre_draw_with_options(list, false, false);
-    if status == DrawCallStatus::Invalid || vertex_count_per_instance == 0 || instance_count == 0 {
+    if status == DrawCallStatus::Invalid {
         return;
     }
     // SAFETY: `list.allocator` is valid after `pre_draw_with_options` succeeded.
@@ -1280,7 +1440,7 @@ pub unsafe fn draw_indexed_instanced(
     start_instance_location: u32,
 ) {
     crate::scope!("list.DrawIndexedInstanced");
-    if this.is_null() {
+    if this.is_null() || index_count_per_instance == 0 || instance_count == 0 {
         return;
     }
     // SAFETY: `this` is a live `List`.
@@ -1293,7 +1453,7 @@ pub unsafe fn draw_indexed_instanced(
         return;
     };
     let status = pre_draw_with_options(list, false, true);
-    if status == DrawCallStatus::Invalid || index_count_per_instance == 0 || instance_count == 0 {
+    if status == DrawCallStatus::Invalid {
         return;
     }
     // SAFETY: `list.allocator` is valid after `pre_draw_with_options` succeeded.

@@ -17,12 +17,14 @@ use dxmt_util::{
 use rustc_hash::FxHashMap;
 use winemetal_sys::Obj;
 use winemetal_wire::{
+    SM50_BINDING_INDEX_ROOT_ARGUMENTS, SM50_BINDING_INDEX_STATIC_SAMPLERS,
     WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD, WMT_RENDER_COMMAND_DRAW,
     WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW,
     WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW_INDEXED, WMT_RENDER_COMMAND_SET_BLEND_FACTOR,
-    WMT_RENDER_COMMAND_SET_RASTERIZER_STATE, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_TYPE2D_ARRAY, WMTSize,
+    WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER, WMT_RENDER_COMMAND_SET_RASTERIZER_STATE,
+    WMT_RENDER_COMMAND_SET_VERTEX_BUFFER, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_TYPE2D_ARRAY, WMTSize,
     WMTTextureInfo, WmtcmdBase, WmtcmdRenderDraw, WmtcmdRenderDxmtTessellationMeshDraw,
-    WmtcmdRenderDxmtTessellationMeshDrawIndexed, WmtcmdRenderSetblendcolor,
+    WmtcmdRenderDxmtTessellationMeshDrawIndexed, WmtcmdRenderSetblendcolor, WmtcmdRenderSetbuffer,
     WmtcmdRenderSetrasterizerstate,
 };
 
@@ -99,6 +101,7 @@ fn new_test_compute_pso() -> Compute {
             height: 1,
             depth: 1,
         },
+        icb_recipe: None,
     }
 }
 
@@ -129,6 +132,8 @@ fn new_test_allocator(list_type: u32) -> *mut Allocator {
         gpu_heap,
         gpu_heap_offset: 0,
         gpu_heap_buffer_address: 0x1000_0000,
+        recording: false,
+        encoder_first: ptr::null_mut(),
         encoder_last: ptr::null_mut(),
         encoder_current: ptr::null_mut(),
         encoder_count: 0,
@@ -151,6 +156,8 @@ fn new_test_allocator(list_type: u32) -> *mut Allocator {
         copy_temp_version: 0,
         discard_tracking: false,
         discard_purges: Vec::new(),
+        last_discardable_render: ptr::null_mut(),
+        open_render_hazard: false,
     }));
     // SAFETY: `raw` is a freshly allocated `Allocator`; retain the test caller's public reference.
     unsafe { crate::com::add_ref_com(raw) };
@@ -762,6 +769,9 @@ fn render_pass_discard_applies_only_to_first_encoder_across_mid_pass_split() {
         depth_plane: 0,
         render_target_array_length: 1,
         flags: 0,
+        placed_heap: ptr::null(),
+        placed_offset: 0,
+        placed_size: 0,
     }]);
     let rtv: D3d12CpuDescriptorHandle = EmbeddedDescriptorHandle::pack(&raw const *heap, 0);
 
@@ -861,6 +871,9 @@ fn discard_resource_consumes_on_draw_and_respects_write_purge() {
         texture: Some(Arc::clone(&tex)),
         buffer: None,
         placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
         desc: ResourceDesc {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             alignment: 0,
@@ -901,6 +914,9 @@ fn discard_resource_consumes_on_draw_and_respects_write_purge() {
         depth_plane: 0,
         render_target_array_length: 1,
         flags: 0,
+        placed_heap: ptr::null(),
+        placed_offset: 0,
+        placed_size: 0,
     }]);
     let rtv: D3d12CpuDescriptorHandle = EmbeddedDescriptorHandle::pack(&raw const *heap, 0);
     let res_ptr: *mut c_void = (&raw mut *res).cast();
@@ -923,10 +939,22 @@ fn discard_resource_consumes_on_draw_and_respects_write_purge() {
     assert_eq!(first_load, WMT_LOAD_ACTION_DONT_CARE);
     assert!(list.discarded_resources.is_empty());
 
-    // 2. DiscardResource followed by an intervening `alloc.writes(tex_ptr)` is purged on next draw.
+    // 2. DiscardResource downgrades `first_enc` store to DONT_CARE; a subsequent write purge
+    // clears the discard hint before the next draw loads.
     // SAFETY: `raw_list` and `res_ptr` are valid test pointers.
     unsafe { discard_resource(raw_list, res_ptr, ptr::null()) };
-    // SAFETY: `alloc` is valid and has `first_enc` active to record the write purge.
+    // SAFETY: `first_enc` was closed by `discard_resource`; compute encoder records the write.
+    let mut compute_pso = new_test_compute_pso();
+    // SAFETY: `raw_list` is a live `List`.
+    unsafe { (*raw_list.cast::<List>()).pso_compute = (&raw mut compute_pso).cast() };
+    assert_eq!(
+        // SAFETY: `raw_list` is a live `List`.
+        pre_dispatch_with_options(unsafe { &mut *raw_list.cast::<List>() }, false),
+        DrawCallStatus::Valid
+    );
+    // SAFETY: `raw_list` is a live `List`.
+    unsafe { (*raw_list.cast::<List>()).pso_compute = ptr::null() };
+    // SAFETY: `alloc` has a live `ComputeEncoderData` in `encoder_current` to record the write.
     unsafe { (*alloc).writes(tex_ptr) };
     // SAFETY: `alloc` is valid.
     unsafe { (*alloc).invalidate_current_pass() };
@@ -1072,6 +1100,9 @@ fn dispatch_and_uav_graphics_pso_purge_discarded_resources() {
         texture: Some(tex),
         buffer: None,
         placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
         desc: ResourceDesc {
             dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
             alignment: 0,
@@ -1096,13 +1127,58 @@ fn dispatch_and_uav_graphics_pso_purge_discarded_resources() {
         },
     });
     let res_ptr: *mut c_void = (&raw mut *res).cast();
+    let tex_ptr = Arc::as_ptr(res.texture.as_ref().expect("non-uav tex")).cast::<c_void>();
+    let tex_uav_base = make_draw_test_texture(71);
+    let mut uav_info = *tex_uav_base.info();
+    uav_info.bits |= winemetal_wire::WMT_TEXTURE_USAGE_SHADER_WRITE << 24;
+    // SAFETY: `crate::tests` stubs `NSObject_retain`/`NSObject_release` for test `Obj` handles.
+    let uav_dev = unsafe { Obj::adopt(1) }.expect("non-zero fake handle");
+    let tex_uav = Arc::new(Texture::new(uav_info, &uav_dev));
+    let tex_uav_ptr = Arc::as_ptr(&tex_uav).cast::<c_void>();
+    let mut res_uav = Box::new(Resource {
+        vtbl: res_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(tex_uav),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
+        desc: ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 28,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: crate::abi::resource::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        },
+        heap_props: HeapProperties {
+            r#type: 1,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+    });
+    let res_uav_ptr: *mut c_void = (&raw mut *res_uav).cast();
 
-    // 1. `pre_dispatch_with_options` clears pending discarded resources and `discard_tracking`.
+    // 1. `pre_dispatch_with_options` purges pending discarded resources.
     // SAFETY: `raw_list` and `res_ptr` are valid test pointers.
     unsafe { discard_resource(raw_list, res_ptr, ptr::null()) };
+    // SAFETY: `raw_list` and `res_uav_ptr` are valid test pointers.
+    unsafe { discard_resource(raw_list, res_uav_ptr, ptr::null()) };
     // SAFETY: `raw_list` is a live `List`.
     let list = unsafe { &mut *raw_list.cast::<List>() };
-    assert_eq!(list.discarded_resources.len(), 1);
+    assert_eq!(list.discarded_resources.len(), 2);
     // SAFETY: `alloc` is valid for the test's lifetime.
     assert!(unsafe { (*alloc).discard_tracking });
 
@@ -1113,23 +1189,32 @@ fn dispatch_and_uav_graphics_pso_purge_discarded_resources() {
         DrawCallStatus::Valid
     );
     list.pso_compute = ptr::null();
-    assert!(list.discarded_resources.is_empty());
+    // Non-UAV discard survives Dispatch; only UAV-capable discard (`allow_uav = true`) is purged.
+    assert_eq!(list.discarded_resources.len(), 1);
+    assert_eq!(list.discarded_resources[0].tex_ptr, tex_ptr);
+    assert!(!list.discarded_resources[0].allow_uav);
     // SAFETY: `alloc` is valid for the test's lifetime.
-    assert!(!unsafe { (*alloc).discard_tracking });
+    assert!(unsafe { (*alloc).discard_tracking });
 
-    // 2. `pre_draw_with_options` with `pso.writes_uav` clears unrelated discarded resources.
+    // 2. `pre_draw_with_options` with `pso.writes_uav` purges only `allow_uav = true`, retaining
+    // non-UAV discards.
+    list.discarded_resources.clear();
     // SAFETY: `raw_list` and `res_ptr` are valid test pointers.
     unsafe { discard_resource(raw_list, res_ptr, ptr::null()) };
-    assert_eq!(list.discarded_resources.len(), 1);
+    // SAFETY: `raw_list` and `res_uav_ptr` are valid test pointers.
+    unsafe { discard_resource(raw_list, res_uav_ptr, ptr::null()) };
+    assert_eq!(list.discarded_resources.len(), 2);
     // SAFETY: `raw_list` is a valid recording command list.
     unsafe { ia_set_primitive_topology(raw_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
     assert_eq!(
         pre_draw_with_options(list, false, false),
         DrawCallStatus::Valid
     );
-    assert!(list.discarded_resources.is_empty());
+    assert_eq!(list.discarded_resources.len(), 1);
+    assert_eq!(list.discarded_resources[0].tex_ptr, tex_ptr);
+    assert_ne!(list.discarded_resources[0].tex_ptr, tex_uav_ptr);
     // SAFETY: `alloc` is valid for the test's lifetime.
-    assert!(!unsafe { (*alloc).discard_tracking });
+    assert!(unsafe { (*alloc).discard_tracking });
 
     // SAFETY: `raw_list` is recording on `alloc`.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
@@ -1199,6 +1284,9 @@ fn layered_rtv_requires_all_slices_discarded() {
         depth_plane: 0,
         render_target_array_length: 4,
         flags: 0,
+        placed_heap: ptr::null(),
+        placed_offset: 0,
+        placed_size: 0,
     }]);
     let rtv: D3d12CpuDescriptorHandle = EmbeddedDescriptorHandle::pack(&raw const *heap, 0);
 
@@ -1212,6 +1300,7 @@ fn layered_rtv_requires_all_slices_discarded() {
             slice: 0,
             plane: 0,
             all: false,
+            allow_uav: false,
         });
     // SAFETY: `raw_list` and `&rtv` are valid test pointers.
     unsafe { om_set_render_targets(raw_list, 1, (&raw const rtv).cast(), 0, ptr::null()) };
@@ -1237,6 +1326,7 @@ fn layered_rtv_requires_all_slices_discarded() {
                 slice,
                 plane: 0,
                 all: false,
+                allow_uav: false,
             });
     }
     // SAFETY: `raw_list` and `&rtv` are valid test pointers.
@@ -1252,6 +1342,200 @@ fn layered_rtv_requires_all_slices_discarded() {
     assert_eq!(load2, WMT_LOAD_ACTION_DONT_CARE);
     assert!(list.discarded_resources.is_empty());
 
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+}
+
+#[test]
+fn zero_count_draw_returns_early_before_pre_draw() {
+    let alloc = new_test_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let mut pso = new_test_graphics_pso();
+    let pso_ptr: *mut c_void = (&raw mut *pso).cast();
+    let iid = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    let mut raw_list: *mut c_void = ptr::null_mut();
+
+    // SAFETY: `alloc`, `pso_ptr`, `iid`, and `raw_list` are valid pointers for `CreateCommandList`.
+    let hr = unsafe {
+        create_command_list(
+            ptr::null_mut(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            pso_ptr,
+            (&raw const iid).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { ia_set_primitive_topology(raw_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+    // SAFETY: `raw_list` is a valid recording command list.
+    let list = unsafe { &mut *raw_list.cast::<List>() };
+    list.index_buffer = 0x1234_5678;
+
+    // 0-vertex and 0-instance draws must return BEFORE `pre_draw_with_options`, leaving `encoder_current` null.
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { draw_instanced(raw_list, 0, 1, 0, 0) };
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { draw_instanced(raw_list, 3, 0, 0, 0) };
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { draw_indexed_instanced(raw_list, 0, 1, 0, 0, 0) };
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { draw_indexed_instanced(raw_list, 3, 0, 0, 0, 0) };
+    // SAFETY: `alloc` is valid and open.
+    let enc_cur = unsafe { (*alloc).encoder_current };
+    assert!(
+        enc_cur.is_null(),
+        "0-count draw must not open a RenderEncoderData via pre_draw_with_options"
+    );
+
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+}
+
+#[test]
+fn draw_without_ps_skips_fragment_buffers_and_rebinds_on_ps_switch() {
+    use crate::{
+        abi::vtbl::ID3D12RootSignatureVtbl,
+        list::DirtyFlags,
+        root_signature::{QwordOffsets, object::RootSignature},
+    };
+
+    let alloc = new_test_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    let mut pso_no_ps = new_test_graphics_pso();
+    pso_no_ps.has_ps = false;
+    let mut pso_with_ps = new_test_graphics_pso();
+    pso_with_ps.has_ps = true;
+    // Distinct fake Metal PSO handles so `SetPipelineState` marks `DirtyFlags::PSO`.
+    // SAFETY: `crate::tests` provides no-op `NSObject_retain`/`NSObject_release` for test handles.
+    pso_with_ps.pso = unsafe { Obj::adopt(2) };
+
+    // SAFETY: placeholder vtable larger than `ID3D12RootSignatureVtbl`.
+    let rs_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12RootSignatureVtbl>() };
+    let mut root_sig = Box::new(RootSignature {
+        vtbl: rs_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        blob: Box::new([]),
+        qword_offsets: QwordOffsets {
+            parameters: vec![0],
+            total: 2,
+            heaps: u32::MAX,
+            lock: 1,
+        },
+        static_samplers: Box::new([0x1234]),
+        flags: 0,
+        sha1: [0; 20],
+    });
+
+    let iid = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    let mut raw_list: *mut c_void = ptr::null_mut();
+    // SAFETY: `alloc`, `pso_no_ps`, `iid`, and `raw_list` are valid test pointers.
+    let hr = unsafe {
+        create_command_list(
+            ptr::null_mut(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            (&raw mut *pso_no_ps).cast(),
+            (&raw const iid).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `raw_list` is a valid recording command list.
+    unsafe { ia_set_primitive_topology(raw_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+    // SAFETY: `raw_list` is a valid recording command list.
+    let list = unsafe { &mut *raw_list.cast::<List>() };
+    list.root_sig_graphics = &raw mut *root_sig;
+    list.dirty_state
+        .insert(DirtyFlags::ROOT_ARGS | DirtyFlags::STATIC_SAMPLERS);
+
+    let count_heap_binds = |next_ptr: u64| -> (usize, Vec<u8>) {
+        let mut vs_binds = 0usize;
+        let mut fs_indices = Vec::new();
+        let mut cur: *const WmtcmdBase = usize::try_from(next_ptr)
+            .ok()
+            .map_or(ptr::null(), ptr::with_exposed_provenance);
+        while !cur.is_null() {
+            // SAFETY: nodes live in allocator CPU heap until `free_test_allocator`.
+            let base = unsafe { &*cur };
+            if base.r#type == WMT_RENDER_COMMAND_SET_VERTEX_BUFFER
+                || base.r#type == WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER
+            {
+                // SAFETY: command type determines `WmtcmdRenderSetbuffer` layout.
+                let setbuf = unsafe { &*cur.cast::<WmtcmdRenderSetbuffer>() };
+                if base.r#type == WMT_RENDER_COMMAND_SET_VERTEX_BUFFER {
+                    vs_binds += 1;
+                } else {
+                    fs_indices.push(setbuf.index);
+                }
+            }
+            cur = usize::try_from(base.next.ptr)
+                .ok()
+                .map_or(ptr::null(), ptr::with_exposed_provenance);
+        }
+        (vs_binds, fs_indices)
+    };
+
+    // 1. Draw with `!has_ps`: binds vertex root args + static samplers, elides all fragment buffer binds.
+    // SAFETY: `raw_list` is valid.
+    unsafe { draw_instanced(raw_list, 3, 1, 0, 0) };
+    // SAFETY: `alloc` is open.
+    let render_enc_ptr = unsafe { (*alloc).encoder_current }.cast::<RenderEncoderData>();
+    // SAFETY: `render_enc_ptr` points to active `RenderEncoderData`.
+    let render_enc = unsafe { &*render_enc_ptr };
+    let (vs_after_1, fs_after_1) = count_heap_binds(render_enc.cmd_head.next.ptr);
+    assert_eq!(
+        vs_after_1, 2,
+        "VS should bind root args and static samplers"
+    );
+    assert!(
+        fs_after_1.is_empty(),
+        "!has_ps draw must emit zero WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER commands, got {fs_after_1:?}"
+    );
+    assert!(
+        list.dirty_state
+            .contains(DirtyFlags::FRAGMENT_ROOT_ARGS | DirtyFlags::FRAGMENT_STATIC_SAMPLERS),
+        "skipped fragment binds must remain tracked for later has_ps PSO switches"
+    );
+
+    // 2. Switch to a `has_ps` PSO in the SAME render pass without changing root sig/args.
+    // SAFETY: `raw_list` and `pso_with_ps` are valid pointers.
+    unsafe { set_pipeline_state(raw_list, (&raw mut *pso_with_ps).cast()) };
+    // SAFETY: `raw_list` is valid.
+    unsafe { draw_instanced(raw_list, 3, 1, 0, 0) };
+
+    let (vs_after_2, fs_after_2) = count_heap_binds(render_enc.cmd_head.next.ptr);
+    assert_eq!(
+        vs_after_2, 2,
+        "switching only PSO in the same pass must not rebind VS root args or static samplers"
+    );
+    assert_eq!(
+        fs_after_2,
+        vec![
+            u8::try_from(SM50_BINDING_INDEX_ROOT_ARGUMENTS).unwrap_or(0),
+            u8::try_from(SM50_BINDING_INDEX_STATIC_SAMPLERS).unwrap_or(0),
+        ],
+        "switching from !has_ps to has_ps must bind fragment root args and static samplers"
+    );
+    assert!(
+        !list
+            .dirty_state
+            .intersects(DirtyFlags::FRAGMENT_ROOT_ARGS | DirtyFlags::FRAGMENT_STATIC_SAMPLERS)
+    );
+
+    list.root_sig_graphics = ptr::null_mut();
     // SAFETY: `raw_list` is recording on `alloc`.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
     // SAFETY: `raw_list` is a valid `List` COM pointer.

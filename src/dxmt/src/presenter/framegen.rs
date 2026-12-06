@@ -28,17 +28,23 @@ use winemetal_sys::{
     MTLCommandBuffer_commit, MTLCommandBuffer_encodeFrameInterpolate,
     MTLCommandBuffer_encodeSignalEvent, MTLCommandBuffer_encodeWaitForEvent,
     MTLCommandBuffer_presentDrawable, MTLCommandEncoder_endEncoding, MTLCommandQueue_commandBuffer,
-    MTLDevice_newCommandQueue, MTLDevice_newEvent, MTLDevice_newFence,
+    MTLDevice_newBuffer, MTLDevice_newCommandQueue, MTLDevice_newEvent, MTLDevice_newFence,
     MTLDevice_newFrameInterpolator, MTLDevice_newTexture, MTLTexture_height,
     MTLTexture_pixelFormat, MTLTexture_width, Obj, Pool,
     wire::{
+        WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_TEXTURE, WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_BUFFER,
+        WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_BUFFER_WITH_BLIT_OPTION,
         WMT_BLIT_COMMAND_COPY_TEXTURE, WMT_BLIT_COMMAND_UPDATE_FENCE,
-        WMT_BLIT_COMMAND_WAIT_FOR_FENCE, WMT_PIXEL_FORMAT_INVALID,
+        WMT_BLIT_COMMAND_WAIT_FOR_FENCE, WMT_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL,
+        WMT_PIXEL_FORMAT_DEPTH32_FLOAT, WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8,
+        WMT_PIXEL_FORMAT_INVALID, WMT_PIXEL_FORMAT_R32_FLOAT,
         WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
         WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_RENDER_TARGET, WMT_TEXTURE_USAGE_SHADER_READ,
-        WMT_TEXTURE_USAGE_SHADER_WRITE, WMTFXFrameInterpolatorInfo, WMTFXFrameInterpolatorProps,
-        WMTFXTemporalDenoisedScalerInfo, WMTTextureInfo, WmtcmdBase, WmtcmdBlitCopyTexture,
-        WmtcmdBlitFenceOp,
+        WMT_TEXTURE_USAGE_SHADER_WRITE, WMTBufferInfo, WMTFXFrameInterpolatorInfo,
+        WMTFXFrameInterpolatorProps, WMTFXTemporalDenoisedScalerInfo, WMTOrigin, WMTSize,
+        WMTTextureInfo, WmtcmdBase, WmtcmdBlitCopyFromBufferToTexture,
+        WmtcmdBlitCopyFromTextureToBuffer, WmtcmdBlitCopyFromTextureToBufferWithblitoption,
+        WmtcmdBlitCopyTexture, WmtcmdBlitFenceOp,
     },
 };
 use winemetal_wire::MemPtr;
@@ -550,6 +556,23 @@ trait Backend {
     fn signal_event(&mut self, cmdbuf: &Obj, event: &Obj, value: u64);
     fn encode_interpolate(&mut self, args: &InterpolateArgs<'_>);
     fn enqueue(&mut self, fg: &FrameGen, args: &EnqueueArgs<'_>);
+    fn new_depth_scratch(&mut self, device: u64, width: u32, height: u32) -> Option<(Obj, Obj)>;
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "copies a 2D depth subrect into a cached Depth32Float texture"
+    )]
+    fn copy_depth_to_d32f(
+        &mut self,
+        blit: &Obj,
+        src: &Obj,
+        src_fmt: u32,
+        staging: &Obj,
+        dst: &Obj,
+        src_x: u32,
+        src_y: u32,
+        w: u32,
+        h: u32,
+    );
 }
 
 struct ProdBackend;
@@ -744,6 +767,122 @@ impl Backend for ProdBackend {
         });
         state.enqueued = args.n + 1;
     }
+
+    fn new_depth_scratch(&mut self, device: u64, width: u32, height: u32) -> Option<(Obj, Obj)> {
+        let mut tex_info = ring_texture_info(
+            u64::from(width),
+            u64::from(height),
+            WMT_PIXEL_FORMAT_DEPTH32_FLOAT,
+        );
+        let usage = WMT_TEXTURE_USAGE_SHADER_READ | WMT_TEXTURE_USAGE_RENDER_TARGET;
+        tex_info.bits = WMT_TEXTURE_TYPE2D | (1 << 8) | (1 << 16) | (usage << 24);
+        // SAFETY: `device` is a live `MTLDevice` and `tex_info` is initialized.
+        let tex_handle = unsafe { MTLDevice_newTexture(device, &raw mut tex_info) };
+        // SAFETY: `newTexture` returns a +1 owned handle or 0.
+        let tex = unsafe { Obj::adopt(tex_handle) }?;
+
+        let row_bytes = u64::from(width).saturating_mul(4);
+        let length = row_bytes.saturating_mul(u64::from(height)).max(4);
+        let mut buf_info = WMTBufferInfo {
+            length,
+            options: WMT_RESOURCE_STORAGE_MODE_PRIVATE
+                | WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+            memory: MemPtr::from_ptr(null::<u8>()),
+            gpu_address: 0,
+        };
+        // SAFETY: `device` is a live `MTLDevice` and `buf_info` is initialized.
+        let buf_handle = unsafe { MTLDevice_newBuffer(device, &raw mut buf_info) };
+        // SAFETY: `newBuffer` returns a +1 owned handle or 0.
+        let buf = unsafe { Obj::adopt(buf_handle) }?;
+        Some((tex, buf))
+    }
+
+    fn copy_depth_to_d32f(
+        &mut self,
+        blit: &Obj,
+        src: &Obj,
+        src_fmt: u32,
+        staging: &Obj,
+        dst: &Obj,
+        src_x: u32,
+        src_y: u32,
+        w: u32,
+        h: u32,
+    ) {
+        let bytes_per_row = w.saturating_mul(4);
+        let bytes_per_image = bytes_per_row.saturating_mul(h);
+        let size = WMTSize {
+            width: u64::from(w),
+            height: u64::from(h),
+            depth: 1,
+        };
+        let src_origin = WMTOrigin {
+            x: u64::from(src_x),
+            y: u64::from(src_y),
+            z: 0,
+        };
+        let dst_origin = WMTOrigin { x: 0, y: 0, z: 0 };
+        let to_tex = WmtcmdBlitCopyFromBufferToTexture {
+            r#type: WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_TEXTURE,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr(null::<u8>()),
+            src: staging.handle(),
+            src_offset: 0,
+            bytes_per_row,
+            bytes_per_image,
+            size,
+            dst: dst.handle(),
+            slice: 0,
+            level: 0,
+            origin: dst_origin,
+        };
+        if src_fmt == WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 {
+            let to_buf = WmtcmdBlitCopyFromTextureToBufferWithblitoption {
+                r#type: WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_BUFFER_WITH_BLIT_OPTION,
+                reserved: [0; 3],
+                next: MemPtr::from_ptr(from_ref(&to_tex).cast::<u8>()),
+                src: src.handle(),
+                slice: 0,
+                level: 0,
+                options: WMT_BLIT_OPTION_DEPTH_FROM_DEPTH_STENCIL,
+                origin: src_origin,
+                size,
+                dst: staging.handle(),
+                offset: 0,
+                bytes_per_row,
+                bytes_per_image,
+            };
+            // SAFETY: `blit` is a live `MTLBlitCommandEncoder` and `to_buf -> to_tex` live on stack.
+            unsafe {
+                MTLBlitCommandEncoder_encodeCommands(
+                    blit.handle(),
+                    from_ref(&to_buf).cast::<WmtcmdBase>(),
+                );
+            }
+        } else {
+            let to_buf = WmtcmdBlitCopyFromTextureToBuffer {
+                r#type: WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_BUFFER,
+                reserved: [0; 3],
+                next: MemPtr::from_ptr(from_ref(&to_tex).cast::<u8>()),
+                src: src.handle(),
+                slice: 0,
+                level: 0,
+                origin: src_origin,
+                size,
+                dst: staging.handle(),
+                offset: 0,
+                bytes_per_row,
+                bytes_per_image,
+            };
+            // SAFETY: `blit` is a live `MTLBlitCommandEncoder` and `to_buf -> to_tex` live on stack.
+            unsafe {
+                MTLBlitCommandEncoder_encodeCommands(
+                    blit.handle(),
+                    from_ref(&to_buf).cast::<WmtcmdBase>(),
+                );
+            }
+        }
+    }
 }
 
 fn present_drawable(cmdbuf: u64, drawable: Option<&Obj>) {
@@ -882,6 +1021,17 @@ impl Adaptive {
     }
 }
 
+enum DepthPath {
+    Direct,
+    Fallback,
+}
+
+impl DepthPath {
+    const fn is_fallback(&self) -> bool {
+        matches!(self, Self::Fallback)
+    }
+}
+
 /// Per-queue frame-generation ring, interpolator, adaptive state, and pacing thread
 ///
 /// (`MTLD3D12CommandQueueImpl::FrameGen`, `d3d12_command_queue.cpp:2176-2202`).
@@ -906,6 +1056,8 @@ pub struct FrameGen {
     thread: Option<JoinHandle<()>>,
     adapt: Adaptive,
     always: bool,
+    depth_path: DepthPath,
+    depth_scratch: Option<(Obj, Obj, u32, u32)>,
 }
 
 impl FrameGen {
@@ -933,7 +1085,15 @@ impl FrameGen {
             thread: None,
             adapt: Adaptive::new(),
             always: false,
+            depth_path: DepthPath::Direct,
+            depth_scratch: None,
         }
+    }
+
+    fn drain_reset(&mut self) {
+        self.drain();
+        self.depth_path = DepthPath::Direct;
+        self.depth_scratch = None;
     }
 
     fn shared(&self) -> &Arc<Shared> {
@@ -1025,7 +1185,7 @@ impl FrameGen {
             {
                 return false;
             }
-            self.drain();
+            self.drain_reset();
             let mut t = ring_texture_info(frame_w, frame_h, frame_fmt);
             for slot in 0..RING {
                 self.real[slot] = Some(backend.new_texture(args.device, &mut t, false, slot));
@@ -1052,7 +1212,7 @@ impl FrameGen {
         } else {
             (None, 0)
         };
-        let generate = fresh
+        let mut generate = fresh
             && self.has_prev
             && props.reset == 0
             && since < 0.05
@@ -1063,16 +1223,26 @@ impl FrameGen {
                 u64::from(sc.info.output_width) == self.width
                     && u64::from(sc.info.output_height) == self.height
             });
+        let mut depth_copy: Option<(u32, u32, u32, u32, u32)> = None;
         if generate {
             let sc = scaler.as_ref().expect("checked in generate");
             let depth_tex = depth.as_ref().expect("checked in generate");
             let motion_tex = motion.as_ref().expect("checked in generate");
-            let (_, _, depth_fmt) = backend.texture_size_format(depth_tex);
+            let (depth_w, depth_h, depth_fmt) = backend.texture_size_format(depth_tex);
             let (_, _, motion_fmt) = backend.texture_size_format(motion_tex);
+            let effective_depth_fmt = if self.depth_path.is_fallback()
+                && matches!(
+                    depth_fmt,
+                    WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 | WMT_PIXEL_FORMAT_R32_FLOAT
+                ) {
+                WMT_PIXEL_FORMAT_DEPTH32_FLOAT
+            } else {
+                depth_fmt
+            };
             let mut info = WMTFXFrameInterpolatorInfo {
                 color_format: self.format,
                 output_format: self.format,
-                depth_format: depth_fmt,
+                depth_format: effective_depth_fmt,
                 motion_format: motion_fmt,
                 input_width: sc.info.input_width,
                 input_height: sc.info.input_height,
@@ -1084,22 +1254,55 @@ impl FrameGen {
             };
             if self.interpolator.is_none() || !same_interpolator_info(&info, &self.info) {
                 scope!("queue.(frame generation: make the interpolator)");
+                let orig_ui_format = info.ui_format;
+                let orig_depth_format = info.depth_format;
+                let is_fallback_depth = |fmt| {
+                    matches!(
+                        fmt,
+                        WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 | WMT_PIXEL_FORMAT_R32_FLOAT
+                    )
+                };
+                let mut try_make =
+                    |backend: &mut dyn Backend, info: &WMTFXFrameInterpolatorInfo| {
+                        if self.interpolator.is_some() && same_interpolator_info(info, &self.info) {
+                            self.interpolator.take()
+                        } else {
+                            backend.new_frame_interpolator(args.device, info)
+                        }
+                    };
                 let mut made = backend.new_frame_interpolator(args.device, &info);
-                if made.is_none() && info.ui_format != 0 {
+                let mut used_depth_fallback = if made.is_none()
+                    && is_fallback_depth(orig_depth_format)
+                {
+                    static DEPTH_FORMAT_WARNED: AtomicBool = AtomicBool::new(false);
+                    if !DEPTH_FORMAT_WARNED.swap(true, Ordering::Relaxed) {
+                        log_stderr(&format!(
+                            "macneutron-framegen: MetalFX rejected depth format {orig_depth_format}: falling back \
+                             to Depth32Float",
+                        ));
+                    }
+                    info.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT;
+                    made = try_make(backend, &info);
+                    made.is_some()
+                } else {
+                    false
+                };
+                if made.is_none() && orig_ui_format != 0 {
                     static UI_FORMAT_WARNED: AtomicBool = AtomicBool::new(false);
                     if !UI_FORMAT_WARNED.swap(true, Ordering::Relaxed) {
                         log_stderr(&format!(
-                            "macneutron-framegen: MetalFX rejected UI format {}: retrying without \
+                            "macneutron-framegen: MetalFX rejected UI format {orig_ui_format}: retrying without \
                              UI texture",
-                            info.ui_format,
                         ));
                     }
                     info.ui_format = 0;
+                    info.depth_format = orig_depth_format;
                     ui_texture = None;
-                    if self.interpolator.is_some() && same_interpolator_info(&info, &self.info) {
-                        made = self.interpolator.take();
-                    } else {
-                        made = backend.new_frame_interpolator(args.device, &info);
+                    made = try_make(backend, &info);
+                    if made.is_none() && is_fallback_depth(orig_depth_format) {
+                        info.depth_format = WMT_PIXEL_FORMAT_DEPTH32_FLOAT;
+                        made = try_make(backend, &info);
+                        used_depth_fallback = made.is_some();
                     }
                 }
                 self.interpolator = made;
@@ -1117,14 +1320,61 @@ impl FrameGen {
                         info.motion_format,
                     ));
                     self.failed = true;
-                    self.drain();
+                    self.drain_reset();
                     return false;
+                }
+                if used_depth_fallback {
+                    self.depth_path = DepthPath::Fallback;
+                } else if !matches!(
+                    depth_fmt,
+                    WMT_PIXEL_FORMAT_DEPTH32_FLOAT_STENCIL8 | WMT_PIXEL_FORMAT_R32_FLOAT
+                ) {
+                    self.depth_path = DepthPath::Direct;
+                    self.depth_scratch = None;
                 }
                 log_stderr(&format!(
                     "macneutron-framegen: generating a frame between each two, {}x{} \
                      (paired with the {}x{} upscaler)",
                     info.output_width, info.output_height, info.input_width, info.input_height,
                 ));
+            }
+            if self.depth_path.is_fallback() {
+                let scratch_w = sc.info.input_width.max(1);
+                let scratch_h = sc.info.input_height.max(1);
+                let need_alloc = !matches!(
+                    self.depth_scratch,
+                    Some((_, _, w, h)) if w == scratch_w && h == scratch_h
+                );
+                if need_alloc {
+                    self.depth_scratch = backend
+                        .new_depth_scratch(args.device, scratch_w, scratch_h)
+                        .map(|(tex, buf)| (tex, buf, scratch_w, scratch_h));
+                }
+                let src_x = ui.depth_offset[0];
+                let src_y = ui.depth_offset[1];
+                let max_w = u32::try_from(depth_w)
+                    .unwrap_or(u32::MAX)
+                    .saturating_sub(src_x);
+                let max_h = u32::try_from(depth_h)
+                    .unwrap_or(u32::MAX)
+                    .saturating_sub(src_y);
+                let req_w = if ui.content_width > 0 {
+                    ui.content_width
+                } else {
+                    scratch_w
+                };
+                let req_h = if ui.content_height > 0 {
+                    ui.content_height
+                } else {
+                    scratch_h
+                };
+                let copy_w = req_w.min(scratch_w).min(max_w);
+                let copy_h = req_h.min(scratch_h).min(max_h);
+                if self.depth_scratch.is_some() && copy_w > 0 && copy_h > 0 {
+                    depth_copy = Some((depth_fmt, src_x, src_y, copy_w, copy_h));
+                } else {
+                    generate = false;
+                }
             }
         }
         let n = self.enqueued;
@@ -1139,6 +1389,24 @@ impl FrameGen {
         let fence = retain(self.fence.as_ref().expect("fence initialized with ring"));
         let begin = backend.blit_encoder(args.cmdbuf, true);
         order.wait(&begin);
+        if let (
+            Some((src_fmt, src_x, src_y, copy_w, copy_h)),
+            Some(depth_tex),
+            Some((scratch_tex, staging_buf, _, _)),
+        ) = (depth_copy, depth.as_ref(), self.depth_scratch.as_ref())
+        {
+            backend.copy_depth_to_d32f(
+                &begin,
+                depth_tex,
+                src_fmt,
+                staging_buf,
+                scratch_tex,
+                src_x,
+                src_y,
+                copy_w,
+                copy_h,
+            );
+        }
         backend.blit_update_fence(&begin, &fence);
         backend.end_encoding(&begin);
         if n >= ring_u64 {
@@ -1155,6 +1423,9 @@ impl FrameGen {
             let aspect_h = u32_to_f32(u32::try_from(self.height).unwrap_or(u32::MAX));
             let positive =
                 |v: f32, default: f32| if v.is_finite() && v > 0.0 { v } else { default };
+            let use_scratch = self.depth_path.is_fallback() && self.depth_scratch.is_some();
+            let [depth_offset_x, depth_offset_y] =
+                if use_scratch { [0, 0] } else { ui.depth_offset };
             let interp_props = WMTFXFrameInterpolatorProps {
                 motion_vector_scale_x: props.motion_vector_scale_x,
                 motion_vector_scale_y: props.motion_vector_scale_y,
@@ -1171,8 +1442,8 @@ impl FrameGen {
                 pad: 0,
                 content_width: ui.content_width,
                 content_height: ui.content_height,
-                depth_content_offset_x: ui.depth_offset[0],
-                depth_content_offset_y: ui.depth_offset[1],
+                depth_content_offset_x: depth_offset_x,
+                depth_content_offset_y: depth_offset_y,
                 motion_content_offset_x: ui.motion_offset[0],
                 motion_content_offset_y: ui.motion_offset[1],
                 output_offset_x: ui.output_offset[0],
@@ -1187,7 +1458,11 @@ impl FrameGen {
                 .as_ref()
                 .expect("interpolator created above");
             let prev_tex = self.real[prev].as_ref().expect("prev slot initialized");
-            let depth_tex = depth.as_ref().expect("depth checked in generate");
+            let depth_tex = if use_scratch {
+                &self.depth_scratch.as_ref().expect("checked use_scratch").0
+            } else {
+                depth.as_ref().expect("depth checked in generate")
+            };
             let motion_tex = motion.as_ref().expect("motion checked in generate");
             let out_tex = self.generated[slot]
                 .as_ref()
@@ -1374,32 +1649,8 @@ impl FrameGen {
     }
 
     #[cfg(test)]
-    fn committed(&self) -> u64 {
-        self.shared().lock().committed
-    }
-
-    #[cfg(test)]
     const fn enqueued(&self) -> u64 {
         self.enqueued
-    }
-
-    #[cfg(test)]
-    fn present_or_drain(
-        &mut self,
-        backend: &mut dyn Backend,
-        after: f64,
-        args: &PresentArgs<'_>,
-        order: &mut dyn Order,
-    ) -> bool {
-        let handed = if after <= 0.0 {
-            self.present_with(backend, args, order)
-        } else {
-            false
-        };
-        if !handed && self.running() {
-            self.drain();
-        }
-        handed
     }
 }
 

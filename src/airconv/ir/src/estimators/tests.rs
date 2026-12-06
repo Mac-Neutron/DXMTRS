@@ -29,12 +29,12 @@ const TESSQ_HS: HullCounts = HullCounts {
 #[test]
 fn hull_estimators_match() {
     let payloads = [
-        (32, 88_068, 121_348),
-        (16, 44_036, 60_676),
-        (8, 22_020, 30_340),
-        (4, 11_012, 15_172),
-        (2, 5_508, 7_588),
-        (1, 2_756, 3_796),
+        (32, 88_068, 117_764),
+        (16, 44_036, 58_884),
+        (8, 22_020, 29_444),
+        (4, 11_012, 14_724),
+        (2, 5_508, 7_364),
+        (1, 2_756, 3_684),
     ];
     for (patches, patch_hs, tessq_hs) in payloads {
         assert_eq!(
@@ -50,10 +50,10 @@ fn hull_estimators_match() {
     }
     // (factor, integer factor and workloads of patch.hs, of tessq.hs, integer factor of tessl.hs)
     let factors = [
-        (64.0, (64, 48), (63, 65), 64),
-        (63.0, (63, 49), (63, 65), 64),
+        (64.0, (64, 48), (63, 63), 64),
+        (63.0, (63, 49), (63, 63), 64),
         (16.5, (17, 13), (17, 17), 16),
-        (3.0, (3, 4), (3, 5), 4),
+        (3.0, (3, 4), (3, 3), 4),
         (1.0, (1, 1), (1, 1), 1),
         (0.5, (1, 1), (1, 1), 1),
     ];
@@ -77,13 +77,15 @@ fn hull_estimators_match() {
             "isoline {factor}"
         );
     }
-    // A factor of 0 wraps to 2^32 - 1 before the division; the quad's count saturates.
+    // A tri factor of 0 wraps to 2^32 - 1 before the division; quad returns factor + evenness.
     let counts = [
-        (0, 3_221_225_472, u32::MAX),
+        (0, 3_221_225_472, 1),
         (1, 1, 1),
-        (2, 3, 4),
-        (7, 7, 9),
-        (64, 48, 64),
+        (2, 3, 3),
+        (7, 7, 7),
+        (63, 49, 63),
+        (64, 48, 65),
+        (u32::MAX, 3_221_225_473, u32::MAX),
     ];
     for (factor, tri, quad) in counts {
         assert_eq!(max_potential_workload_count(factor, 2), tri, "tri {factor}");

@@ -26,6 +26,70 @@ static IID_DEVICE: Guid = Guid::new(
     [0x82, 0x53, 0x81, 0x9d, 0xf9, 0xbb, 0xf1, 0x40],
 );
 
+/// `ID3D12Device`.
+static IID_D3D12_DEVICE: Guid = Guid::new(
+    0x1898_19f1,
+    0x1db6,
+    0x4b57,
+    [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
+);
+
+/// NVAPI Reflex interface IDs probed by Streamline (`slInit`) and games.
+pub const REFLEX_IDS: [u32; 5] = [
+    0xaef9_6ca1, // NvAPI_D3D_GetSleepStatus
+    0xac1c_a9e0, // NvAPI_D3D_SetSleepMode
+    0xd998_4c05, // NvAPI_D3D_SetLatencyMarker
+    0x852c_d1d2, // NvAPI_D3D_Sleep
+    0x1a58_7f9c, // NvAPI_D3D_GetLatency
+];
+
+const fn reflex_query_enabled_with(force_reflex: bool, d3d12_or_streamline_loaded: bool) -> bool {
+    force_reflex || !d3d12_or_streamline_loaded
+}
+
+/// Whether Reflex entry points should be exposed from `nvapi_QueryInterface`.
+///
+/// Disabled when `d3d12.dll`, `sl.interposer.dll`, or `sl.reflex.dll` is loaded in the process
+/// unless `DXMT_NVAPI_REFLEX=1` is set so Streamline does not activate Reflex pacing during
+/// `slInit`.
+#[must_use]
+pub fn reflex_query_enabled() -> bool {
+    let force_reflex = std::env::var("DXMT_NVAPI_REFLEX").as_deref() == Ok("1");
+    #[cfg(windows)]
+    let d3d12_or_streamline_loaded = [c"d3d12.dll", c"sl.interposer.dll", c"sl.reflex.dll"]
+        .iter()
+        .any(|name| {
+            // SAFETY: static NUL-terminated ASCII module names passed to `GetModuleHandleA`.
+            let handle = unsafe { crate::ffi::GetModuleHandleA(name.as_ptr().cast::<u8>()) };
+            !handle.is_null()
+        });
+    #[cfg(not(windows))]
+    let d3d12_or_streamline_loaded = false;
+    reflex_query_enabled_with(force_reflex, d3d12_or_streamline_loaded)
+}
+
+/// Whether Reflex should report supported for `device`.
+///
+/// Disabled by default on `ID3D12Device` unless `DXMT_NVAPI_REFLEX=1` is set so Streamline does
+/// not force 1-frame render-ahead clamping without real Reflex pacing.
+fn reflex_supported(device: *mut c_void) -> bool {
+    reflex_supported_with(
+        device,
+        std::env::var("DXMT_NVAPI_REFLEX").as_deref() == Ok("1"),
+    )
+}
+
+fn reflex_supported_with(device: *mut c_void, force_reflex: bool) -> bool {
+    if force_reflex {
+        return true;
+    }
+    // SAFETY: `device` is a non-null caller-supplied COM `IUnknown` pointer; `Held` releases any
+    // returned `ID3D12Device` interface reference when dropped.
+    (unsafe { query_interface(device, &IID_D3D12_DEVICE) })
+        .map(Held)
+        .is_none()
+}
+
 /// `ID3D11Device` up to `GetImmediateContext`, its slot 40.
 #[repr(C)]
 struct DeviceVtbl {
@@ -189,10 +253,7 @@ const extern "C" fn set_resource_hint(
     OK
 }
 
-const extern "C" fn get_sleep_status(
-    device: *mut c_void,
-    params: *mut GetSleepStatusParams,
-) -> Status {
+extern "C" fn get_sleep_status(device: *mut c_void, params: *mut GetSleepStatusParams) -> Status {
     if device.is_null() || params.is_null() {
         return INVALID_ARGUMENT;
     }
@@ -204,6 +265,9 @@ const extern "C" fn get_sleep_status(
     let Some(params) = (unsafe { params.as_mut() }) else {
         return INVALID_ARGUMENT;
     };
+    if !reflex_supported(device) {
+        return NOT_SUPPORTED;
+    }
     params.low_latency_mode = 0;
     params.fs_vrr = 0;
     params.cpl_vsync_on = 0;
@@ -213,32 +277,36 @@ const extern "C" fn get_sleep_status(
 }
 
 /// A V1 struct passes if it is a V1 and the device is not null; its contents are not read.
-const fn version_only(device: *mut c_void, params: *const u32, version: u32) -> Status {
+fn version_only(device: *mut c_void, params: *const u32, version: u32) -> Status {
     if device.is_null() || params.is_null() {
         return INVALID_ARGUMENT;
     }
     // SAFETY: every version starts with the version word.
-    if unsafe { params.read() } == version {
-        OK
-    } else {
-        INCOMPATIBLE_STRUCT_VERSION
+    if unsafe { params.read() } != version {
+        return INCOMPATIBLE_STRUCT_VERSION;
     }
+    if !reflex_supported(device) {
+        return NOT_SUPPORTED;
+    }
+    OK
 }
 
-const extern "C" fn set_sleep_mode(device: *mut c_void, params: *const u32) -> Status {
+extern "C" fn set_sleep_mode(device: *mut c_void, params: *const u32) -> Status {
     version_only(device, params, SET_SLEEP_MODE_PARAMS_VER1)
 }
 
-const extern "C" fn set_latency_marker(device: *mut c_void, params: *const u32) -> Status {
+extern "C" fn set_latency_marker(device: *mut c_void, params: *const u32) -> Status {
     version_only(device, params, LATENCY_MARKER_PARAMS_VER1)
 }
 
-const extern "C" fn sleep(device: *mut c_void) -> Status {
+extern "C" fn sleep(device: *mut c_void) -> Status {
     if device.is_null() {
-        INVALID_ARGUMENT
-    } else {
-        OK
+        return INVALID_ARGUMENT;
     }
+    if !reflex_supported(device) {
+        return NOT_SUPPORTED;
+    }
+    OK
 }
 
 extern "C" fn get_latency(device: *mut c_void, params: *mut LatencyResultParams) -> Status {
@@ -253,6 +321,9 @@ extern "C" fn get_latency(device: *mut c_void, params: *mut LatencyResultParams)
     let Some(params) = (unsafe { params.as_mut() }) else {
         return INVALID_ARGUMENT;
     };
+    if !reflex_supported(device) {
+        return NOT_SUPPORTED;
+    }
     for report in &mut params.frame_report {
         *report = FrameReport {
             times: [0; 14],
@@ -280,6 +351,13 @@ const fn addr(function: *const ()) -> *mut c_void {
 /// The function `id` names, or null if this module has none.
 #[must_use]
 pub fn query(id: u32) -> *mut c_void {
+    query_with(id, reflex_query_enabled())
+}
+
+fn query_with(id: u32, reflex_enabled: bool) -> *mut c_void {
+    if REFLEX_IDS.contains(&id) && !reflex_enabled {
+        return core::ptr::null_mut();
+    }
     match id {
         0x4b70_8b54 => addr(get_current_sli_state as *const ()),
         0x65b9_3ca8 => addr(begin_uav_overlap as *const ()),
