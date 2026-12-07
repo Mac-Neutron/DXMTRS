@@ -257,6 +257,7 @@ impl List {
             simultaneous_color_mask: 0,
             simultaneous_dsv: false,
             uav_writes: false,
+            vs_reads_texture: false,
             depth_read: false,
             depth_written: false,
             stencil_read: false,

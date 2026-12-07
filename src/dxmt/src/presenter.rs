@@ -681,13 +681,8 @@ impl Presenter {
         state.pipelines_valid = false;
     }
 
-    /// The next frame's id and metadata.
-    ///
-    /// The display's setting is read first and the pipelines rebuilt if something changed.
-    ///
-    /// A rebuild first waits, holding no lock, until every frame handed out is done
-    /// ([`Presenter::frame_done`]).
-    pub fn synchronize(&self) -> (u64, DXMTPresentMetadata) {
+    /// Queries display settings, updates layer properties, and rebuilds pipelines if needed.
+    fn sync_state(&self, advance_frame: bool) -> (u64, DXMTPresentMetadata, bool) {
         let mut guard = self.state();
         let state = &mut *guard;
         let mut version = 0;
@@ -751,8 +746,42 @@ impl Presenter {
             self.invalidate_drawable();
         }
         let metadata = present_metadata(colorspace, guard.display_edr_value, hdr_metadata);
-        guard.frame_requested += 1;
-        (guard.frame_requested, metadata)
+        if advance_frame {
+            guard.frame_requested += 1;
+        }
+        let frame_id = guard.frame_requested;
+        let has_size =
+            guard.layer_props.drawable_width > 0.0 && guard.layer_props.drawable_height > 0.0;
+        drop(guard);
+        (frame_id, metadata, has_size)
+    }
+
+    /// Prebuilds present pipelines, applies layer properties, and requests the first drawable.
+    ///
+    /// Runs during swapchain creation when WSI drawable prefetching is active so the first
+    /// `Present` call does not block a vCPU on pipeline compilation or drawable allocation.
+    pub fn warm(&self) {
+        if self.prefetcher.is_none() || self.device == 0 || self.layer == 0 || self.library == 0 {
+            return;
+        }
+        if self.state().d3d9.is_some() {
+            return;
+        }
+        let (_, _, has_size) = self.sync_state(false);
+        if has_size && let Some(prefetcher) = &self.prefetcher {
+            prefetcher.request();
+        }
+    }
+
+    /// The next frame's id and metadata.
+    ///
+    /// The display's setting is read first and the pipelines rebuilt if something changed.
+    ///
+    /// A rebuild first waits, holding no lock, until every frame handed out is done
+    /// ([`Presenter::frame_done`]).
+    pub fn synchronize(&self) -> (u64, DXMTPresentMetadata) {
+        let (frame_id, metadata, _) = self.sync_state(true);
+        (frame_id, metadata)
     }
 
     /// Drops a prefetched drawable after a layer property or colour-space change.
@@ -1434,6 +1463,11 @@ impl DrawablePrefetcher {
             shared,
             thread: Some(thread),
         })
+    }
+
+    fn request(&self) {
+        let mut state = lock(&self.shared.state);
+        Self::request_locked(&mut state, &self.shared.cv);
     }
 
     fn request_locked(state: &mut DrawableState, cv: &Condvar) {

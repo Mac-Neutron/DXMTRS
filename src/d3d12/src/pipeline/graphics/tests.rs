@@ -22,6 +22,7 @@ use crate::{
     abi::pipeline::{GraphicsPipelineStateDesc, ShaderBytecode},
     device::Device,
     pipeline::compute::{Compute, ComputeIcbRecipe, compute_pipeline_info},
+    shader_cache::RecipeFunction,
 };
 
 const fn fake_ptr(val: usize) -> *const c_void {
@@ -235,6 +236,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         device: dev_ptr,
         is_compute: false,
         desc_hash: 0,
+        cached_metal_hash: None,
         pso: normal_gfx_pso,
         slot_mask: 0,
         fill_mode: 0,
@@ -249,6 +251,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         tessellation: false,
         has_ps: false,
         writes_uav: false,
+        vs_reads_texture: false,
         depth_reads: false,
         depth_writes: false,
         stencil_reads: false,
@@ -262,7 +265,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         tessellation_state: None,
         icb_recipe: Some(Arc::new(GraphicsIcbRecipe {
             info,
-            vs_func,
+            vs_func: RecipeFunction::Retained(vs_func),
             ps_func: None,
             dual_source_blending: false,
             capture_line: String::new(),
@@ -279,6 +282,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         device: dev_ptr,
         is_compute: true,
         desc_hash: 0,
+        cached_desc_hash: None,
         pso: normal_comp_pso,
         threadgroup_size: WMTSize {
             width: 8,
@@ -287,7 +291,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         },
         icb_recipe: Some(Arc::new(ComputeIcbRecipe {
             info: comp_info,
-            cs_func,
+            cs_func: RecipeFunction::Retained(cs_func),
             icb_pso: OnceLock::new(),
         })),
     };

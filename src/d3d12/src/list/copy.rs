@@ -38,7 +38,7 @@ use winemetal_wire::{
 
 use crate::{
     abi::{
-        barrier::{D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_DEFAULT, D3D12_HEAP_TYPE_READBACK},
+        barrier::{D3D12_HEAP_TYPE_CUSTOM, D3D12_HEAP_TYPE_READBACK},
         list_ops::{
             D3D12_QUERY_TYPE_BINARY_OCCLUSION, D3D12_QUERY_TYPE_OCCLUSION,
             D3D12_QUERY_TYPE_TIMESTAMP, D3D12_RESOLVE_MODE_AVERAGE,
@@ -390,6 +390,54 @@ pub unsafe fn copy_buffer_region(
     );
 }
 
+/// Checks whether a full-surface copy to a flip-discard backbuffer can be deferred.
+///
+/// Requires a `GPU_PRIVATE` 2D single-mip/slice source and an empty active `BlitEncoderData`.
+fn can_defer_present_copy(
+    alloc: &Allocator,
+    (dst, src): (&Resource, &Resource),
+    (dst_tex, src_tex): (&Texture, &Texture),
+    (dst_handle, src_handle): (u64, u64),
+    src_private: bool,
+) -> Option<usize> {
+    let queue_pool_id = dst.swapchain_flip_discard_queue?;
+    if !(src.swapchain_flip_discard_queue.is_none()
+        && dst.placed_heap.is_null()
+        && src_private
+        && dst.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && src.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        && dst.desc.mip_levels == 1
+        && src.desc.mip_levels == 1
+        && dst.desc.depth_or_array_size == 1
+        && src.desc.depth_or_array_size == 1
+        && src_tex.info().width == dst_tex.info().width
+        && src_tex.info().height == dst_tex.info().height
+        && src_tex.info().sample_count() == 1
+        && dst_tex.info().sample_count() == 1
+        && src_tex.info().pixel_format == dst_tex.info().pixel_format
+        && src_tex.full_view() == dst_tex.full_view()
+        && src_handle != 0
+        && dst_handle != 0
+        && !alloc.encoder_current.is_null())
+    {
+        return None;
+    }
+    // SAFETY: `alloc.encoder_current` was checked non-null above and points to a live header.
+    if unsafe { (*alloc.encoder_current).kind } != EncoderType::Blit {
+        return None;
+    }
+    // SAFETY: `alloc.encoder_current` is non-null with `kind == EncoderType::Blit`.
+    let blit = unsafe { &*alloc.encoder_current.cast::<BlitEncoderData>() };
+    let head = (&raw const blit.cmd_head).cast::<WmtcmdBase>().cast_mut();
+    (ptr::eq(blit.cmd_tail, head)
+        && !blit.has_query_resolve
+        && !blit.base.query_resolve_only
+        && !blit.base.timestamp_only
+        && blit.base.num_samples == 0
+        && blit.base.extra_samples.is_empty())
+    .then_some(queue_pool_id)
+}
+
 /// `ID3D12GraphicsCommandList::CopyTextureRegion` (`d3d12_command_list.cpp:937`).
 ///
 /// # Safety
@@ -671,23 +719,66 @@ pub unsafe fn copy_texture_region(
                 );
                 return;
             }
+            let src_alloc = src_tex.current();
+            let src_handle = src_alloc.as_ref().map_or(0, |a| a.texture());
+            let src_private = src_alloc
+                .as_ref()
+                .is_some_and(|a| a.flags().contains(TextureAllocationFlags::GPU_PRIVATE));
+            let dst_handle = dst_tex.current().map_or(0, |a| a.texture());
+            let full_texture = src_level == 0
+                && dst_level == 0
+                && src_slice == 0
+                && dst_slice == 0
+                && src_origin.x == 0
+                && src_origin.y == 0
+                && src_origin.z == 0
+                && dst_origin.x == 0
+                && dst_origin.y == 0
+                && dst_origin.z == 0
+                && src_size.width == u64::from(dst_tex.info().width)
+                && src_size.height == u64::from(dst_tex.info().height)
+                && src_size.depth == 1;
+            let defer_queue = if full_texture {
+                can_defer_present_copy(
+                    alloc,
+                    (dst_res, src_res),
+                    (dst_tex, src_tex),
+                    (dst_handle, src_handle),
+                    src_private,
+                )
+            } else {
+                None
+            };
             encode_blit_cmd(
                 alloc,
                 WmtcmdBlitCopyFromTextureToTexture {
                     r#type: WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_TEXTURE,
                     reserved: [0; 3],
                     next: MemPtr::NULL,
-                    src: src_tex.current().map_or(0, |a| a.texture()),
+                    src: src_handle,
                     src_level,
                     src_slice,
                     src_origin,
                     src_size,
-                    dst: dst_tex.current().map_or(0, |a| a.texture()),
+                    dst: dst_handle,
                     dst_level,
                     dst_slice,
                     dst_origin,
                 },
             );
+            if let Some(queue_pool_id) = defer_queue {
+                // SAFETY: `can_defer_present_copy` verified `alloc.encoder_current` is `BlitEncoderData`.
+                unsafe {
+                    (*alloc.encoder_current.cast::<BlitEncoderData>()).deferred_present_copy =
+                        Some(DeferredPresentCopyDesc {
+                            queue_pool_id,
+                            src_tex: Arc::clone(src_tex),
+                            dst_tex: Arc::clone(dst_tex),
+                            src_handle,
+                            dst_handle,
+                        });
+                }
+            }
         }
     } else if dst_loc.r#type == D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT {
         let Some(dst_buf) = dst_res.buffer.as_ref() else {
@@ -897,41 +988,13 @@ pub unsafe fn copy_resource(
         .as_ref()
         .is_some_and(|a| a.flags().contains(TextureAllocationFlags::GPU_PRIVATE));
     let dst_handle = dst_tex.current().map_or(0, |a| a.texture());
-    // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData` opened by `pre_blit`.
-    let standalone_defer = if let Some(queue_pool_id) = dst.swapchain_flip_discard_queue
-        && src.swapchain_flip_discard_queue.is_none()
-        && src.placed_heap.is_null()
-        && dst.placed_heap.is_null()
-        && src.heap_props.r#type == D3D12_HEAP_TYPE_DEFAULT
-        && src_private
-        && dst.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && src.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
-        && dst.desc.mip_levels == 1
-        && src.desc.mip_levels == 1
-        && dst.desc.depth_or_array_size == 1
-        && src.desc.depth_or_array_size == 1
-        && src_tex.info().width == dst_tex.info().width
-        && src_tex.info().height == dst_tex.info().height
-        && src_tex.info().sample_count() == 1
-        && dst_tex.info().sample_count() == 1
-        && src_tex.info().pixel_format == dst_tex.info().pixel_format
-        && src_tex.full_view() == dst_tex.full_view()
-        && src_handle != 0
-        && dst_handle != 0
-    {
-        // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData`.
-        let blit = unsafe { &*alloc.encoder_current.cast::<BlitEncoderData>() };
-        let head = (&raw const blit.cmd_head).cast::<WmtcmdBase>().cast_mut();
-        ptr::eq(blit.cmd_tail, head)
-            && !blit.has_query_resolve
-            && !blit.base.query_resolve_only
-            && !blit.base.timestamp_only
-            && blit.base.num_samples == 0
-            && blit.base.extra_samples.is_empty()
-            && Some(queue_pool_id).is_some()
-    } else {
-        false
-    };
+    let defer_queue = can_defer_present_copy(
+        alloc,
+        (dst, src),
+        (dst_tex, src_tex),
+        (dst_handle, src_handle),
+        src_private,
+    );
     encode_blit_cmd(
         alloc,
         WmtcmdBlitCopyTexture {
@@ -942,8 +1005,8 @@ pub unsafe fn copy_resource(
             dst: dst_handle,
         },
     );
-    if standalone_defer && let Some(queue_pool_id) = dst.swapchain_flip_discard_queue {
-        // SAFETY: `alloc.encoder_current` is the active `BlitEncoderData`.
+    if let Some(queue_pool_id) = defer_queue {
+        // SAFETY: `can_defer_present_copy` verified `alloc.encoder_current` is `BlitEncoderData`.
         unsafe {
             (*alloc.encoder_current.cast::<BlitEncoderData>()).deferred_present_copy =
                 Some(DeferredPresentCopyDesc {

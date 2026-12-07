@@ -169,6 +169,8 @@ pub struct Allocator {
     pub icb: Vec<PooledIcb>,
     pub icb_free: FxHashMap<u64, Vec<PooledIcb>>,
     pub kept_textures: Vec<Arc<Texture>>,
+    pub kept_psos: Vec<Obj>,
+    pub last_kept_pso: u64,
     pub clear_uav: Option<ClearUav>,
     pub clear_rtv: Option<ClearRtv>,
     pub copy_temp_allocator: Option<RingBump>,
@@ -369,6 +371,10 @@ impl Allocator {
             ring.free_blocks(self.copy_temp_version);
         }
         self.copy_temp_version = self.copy_temp_version.wrapping_add(1);
+        self.last_kept_pso = 0;
+        if self.kept_psos.capacity() < 64 {
+            self.kept_psos.reserve(64 - self.kept_psos.len());
+        }
 
         S_OK
     }
@@ -379,6 +385,7 @@ impl Allocator {
         }
         self.destroy_encoders();
         self.kept_textures.clear();
+        self.kept_psos.clear();
         self.initialize()
     }
 
@@ -894,6 +901,18 @@ impl Allocator {
         self.kept_textures.push(texture);
     }
 
+    /// Retains a bound Metal pipeline state handle until the next allocator reset.
+    pub fn keep_pso(&mut self, handle: u64) {
+        if handle != 0 && handle != self.last_kept_pso {
+            // SAFETY: `handle` is a live Metal pipeline state handle being encoded into this
+            // allocator.
+            if let Some(obj) = unsafe { Obj::retain(handle) } {
+                self.kept_psos.push(obj);
+                self.last_kept_pso = handle;
+            }
+        }
+    }
+
     /// Computes dependency edges for the closing encoder `e` (`Decide`,
     ///
     /// `d3d12_command_allocator.hpp:358`).
@@ -1072,6 +1091,7 @@ impl Allocator {
         self.compute_memory_barrier(WMT_BARRIER_SCOPE_BUFFERS);
         let icb_pso = pso.icb_pso_handle();
         let normal_pso = pso.pso.as_ref().map_or(0, Obj::handle);
+        self.keep_pso(icb_pso);
         self.encode_compute_cmd(WmtcmdComputeSetpso {
             r#type: WMT_COMPUTE_COMMAND_SET_PSO,
             reserved: [0; 3],
@@ -1088,6 +1108,7 @@ impl Allocator {
             length: u32::try_from(max_count).unwrap_or(u32::MAX),
         });
         if normal_pso != 0 && icb_pso != normal_pso {
+            self.keep_pso(normal_pso);
             self.encode_compute_cmd(WmtcmdComputeSetpso {
                 r#type: WMT_COMPUTE_COMMAND_SET_PSO,
                 reserved: [0; 3],
@@ -1218,6 +1239,7 @@ impl Allocator {
         let icb_pso = pso.icb_pso_handle();
         let normal_pso = pso.pso.as_ref().map_or(0, Obj::handle);
         if icb_pso != 0 && icb_pso != normal_pso {
+            self.keep_pso(icb_pso);
             self.encode_render_cmd(WmtcmdRenderSetpso {
                 r#type: WMT_RENDER_COMMAND_SET_PSO,
                 reserved: [0; 3],
@@ -1234,6 +1256,7 @@ impl Allocator {
             length: u32::try_from(max_count).unwrap_or(u32::MAX),
         });
         if normal_pso != 0 && icb_pso != normal_pso {
+            self.keep_pso(normal_pso);
             self.encode_render_cmd(WmtcmdRenderSetpso {
                 r#type: WMT_RENDER_COMMAND_SET_PSO,
                 reserved: [0; 3],
@@ -1501,6 +1524,7 @@ impl SimpleCommandContext for Allocator {
             simultaneous_color_mask: 0,
             simultaneous_dsv: false,
             uav_writes: false,
+            vs_reads_texture: false,
             depth_read: false,
             depth_written: false,
             stencil_read: false,
@@ -1849,6 +1873,8 @@ pub unsafe fn create_command_allocator(
         icb: Vec::new(),
         icb_free: FxHashMap::default(),
         kept_textures: Vec::new(),
+        kept_psos: Vec::with_capacity(64),
+        last_kept_pso: 0,
         clear_uav: None,
         clear_rtv: None,
         copy_temp_allocator,

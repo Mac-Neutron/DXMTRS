@@ -73,6 +73,8 @@ pub struct DxilShader {
     pub capture_hash: u64,
     /// Whether the shader writes a UAV (D3D12's render passes list only attachments as writes).
     pub writes_uav: bool,
+    /// Bit 1 (`2`) when a vertex shader reads or queries a non-buffer texture, `0` otherwise.
+    pub vs_reads_texture_bit: u32,
 }
 
 /// `llvm-c/Target.h`'s `LLVMTargetDataRef`.
@@ -199,6 +201,34 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
     ]
     .iter()
     .any(|o| ops.contains(o));
+    let vs_reads_texture_bit = if entry.kind == shader_kind::VERTEX
+        && [
+            op::SAMPLE,
+            op::SAMPLE_BIAS,
+            op::SAMPLE_LEVEL,
+            op::SAMPLE_GRAD,
+            op::SAMPLE_CMP,
+            op::SAMPLE_CMP_LEVEL_ZERO,
+            op::TEXTURE_LOAD,
+            op::TEXTURE_STORE,
+            op::CHECK_ACCESS_FULLY_MAPPED,
+            op::GET_DIMENSIONS,
+            op::TEXTURE_GATHER,
+            op::TEXTURE_GATHER_CMP,
+            op::TEXTURE_2D_MS_GET_SAMPLE_POSITION,
+            op::ATOMIC_BIN_OP,
+            op::ATOMIC_COMPARE_EXCHANGE,
+            op::CALCULATE_LOD,
+            op::SAMPLE_CMP_GRAD,
+            op::SAMPLE_CMP_BIAS,
+        ]
+        .iter()
+        .any(|o| ops.contains(o))
+    {
+        2
+    } else {
+        0
+    };
     // The compile links airconv's msad and sample position helpers for these.
     if ops.contains(&op::MSAD) {
         info.flags.insert(ShaderFlags::USE_MSAD);
@@ -283,6 +313,7 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         gs_locks,
         capture_hash,
         writes_uav,
+        vs_reads_texture_bit,
     })
 }
 
@@ -336,7 +367,7 @@ impl DxilShader {
             srv_slot_mask_lo: 0,
             num_output_element: self.io.max_output_register,
             argument_table_qwords: 0,
-            writes_uav: u32::from(self.writes_uav),
+            writes_uav: u32::from(self.writes_uav) | self.vs_reads_texture_bit,
         }
     }
 }

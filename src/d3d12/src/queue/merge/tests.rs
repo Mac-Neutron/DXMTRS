@@ -1510,6 +1510,7 @@ fn mip_chain_subresource_transition_preserves_mip0_store() {
         barrier_id: 1,
         kind: BarrierEventKind::Transition {
             key: tex_ptr,
+            is_texture: true,
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: false,
@@ -1519,6 +1520,7 @@ fn mip_chain_subresource_transition_preserves_mip0_store() {
         barrier_id: 1,
         kind: BarrierEventKind::Transition {
             key: tex_ptr,
+            is_texture: true,
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,
@@ -1887,6 +1889,7 @@ fn cross_list_trailing_discard_purged_by_transition_barrier() {
         barrier_id: 1,
         kind: BarrierEventKind::Transition {
             key: rt.descriptor_ptr(),
+            is_texture: true,
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
@@ -2248,6 +2251,7 @@ fn clear_target_folds_across_non_conflicting_encoders_and_respects_barriers() {
         barrier_id: 1,
         kind: BarrierEventKind::Transition {
             key: rt0_key,
+            is_texture: true,
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,

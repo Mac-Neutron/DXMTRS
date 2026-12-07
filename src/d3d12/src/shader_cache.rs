@@ -87,7 +87,7 @@ pub fn sha1(bytes: &[u8]) -> Sha1Digest {
 /// Computes the 40-byte reflection cache key (`d3d12_shader_cache.cpp:97`).
 #[must_use]
 pub fn reflection_key(digest: &Sha1Digest) -> [u8; 40] {
-    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 3"));
+    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 4"));
     let mut key = [0_u8; 40];
     key[..20].copy_from_slice(digest);
     key[20..].copy_from_slice(&*TAG);
@@ -461,7 +461,17 @@ impl ShaderFunctionCache {
         let Some(cached) = (unsafe { Obj::retain(function.handle()) }) else {
             return;
         };
-        lock(&self.functions).insert(key, cached);
+        let evicted: Vec<Obj> = {
+            let mut map = lock(&self.functions);
+            let evicted = if map.len() >= 2048 && !map.contains_key(&key) {
+                map.drain().map(|(_, v)| v).collect()
+            } else {
+                Vec::new()
+            };
+            map.insert(key, cached);
+            evicted
+        };
+        drop(evicted);
     }
 }
 
@@ -621,6 +631,93 @@ pub unsafe fn compile_function(
             },
         )
     }
+}
+
+/// Lazy shader function reference backed by disk cache or an in-memory retained handle.
+pub enum RecipeFunction {
+    Disk {
+        key: [u8; 40],
+        metal_version: u32,
+        entry: CString,
+    },
+    Retained(Obj),
+}
+
+impl RecipeFunction {
+    /// Resolves this function reference to a retained Metal function handle.
+    #[must_use]
+    pub fn resolve(&self, device: &Obj) -> Option<Obj> {
+        match self {
+            Self::Disk {
+                key,
+                metal_version,
+                entry,
+            } => {
+                let data = store(*metal_version).read(key)?;
+                dxmt_core::shader::load_function(device, &data, entry).ok()
+            }
+            Self::Retained(obj) => {
+                // SAFETY: `obj` is a live Metal function retained by `Self::Retained`.
+                unsafe { Obj::retain(obj.handle()) }
+            }
+        }
+    }
+}
+
+/// Translates or fetches a Metal function along with a lazy [`RecipeFunction`] reference.
+///
+/// # Errors
+///
+/// Returns an `Hresult` error (`E_NOTIMPL` on `"DXIL:"`, else `E_FAIL`) if translation or Metal
+/// compilation fails.
+///
+/// # Safety
+///
+/// `args` must be null or a valid `SM50_SHADER_COMPILATION_ARGUMENT_DATA` linked list.
+pub unsafe fn compile_recipe_function(
+    device: &Obj,
+    cache: &ShaderFunctionCache,
+    kind: FunctionKind,
+    first: &mut CachedShader,
+    second: Option<&mut CachedShader>,
+    args: *mut Sm50ShaderCompilationArgumentData,
+    target: &CompileTarget<'_>,
+) -> Result<(Obj, RecipeFunction), Hresult> {
+    let first_digest = *first.digest();
+    let sec_digest = second.as_deref().map(CachedShader::digest).copied();
+    // SAFETY: caller guarantees `args` is null or a valid compilation argument chain.
+    let func = unsafe { compile_function(device, cache, kind, first, second, args, target) }?;
+    if !probe_on() {
+        // SAFETY: caller guarantees `args` is null or a valid compilation argument chain.
+        let variant = unsafe { hash_compile_args(args) };
+        if let Some(variant) = variant {
+            let key = function_key_for_kind(
+                kind,
+                &first_digest,
+                sec_digest.as_ref(),
+                target.name,
+                &variant,
+                bounds_env(),
+            );
+            let disk = store(target.metal_version);
+            if disk.has_reader()
+                && disk.read(&key).is_some()
+                && let Ok(entry) = CString::new(target.name)
+            {
+                return Ok((
+                    func,
+                    RecipeFunction::Disk {
+                        key,
+                        metal_version: target.metal_version,
+                        entry,
+                    },
+                ));
+            }
+        }
+    }
+    // SAFETY: `func` is a live Metal function returned by `compile_function`.
+    let retained = unsafe { Obj::retain(func.handle()) }.ok_or(E_FAIL)?;
+    Ok((func, RecipeFunction::Retained(retained)))
 }
 
 /// Logs `"d3d12 shader cache: functions <h> hit <m> missed, reflections <h> hit <m> missed"` if any

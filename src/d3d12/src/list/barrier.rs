@@ -23,7 +23,10 @@ use crate::{
             D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, ResourceBarrier,
         },
-        resource::D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+        resource::{
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        },
     },
     allocator::Allocator,
     encoder::{
@@ -356,6 +359,13 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                     let res = unsafe { &*tr.resource.cast::<Resource>() };
                     (res.desc_scoped().flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0
                 };
+                let is_texture = !key.is_null() && {
+                    // SAFETY: `key` is non-null, so `tr.resource` is a non-null `Resource`.
+                    unsafe {
+                        (*tr.resource.cast::<Resource>()).desc_scoped().dimension
+                            != D3D12_RESOURCE_DIMENSION_BUFFER
+                    }
+                };
                 list.submission.barrier_names.push((call, key));
                 if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) == 0 {
                     if tr.state_after == D3D12_RESOURCE_STATE_COMMON
@@ -391,6 +401,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                             after: tr.state_after,
                             all_subresources: tr.subresource
                                 == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            is_texture,
                         }
                     };
                     list.submission.barrier_events.push(BarrierEvent {
@@ -468,14 +479,32 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                         before_range,
                         after_range,
                     });
-                    let opacity = if after_key.is_null() {
-                        BarrierOpacity::Unknown
+                    let kind = if after_key.is_null() {
+                        BarrierEventKind::Opaque {
+                            opacity: BarrierOpacity::Unknown,
+                        }
                     } else {
-                        BarrierOpacity::Aliasing
+                        // SAFETY: `after_key` is non-null, so `al.resource_after` is a non-null
+                        // `Resource`.
+                        let after_flags =
+                            unsafe { (*al.resource_after.cast::<Resource>()).desc_scoped().flags };
+                        if (after_flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0 {
+                            BarrierEventKind::Opaque {
+                                opacity: BarrierOpacity::Simultaneous,
+                            }
+                        } else {
+                            BarrierEventKind::Aliasing {
+                                before_key,
+                                after_key,
+                                after_uav: (after_flags
+                                    & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                                    != 0,
+                            }
+                        }
                     };
                     list.submission.barrier_events.push(BarrierEvent {
                         barrier_id: call,
-                        kind: BarrierEventKind::Opaque { opacity },
+                        kind,
                     });
                 }
             }

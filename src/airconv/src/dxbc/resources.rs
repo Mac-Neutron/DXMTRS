@@ -113,6 +113,8 @@ pub struct Resources<'cx> {
     pub base_vertex_id: Option<Val<'cx>>,
     pub base_instance_id: Option<Val<'cx>>,
     pub vertex_buffer_table: Option<Val<'cx>>,
+    /// Per-slot cached `(base_addr, stride)` pairs loaded from `vertex_buffer_table`.
+    pub vertex_buffer_entries: [Option<(Val<'cx>, Val<'cx>)>; 32],
 
     // The geometry pipeline's mesh.
     pub mesh: Option<Val<'cx>>,

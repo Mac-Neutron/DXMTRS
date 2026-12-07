@@ -254,6 +254,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         };
         let bindings = NoBindings;
         let res = Resources::default();
@@ -487,6 +488,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -708,6 +710,7 @@ fn eval_ops_reject_invalid_inputs() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -925,6 +928,7 @@ fn hull_and_domain_opcodes_lower() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     let hull_conv = Converter {
         air: &air,
@@ -985,6 +989,7 @@ fn hull_and_domain_opcodes_lower() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     let domain_conv = Converter {
         air: &air,
@@ -1128,6 +1133,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
 
     let load_clip0 = b.call(
@@ -1249,6 +1255,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     let res = Resources::default();
     let bindings = NoBindings;
@@ -1370,6 +1377,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         };
         let res = Resources::default();
         let bindings = NoBindings;

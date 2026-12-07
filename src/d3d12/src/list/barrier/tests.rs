@@ -987,6 +987,7 @@ fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subre
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,
+            is_texture: false,
         }
     );
     assert_eq!(
@@ -996,6 +997,7 @@ fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subre
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: false,
         }
     );
 }

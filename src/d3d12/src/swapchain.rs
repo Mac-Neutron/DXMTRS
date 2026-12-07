@@ -1289,6 +1289,10 @@ pub unsafe fn create(
     let hr = if resize_hr < 0 {
         resize_hr
     } else {
+        // SAFETY: `raw_sc` is a live `SwapChain` allocated above.
+        if let Some(presenter) = unsafe { (*raw_sc).core.presenter.as_ref() } {
+            presenter.warm();
+        }
         // SAFETY: `raw_sc` is live and `out` is the caller's output pointer.
         unsafe {
             query_interface(

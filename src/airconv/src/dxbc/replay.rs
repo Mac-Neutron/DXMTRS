@@ -944,12 +944,26 @@ fn pull_vertex_input<'cx>(
             .count_ones()
     };
     let entry_ty = t.dxmt_vertex_buffer_entry;
-    let entry = b.load(
-        entry_ty,
-        b.const_gep1_32(entry_ty, vertex_buffer_table, entry_index),
-    );
-    let base_addr = b.extract_value(entry, 0);
-    let stride = b.extract_value(entry, 1);
+    let (base_addr, stride) = if crate::module::wave3_opt_enabled()
+        && let Some(slot) = res.vertex_buffer_entries.get_mut(entry_index as usize)
+    {
+        *slot.get_or_insert_with(|| {
+            let entry_ptr = b.const_gep1_32(entry_ty, vertex_buffer_table, entry_index);
+            let base_addr_ptr = b.struct_gep(entry_ty, entry_ptr, 0);
+            let base_addr = b.aligned_load(tcx.ptr(t.byte, DEVICE), base_addr_ptr, 8);
+            b.mark_invariant_load(base_addr);
+            let stride_ptr = b.struct_gep(entry_ty, entry_ptr, 1);
+            let stride = b.aligned_load(t.int, stride_ptr, 4);
+            b.mark_invariant_load(stride);
+            (base_addr, stride)
+        })
+    } else {
+        let entry = b.load(
+            entry_ty,
+            b.const_gep1_32(entry_ty, vertex_buffer_table, entry_index),
+        );
+        (b.extract_value(entry, 0), b.extract_value(entry, 1))
+    };
     let byte_offset = b.add(
         b.mul(stride, index),
         air.get_int(element.aligned_byte_offset),

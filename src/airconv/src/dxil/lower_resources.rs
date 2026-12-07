@@ -376,12 +376,16 @@ impl<'cx> Lowering<'_, 'cx> {
         let Some(buffer) = self.buffer(view)? else {
             return Ok(Some(self.cx().null(call.ty())));
         };
+        let tcx = self.tcx();
+        let elem = tcx.field(call.ty(), 0).ok_or_else(|| unsupported(call))?;
+        let size = primitive_bits(tcx, elem) / 8;
+        let align = effective_struct_load_alignment(view, call, alignment, size);
         Ok(Some(self.buffer_load_with_descriptor(
             call,
             &buffer,
             byte_offset,
             mask,
-            alignment,
+            Some(align),
         )?))
     }
 
@@ -443,8 +447,7 @@ impl<'cx> Lowering<'_, 'cx> {
         if size == 0 {
             return Ok(None);
         }
-        let raw_align = alignment.unwrap_or(size);
-        let align = sanitize_buffer_alignment(raw_align);
+        let align = effective_struct_load_alignment(view, call, alignment, size);
 
         // Reuse an already bounds-checked same-element StructuredBuffer base pointer if present.
         if let Some(elem_ptr_i8) = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)? {
@@ -593,16 +596,13 @@ impl<'cx> Lowering<'_, 'cx> {
             } else {
                 b.add(elem_base, self.int(spec.c_eoff))
             };
-            return Ok(Some(
-                self.buffer_load_with_descriptor(
-                    first_call,
-                    &buffer,
-                    offset,
-                    spec.mask,
-                    (op_code(first_call.raw()) == op::RAW_BUFFER_LOAD)
-                        .then(|| const_arg(first_call, 5, 1)),
-                )?,
-            ));
+            return Ok(Some(self.buffer_load_with_descriptor(
+                first_call,
+                &buffer,
+                offset,
+                spec.mask,
+                Some(spec.align),
+            )?));
         }
 
         let i8_ty = tcx.int(8);
@@ -698,8 +698,7 @@ impl<'cx> Lowering<'_, 'cx> {
         let tcx = self.tcx();
         let elem = self.arg(call, first_value)?.ty();
         let size = primitive_bits(tcx, elem) / 8;
-        let raw_align = alignment.unwrap_or(size);
-        let align = sanitize_buffer_alignment(raw_align);
+        let align = effective_struct_load_alignment(view, call, alignment, size);
         let scalar_align = align.clamp(1, size.max(1));
         if bounds::per_component() || !crate::module::wave3_opt_enabled() {
             for c in 0..4_u32 {
@@ -1905,6 +1904,30 @@ const fn sanitize_buffer_alignment(raw_align: u32) -> u32 {
     } else {
         1
     }
+}
+
+/// Returns the effective byte alignment for a `StructuredBuffer` or raw buffer load.
+///
+/// Raises `StructuredBuffer` alignment up to 16 bytes from `stride | const_element_offset` when
+/// Wave 3 optimizations are enabled.
+fn effective_struct_load_alignment(
+    view: &Handle<'_, '_>,
+    call: Val<'_>,
+    alignment: Option<u32>,
+    elem_size: u32,
+) -> u32 {
+    let base_align = sanitize_buffer_alignment(alignment.unwrap_or(elem_size));
+    if !crate::module::wave3_opt_enabled()
+        || view.resource.kind != resource_kind::STRUCTURED_BUFFER
+        || view.resource.stride == 0
+    {
+        return base_align;
+    }
+    let Some(c_eoff) = const_i32_val(metadata::arg(call.raw(), 3)) else {
+        return base_align;
+    };
+    let tz = (view.resource.stride | c_eoff).trailing_zeros().min(4);
+    base_align.max(1_u32 << tz)
 }
 
 /// Vector lane count for a raw/structured buffer load or store.

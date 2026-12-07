@@ -191,6 +191,18 @@ impl DxbcShader {
         let bind_index = |table: &[ShaderArgument], index| {
             if table.is_empty() { u32::MAX } else { index }
         };
+        let vs_reads_tex = self.program_type == program_type::VERTEX
+            && (self.cfg.info.srv_map.values().any(|s| {
+                !matches!(
+                    s.resource_type,
+                    ResourceType::NonApplicable | ResourceType::TextureBuffer
+                )
+            }) || self.cfg.info.uav_map.values().any(|u| {
+                !matches!(
+                    u.resource_type,
+                    ResourceType::NonApplicable | ResourceType::TextureBuffer
+                )
+            }));
         Ok(Reflection {
             constant_buffer_table_bind_index: bind_index(&self.args_cbuffer, CONSTANT_BUFFER_TABLE),
             argument_buffer_bind_index: bind_index(&self.args, ARGUMENT_TABLE),
@@ -204,7 +216,8 @@ impl DxbcShader {
             srv_slot_mask_lo: self.masks.srv_lo,
             num_output_element: self.io.max_output_register,
             argument_table_qwords: count_u32(self.binding_table.len()),
-            writes_uav: u32::from(!self.cfg.info.uav_map.is_empty()),
+            writes_uav: u32::from(!self.cfg.info.uav_map.is_empty())
+                | (u32::from(vs_reads_tex) << 1),
         })
     }
 

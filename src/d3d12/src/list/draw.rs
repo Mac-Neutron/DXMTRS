@@ -613,6 +613,7 @@ pub fn pre_draw_with_options(
             simultaneous_color_mask: list.render_pass.simultaneous_color_mask,
             simultaneous_dsv: list.render_pass.simultaneous_dsv,
             uav_writes: false,
+            vs_reads_texture: false,
             depth_read: false,
             depth_written: false,
             stencil_read: false,
@@ -812,6 +813,10 @@ pub fn pre_draw_with_options(
         unsafe { (*alloc.encoder_current.cast::<RenderEncoderData>()).uav_writes = true };
         purge_uav_discarded_resources(list, alloc);
     }
+    if pso_gfx.vs_reads_texture {
+        // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
+        unsafe { (*alloc.encoder_current.cast::<RenderEncoderData>()).vs_reads_texture = true };
+    }
     if geometry != list.bound_geometry || tessellation != list.bound_tessellation {
         list.bound_vb_slot_mask = u32::MAX;
         list.dirty_state.insert(
@@ -825,6 +830,7 @@ pub fn pre_draw_with_options(
     }
 
     if list.dirty_state.contains(DirtyFlags::PSO) {
+        alloc.keep_pso(pso_handle);
         let cmd_ptr = encode_render_cmd(
             alloc,
             WmtcmdRenderSetpso {
@@ -1222,13 +1228,15 @@ pub fn pre_dispatch_with_options(list: &mut List, skip_resource_binding: bool) -
     let pso_comp = unsafe { &*list.pso_compute };
 
     if list.dirty_state.contains(DirtyFlags::PSO) {
+        let pso_handle = pso_comp.pso.as_ref().map_or(0, Obj::handle);
+        alloc.keep_pso(pso_handle);
         encode_compute_cmd(
             alloc,
             WmtcmdComputeSetpso {
                 r#type: WMT_COMPUTE_COMMAND_SET_PSO,
                 reserved: [0; 3],
                 next: MemPtr::NULL,
-                pso: pso_comp.pso.as_ref().map_or(0, Obj::handle),
+                pso: pso_handle,
                 threadgroup_size: pso_comp.threadgroup_size,
             },
         );

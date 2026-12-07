@@ -858,6 +858,7 @@ fn make_render_encoder(position: u32, join: bool) -> RenderEncoderData {
         simultaneous_color_mask: 0,
         simultaneous_dsv: false,
         uav_writes: false,
+        vs_reads_texture: false,
         depth_read: false,
         depth_written: false,
         stencil_read: false,
@@ -3626,6 +3627,7 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
                 before: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 after: read_state,
                 all_subresources: true,
+                is_texture: false,
             },
         });
         if read_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
@@ -3670,6 +3672,7 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
                 before: read_state,
                 after: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 all_subresources: true,
+                is_texture: false,
             },
         });
         assert!(
@@ -3784,6 +3787,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
                 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: false,
         },
     });
     let mut r1 = make_render_encoder(4, false);
@@ -3828,6 +3832,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
             before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             after: D3D12_RESOURCE_STATE_COPY_SOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
     let mut b2 = make_blit_encoder(8);
@@ -3870,6 +3875,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(order.active_raw.contains_key(&key_a));
@@ -3881,6 +3887,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,
+            is_texture: true,
         },
     });
     assert!(
@@ -3894,6 +3901,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -3909,6 +3917,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -3933,6 +3942,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -3964,6 +3974,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -3982,6 +3993,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -4038,6 +4050,7 @@ fn order_precise_c4_multi_reader_blit_and_render_war_and_writer_clears_readers()
             before: D3D12_RESOURCE_STATE_COPY_SOURCE | D3D12_RESOURCE_STATE_DEPTH_READ,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: true,
         },
     });
 
@@ -4161,6 +4174,7 @@ fn c7_merged_render_pass_reapplies_intermediate_war_barriers_after_commit() {
             before: D3D12_RESOURCE_STATE_DEPTH_READ,
             after: D3D12_RESOURCE_STATE_DEPTH_WRITE,
             all_subresources: true,
+            is_texture: true,
         },
     });
 
@@ -4903,6 +4917,7 @@ fn order_precise_post_join_non_join_encoders_wait_on_last_join_fence_in_parallel
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(order.active_raw.contains_key(&r0_key) || order.active_raw_frag.contains_key(&r0_key));
@@ -5146,6 +5161,7 @@ fn order_precise_bug5_mid_encoder_barriers_raw_and_post_commit_uav_to_srv() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     list.submission.barrier_events.push(BarrierEvent {
@@ -5155,6 +5171,7 @@ fn order_precise_bug5_mid_encoder_barriers_raw_and_post_commit_uav_to_srv() {
             before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
 
@@ -5277,6 +5294,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
                     | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 all_subresources: true,
+                is_texture: true,
             },
         });
         list.submission.barrier_events.push(BarrierEvent {
@@ -5287,6 +5305,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                     | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
                 after: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 all_subresources: true,
+                is_texture: true,
             },
         });
 
@@ -5379,6 +5398,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 before: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 all_subresources: true,
+                is_texture: true,
             },
         });
         list.submission.barrier_events.push(BarrierEvent {
@@ -5388,6 +5408,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 after: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 all_subresources: true,
+                is_texture: true,
             },
         });
 
@@ -5467,6 +5488,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -5504,6 +5526,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             before: D3D12_RESOURCE_STATE_COPY_DEST,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     order2.advance_barriers(&BarrierEvent {
@@ -5513,6 +5536,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             all_subresources: true,
+            is_texture: true,
         },
     });
 
@@ -7822,6 +7846,7 @@ fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
 
     let seed_dpc = || crate::device::DeferredPresentCopy {
         queue_pool_id: q.pool.pool_id(),
+        mtl_queue: None,
         timeline: None,
         src_tex: Arc::clone(&src_tex),
         dst_tex: Arc::clone(&dst_tex),
@@ -7888,6 +7913,150 @@ fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
     drop(unsafe { Box::from_raw(dev) });
 }
 
+#[test]
+fn deferred_present_copy_works_with_signal_timeline_disabled() {
+    use std::sync::Arc;
+
+    let mut dev_box = Device::new_dummy();
+    // SAFETY: fake live `MTLDevice` handle for test queue creation.
+    dev_box.mtl = unsafe { Obj::adopt(0xE106) };
+    let dev = Box::into_raw(dev_box);
+
+    let mut q_def = Queue::new_for_test(dev);
+    // SAFETY: fake non-zero `MTLCommandQueue` handle.
+    q_def.mtl_queue = unsafe { Obj::adopt(0x6301) };
+    let mut q_other = Queue::new_for_test(dev);
+    // SAFETY: fake non-zero `MTLCommandQueue` handle.
+    q_other.mtl_queue = unsafe { Obj::adopt(0x6302) };
+    assert!(!q_def.signal_timeline);
+    assert!(q_def.timeline.is_none());
+    assert!(!q_other.signal_timeline);
+    assert!(q_other.timeline.is_none());
+
+    // SAFETY: fake device handle; test `NSObject_release` is a no-op.
+    let tex_dev = unsafe { Obj::adopt(1) }.expect("fake device handle");
+    let tex_info = winemetal_wire::WMTTextureInfo {
+        pixel_format: 80,
+        width: 64,
+        height: 64,
+        depth: 1,
+        array_length: 1,
+        bits: (winemetal_wire::WMT_TEXTURE_TYPE2D & 0xff)
+            | (1 << 8)
+            | (1 << 16)
+            | (winemetal_wire::WMT_TEXTURE_USAGE_RENDER_TARGET << 24),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    let src_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let dst_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let src_alloc = src_tex.allocate(dxmt_core::resource::TextureAllocationFlags::empty());
+    let dst_alloc = dst_tex.allocate(dxmt_core::resource::TextureAllocationFlags::empty());
+    let _ = src_tex.rename(src_alloc);
+    let _ = dst_tex.rename(dst_alloc);
+    let mut copy_cmd = winemetal_wire::WmtcmdBlitCopyTexture {
+        r#type: winemetal_wire::WMT_BLIT_COMMAND_COPY_TEXTURE,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+        src: 0xABCD,
+        dst: 0xDCBA,
+    };
+    let mut blit = BlitEncoderData {
+        base: EncoderData::new(EncoderType::Blit, 1),
+        cmd_head: winemetal_wire::WmtcmdBlitNop {
+            r#type: 0,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr((&raw mut copy_cmd).cast::<u8>()),
+        },
+        cmd_tail: (&raw mut copy_cmd).cast::<WmtcmdBase>(),
+        reads: [ptr::null(); 8],
+        read_count: 0,
+        reads_unknown: false,
+        has_query_resolve: false,
+        deferred_present_copy: Some(crate::encoder::DeferredPresentCopyDesc {
+            queue_pool_id: q_def.pool_id(),
+            src_tex: Arc::clone(&src_tex),
+            dst_tex: Arc::clone(&dst_tex),
+            src_handle: 0xABCD,
+            dst_handle: 0xDCBA,
+        }),
+        retained_objs: Vec::new(),
+    };
+    blit.base.writes_unknown = false;
+    let mut copy_list = List::new_closed(dev);
+    // SAFETY: `dev` is live; `List::drop` releases one ref.
+    unsafe { crate::com::add_ref_com(dev) };
+    copy_list.submission.entry = &raw mut blit.base;
+    copy_list.submission.encoder_count = 1;
+    q_def.execute(&[&copy_list]);
+    {
+        let c = q_def.commit.lock().expect("commit");
+        assert_eq!(
+            c.execute_calls, 0,
+            "standalone deferred_present_copy must skip open_cmdbuf with signal_timeline=false"
+        );
+        assert_eq!(
+            c.last_committed_seq, 0,
+            "standalone deferred_present_copy must commit 0 MTLCommandBuffers"
+        );
+    }
+    // SAFETY: `dev` is valid in this test.
+    let stored_ok = unsafe { (*dev).deferred_present_copy.lock().expect("lock") }
+        .as_ref()
+        .is_some_and(|pc| pc.timeline.is_none() && pc.mtl_queue.is_some());
+    assert!(
+        stored_ok,
+        "deferred_present_copy must be stored on Device with mtl_queue and timeline=None"
+    );
+
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
+    SIGNAL_EVENT_CALLS.with(|v| v.borrow_mut().clear());
+    WAIT_EVENT_CALLS.with(|v| v.borrow_mut().clear());
+    RECORD_WAIT_EVENTS.with(|c| c.set(true));
+
+    let mut empty_exec = List::new_closed(dev);
+    // SAFETY: `dev` is live; `List::drop` releases one ref.
+    unsafe { crate::com::add_ref_com(dev) };
+    let mut null_enc = EncoderData::new(EncoderType::Null, 2);
+    empty_exec.submission.entry = &raw mut null_enc;
+    empty_exec.submission.encoder_count = 1;
+    q_other.execute(&[&empty_exec]);
+
+    RECORD_WAIT_EVENTS.with(|c| c.set(false));
+    let signals = SIGNAL_EVENT_CALLS.with(|v| core::mem::take(&mut *v.borrow_mut()));
+    let waits = WAIT_EVENT_CALLS.with(|v| core::mem::take(&mut *v.borrow_mut()));
+
+    // SAFETY: `dev` is valid in this test.
+    let deferred_none = unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_none() };
+    assert!(
+        deferred_none,
+        "subsequent Queue::execute must materialize and clear pending deferred present copy"
+    );
+    assert_eq!(
+        signals.len(),
+        1,
+        "cross-queue fallback must signal one-shot shared event on owner barrier CB"
+    );
+    assert_eq!(
+        waits.len(),
+        1,
+        "cross-queue fallback must encode wait on consumer CB for the one-shot shared event"
+    );
+    assert_eq!(signals[0].1, waits[0].1);
+    assert_eq!(signals[0].2, 1);
+    assert_eq!(waits[0].2, 1);
+
+    drop(empty_exec);
+    drop(copy_list);
+    drop(q_other);
+    drop(q_def);
+
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
 fn capture_render_fence_stages(
     order: &mut OrderState,
     fence: u16,
@@ -7939,6 +8108,7 @@ fn stage_precise_pixel_srv_waits_at_fragment_while_join_stays_at_vertex() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(order.active_raw_frag.contains_key(&key_a));
@@ -7997,6 +8167,7 @@ fn stage_precise_non_pixel_srv_and_common_wait_at_vertex() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
     let e1 = make_render_encoder(2, false);
@@ -8023,6 +8194,7 @@ fn stage_precise_non_pixel_srv_and_common_wait_at_vertex() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_COMMON,
             all_subresources: true,
+            is_texture: false,
         },
     });
     let e3 = make_render_encoder(4, false);
@@ -8066,6 +8238,7 @@ fn stage_precise_read_to_read_promotion_moves_frag_raw_to_vertex() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
     assert!(order.active_raw_frag.contains_key(&key_a));
@@ -8078,6 +8251,7 @@ fn stage_precise_read_to_read_promotion_moves_frag_raw_to_vertex() {
             before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
     assert!(!order.active_raw_frag.contains_key(&key_a));
@@ -8123,6 +8297,7 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -8159,6 +8334,7 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
             before: D3D12_RESOURCE_STATE_COMMON,
             after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
             all_subresources: true,
+            is_texture: true,
         },
     });
     assert!(
@@ -8195,6 +8371,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
 
@@ -8211,6 +8388,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
 
@@ -8252,6 +8430,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
 
@@ -8268,6 +8447,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: false,
         },
     });
 
@@ -8344,6 +8524,7 @@ fn stage_precise_fallbacks_to_before_stage() {
                 before: D3D12_RESOURCE_STATE_RENDER_TARGET,
                 after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
                 all_subresources: true,
+                is_texture: true,
             },
         });
 
@@ -8402,6 +8583,7 @@ fn stage_precise_fallbacks_to_before_stage() {
             before: D3D12_RESOURCE_STATE_RENDER_TARGET,
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: true,
+            is_texture: true,
         },
     });
 
@@ -8435,4 +8617,271 @@ fn stage_precise_fallbacks_to_before_stage() {
     drop(queue);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
     drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn stage_precise_aliasing_waits_at_fragment_for_render_write_and_start_for_blit_compute() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    // 1. Aliasing followed by non-UAV Render pass writing `after_key` waits at FRAGMENT, not VERTEX.
+    let _ = order.order(None, true, false);
+    let before_render = core::ptr::without_provenance::<c_void>(0x2010_0001);
+    let after_render = core::ptr::without_provenance::<c_void>(0x2010_0002);
+
+    let mut e0 = make_render_encoder(1, false);
+    e0.base.writes[0] = before_render;
+    e0.base.write_count = 1;
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Aliasing {
+            before_key: before_render,
+            after_key: after_render,
+            after_uav: false,
+        },
+    });
+    assert!(!order.pending_full_join);
+
+    let mut e1 = make_render_encoder(2, false);
+    e1.base.writes[0] = after_render;
+    e1.base.write_count = 1;
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages1 = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "Aliasing -> non-UAV Render write on after_key must wait at FRAGMENT; stages={stages1:?}"
+    );
+    assert!(
+        !stages1.iter().any(|&(t, fh, st)| {
+            t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE
+                && fh == order.fence_handles[usize::from(f0)]
+                && st == WMT_RENDER_STAGE_VERTEX
+        }),
+        "Aliasing -> non-UAV Render write on after_key must NOT wait at VERTEX; stages={stages1:?}"
+    );
+
+    // 2. Aliasing followed by Blit reading or writing `after_key` waits at encoder start.
+    let _ = order.order(None, true, false);
+    let before_read = core::ptr::without_provenance::<c_void>(0x2010_0003);
+    let after_read = core::ptr::without_provenance::<c_void>(0x2010_0004);
+    let mut e2 = make_render_encoder(3, false);
+    e2.base.writes[0] = before_read;
+    e2.base.write_count = 1;
+    let f2 = order.order_precise(&e2.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Aliasing {
+            before_key: before_read,
+            after_key: after_read,
+            after_uav: false,
+        },
+    });
+    let mut b_read = make_blit_encoder(4);
+    b_read.reads[0] = after_read;
+    b_read.read_count = 1;
+    let _f_br = order.order_precise(&b_read.base, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f2),
+        "Blit reading after_key after Aliasing must wait on f2 at start; waits={:?}",
+        order.waits
+    );
+
+    let _ = order.order(None, true, false);
+    let before_blit = core::ptr::without_provenance::<c_void>(0x2010_0005);
+    let after_blit = core::ptr::without_provenance::<c_void>(0x2010_0006);
+    let mut e3 = make_render_encoder(5, false);
+    e3.base.writes[0] = before_blit;
+    e3.base.write_count = 1;
+    let f3 = order.order_precise(&e3.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 3,
+        kind: BarrierEventKind::Aliasing {
+            before_key: before_blit,
+            after_key: after_blit,
+            after_uav: false,
+        },
+    });
+    let mut b_write = make_blit_encoder(6);
+    b_write.base.writes[0] = after_blit;
+    b_write.base.write_count = 1;
+    let _f_bw = order.order_precise(&b_write.base, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f3),
+        "Blit writing after_key after Aliasing must wait on f3 at start; waits={:?}",
+        order.waits
+    );
+
+    // 3. Aliasing (`after_uav: true`, and `after_uav: false` + COMMON->SRV) followed by Compute waits at encoder start.
+    let _ = order.order(None, true, false);
+    let before_uav = core::ptr::without_provenance::<c_void>(0x2010_0007);
+    let after_uav = core::ptr::without_provenance::<c_void>(0x2010_0008);
+    let mut e4 = make_render_encoder(7, false);
+    e4.base.writes[0] = before_uav;
+    e4.base.write_count = 1;
+    let f4 = order.order_precise(&e4.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 4,
+        kind: BarrierEventKind::Aliasing {
+            before_key: before_uav,
+            after_key: after_uav,
+            after_uav: true,
+        },
+    });
+    let mut c4 = EncoderData::new(EncoderType::Compute, 8);
+    c4.position = 8;
+    c4.writes_unknown = false;
+    let _f_c4 = order.order_precise(&c4, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f4),
+        "Compute after Aliasing(after_uav=true) must wait on f4 at start; waits={:?}",
+        order.waits
+    );
+
+    let _ = order.order(None, true, false);
+    let before_compute = core::ptr::without_provenance::<c_void>(0x2010_0009);
+    let after_compute = core::ptr::without_provenance::<c_void>(0x2010_000A);
+    let mut e5 = make_render_encoder(9, false);
+    e5.base.writes[0] = before_compute;
+    e5.base.write_count = 1;
+    let f5 = order.order_precise(&e5.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 5,
+        kind: BarrierEventKind::Aliasing {
+            before_key: before_compute,
+            after_key: after_compute,
+            after_uav: false,
+        },
+    });
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 6,
+        kind: BarrierEventKind::Transition {
+            key: after_compute,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    let mut c5 = EncoderData::new(EncoderType::Compute, 10);
+    c5.position = 10;
+    c5.writes_unknown = false;
+    let _f_c5 = order.order_precise(&c5, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f5),
+        "Compute after Aliasing + COMMON->NPSR must wait on f5 at start; waits={:?}",
+        order.waits
+    );
+}
+
+#[test]
+fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let _ = order.order(None, true, false);
+    let key_tex = core::ptr::without_provenance::<c_void>(0x2020_0001);
+    let key_buf = core::ptr::without_provenance::<c_void>(0x2020_0002);
+
+    // 1. Texture (`is_texture: true`) RT -> PIXEL_SRV | NON_PIXEL_SRV routes to `active_raw_tex`:
+    //    `vs_reads_texture == false` waits at FRAGMENT, `vs_reads_texture == true` waits at VERTEX.
+    let mut e0 = make_render_encoder(1, false);
+    e0.base.writes[0] = key_tex;
+    e0.base.write_count = 1;
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_tex,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(order.active_raw_tex.contains_key(&key_tex));
+    assert!(!order.active_raw.contains_key(&key_tex));
+
+    let e1 = make_render_encoder(2, false);
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages1 = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "is_texture=true with vs_reads_texture=false must wait at FRAGMENT; stages={stages1:?}"
+    );
+
+    let mut e2 = make_render_encoder(3, false);
+    e2.vs_reads_texture = true;
+    let f2 = order.order_precise(&e2.base, &[], false, false, false);
+    assert!(order.wait_stages.contains(&0));
+    let stages2 = capture_render_fence_stages(&mut order, f2, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages2.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "is_texture=true with vs_reads_texture=true must wait at VERTEX (0); stages={stages2:?}"
+    );
+
+    // 2. Buffer (`is_texture: false`) RT -> PIXEL_SRV | NON_PIXEL_SRV routes to `active_raw`:
+    //    waits at VERTEX even when `vs_reads_texture == false`.
+    let _ = order.order(None, true, false);
+    let mut e3 = make_render_encoder(4, false);
+    e3.base.writes[0] = key_buf;
+    e3.base.write_count = 1;
+    let f3 = order.order_precise(&e3.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_buf,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+    assert!(order.active_raw.contains_key(&key_buf));
+    assert!(!order.active_raw_tex.contains_key(&key_buf));
+
+    let e4 = make_render_encoder(5, false);
+    let f4 = order.order_precise(&e4.base, &[], false, false, false);
+    assert!(order.wait_stages.contains(&0));
+    let stages4 = capture_render_fence_stages(&mut order, f4, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages4.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f3)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "is_texture=false with vs_reads_texture=false must wait at VERTEX (0); stages={stages4:?}"
+    );
 }

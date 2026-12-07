@@ -403,6 +403,7 @@ fn standalone_convert_rejects_hull_and_domain() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         };
         let Err(err) = convert(&shader, b"main", &cx, &args) else {
             panic!("expected linked-stage refusal for kind {kind}");
@@ -529,6 +530,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -659,6 +661,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
                 gs_locks: 0,
                 capture_hash: 0,
                 writes_uav: false,
+                vs_reads_texture_bit: 0,
             },
             entry: empty_view(shader_kind::HULL),
         })
@@ -758,6 +761,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -950,6 +954,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1097,6 +1102,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::HULL),
     });
@@ -1179,6 +1185,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -1429,6 +1436,7 @@ fn vs_fast_math_strips_position_slice_and_keeps_uv_fma() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         };
         // SAFETY: a null chain is the empty one.
         let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1619,6 +1627,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
     // SAFETY: a null chain is the empty one.
     let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1667,6 +1676,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1704,6 +1714,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            vs_reads_texture_bit: 0,
         },
         entry: empty_view(shader_kind::GEOMETRY),
     });
@@ -2068,6 +2079,7 @@ fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: true,
+        vs_reads_texture_bit: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with CBV(b0 @ offset 0) + UAV(u0 @ offset 1).

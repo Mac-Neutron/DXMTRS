@@ -38,6 +38,7 @@ use crate::{
 /// Pending full-texture copy into a `FLIP_DISCARD` swapchain backbuffer deferred until `Present`.
 pub struct DeferredPresentCopy {
     pub queue_pool_id: usize,
+    pub mtl_queue: Option<Obj>,
     pub timeline: Option<(Arc<Obj>, u64)>,
     pub src_tex: Arc<Texture>,
     pub dst_tex: Arc<Texture>,

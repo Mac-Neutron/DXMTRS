@@ -1815,6 +1815,7 @@ fn barrier_events_block_key(sub: &Submission, after: u32, until: u32, key: *cons
                 BarrierEventKind::Transition { key: k, .. } | BarrierEventKind::Uav { key: k } => {
                     k.is_null() || k == key
                 }
+                BarrierEventKind::Aliasing { .. } => false,
                 BarrierEventKind::Opaque { opacity } => opacity >= BarrierOpacity::ALWAYS,
             }
     }) {
@@ -2355,6 +2356,17 @@ fn apply_barrier_event(
                 active_discards.clear();
             } else {
                 active_discards.retain(|d| d.tex_ptr != key);
+            }
+        }
+        BarrierEventKind::Aliasing {
+            before_key,
+            after_key,
+            ..
+        } => {
+            if before_key.is_null() || after_key.is_null() {
+                active_discards.clear();
+            } else {
+                active_discards.retain(|d| d.tex_ptr != before_key && d.tex_ptr != after_key);
             }
         }
         BarrierEventKind::Opaque { .. } => {

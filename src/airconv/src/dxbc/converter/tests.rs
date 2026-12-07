@@ -340,3 +340,99 @@ fn store_uav_typed_texture_buffer_selects_all_ones_when_oob() {
         "{text}"
     );
 }
+
+#[test]
+fn vertex_pulling_caches_slot_entry_and_marks_invariant_load() {
+    use airconv_ir::{binding::FunctionSignatureDesc, handlers::SignatureHandler};
+
+    use crate::{
+        abi::Sm50IaInputElement,
+        air::signature::{Handles, create_function},
+        dxbc::{
+            replay::{InputLayout, Options, record},
+            resources::setup_io_registers,
+        },
+    };
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"vp_cache.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let elements = [
+        Sm50IaInputElement {
+            reg: 0,
+            slot: 0,
+            aligned_byte_offset: 0,
+            format: 31, // MTLAttributeFormatFloat4
+            bits: 0,
+        },
+        Sm50IaInputElement {
+            reg: 1,
+            slot: 0,
+            aligned_byte_offset: 16,
+            format: 31, // MTLAttributeFormatFloat4
+            bits: 0,
+        },
+    ];
+    let handlers = [
+        SignatureHandler::VertexInput {
+            reg: 0,
+            mask: 0xf,
+            component_type: 3, // COMPONENT_FLOAT
+            name: "POSITION".into(),
+        },
+        SignatureHandler::VertexInput {
+            reg: 1,
+            mask: 0xf,
+            component_type: 3,
+            name: "TEXCOORD".into(),
+        },
+    ];
+    let mut desc = FunctionSignatureDesc::default();
+    let replay = ok(record(
+        &handlers,
+        &mut desc,
+        &Options {
+            ia_layout: Some(InputLayout {
+                elements: &elements,
+                slot_mask: 0b1,
+            }),
+            pixel: None,
+            pull_mode_reg_mask: 0,
+            skip_vertex_output: false,
+        },
+    ));
+    let io_handles = Handles::default();
+    let (function, _entry) = ok(create_function(&m, &desc, b"vs_main", false, &io_handles));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0).with_fragment(false);
+    let mut res = Resources {
+        vertex_id_with_base: Some(cx.const_int(types.int, 0, false)),
+        ..Resources::default()
+    };
+    setup_io_registers(&mut res, &types, &b, 2, 0);
+    ok(replay.prologue(&air, function, &mut res));
+    b.ret_void();
+
+    let ir = String::from_utf8(m.print()).unwrap();
+    if module::wave3_opt_enabled() {
+        assert_eq!(
+            ir.matches("load ptr addrspace(1), ptr addrspace(2)")
+                .count(),
+            1,
+            "expected single cached vertex buffer base_addr load for shared slot 0:\n{ir}"
+        );
+        assert_eq!(
+            ir.matches("load i32, ptr addrspace(2)").count(),
+            1,
+            "expected single cached vertex buffer stride load for shared slot 0:\n{ir}"
+        );
+        assert_eq!(
+            ir.matches("!invariant.load").count(),
+            2,
+            "expected !invariant.load on both base_addr and stride loads:\n{ir}"
+        );
+    }
+}

@@ -34,8 +34,9 @@ use winemetal_sys::{
         SM50_INDEX_BUFFER_FORMAT_NONE, SM50_SHADER_COMMON, SM50_SHADER_IA_INPUT_LAYOUT,
         SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR,
         SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2, Sm50IaInputElement,
-        Sm50ShaderCommonData, Sm50ShaderIaInputLayoutData, Sm50ShaderPsoGeometryShaderData,
-        Sm50ShaderPsoPixelShaderData, Sm50ShaderPsoTessellatorData, Sm50ShaderRootSignatureData,
+        Sm50ShaderCommonData, Sm50ShaderCompilationArgumentData, Sm50ShaderIaInputLayoutData,
+        Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
+        Sm50ShaderPsoTessellatorData, Sm50ShaderRootSignatureData,
     },
 };
 use winemetal_wire::{
@@ -76,12 +77,17 @@ use crate::{
         root_blob, shader_blob,
     },
     root_signature::object::cast_root_signature,
-    shader_cache::{CachedShader, CompileTarget, FunctionKind, Sha1Digest, compile_function},
+    shader_cache::{
+        CachedShader, CompileTarget, FunctionKind, RecipeFunction, Sha1Digest, compile_function,
+        compile_recipe_function,
+    },
 };
 
 static TS_GLOBAL_MUTEX: Mutex<()> = Mutex::new(());
 
 const D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: u32 = 4;
+const REFL_WRITES_UAV: u32 = 1;
+const REFL_VS_READS_TEXTURE: u32 = 2;
 
 struct GeometryState {
     vertex_shader: Arc<CachedShader>,
@@ -163,8 +169,8 @@ pub fn apply_superset_key_to_info(
 /// Retained Metal pipeline descriptor and functions for lazy ICB / superset PSO compilation.
 pub struct GraphicsIcbRecipe {
     pub info: WMTRenderPipelineInfo,
-    pub vs_func: Obj,
-    pub ps_func: Option<Obj>,
+    pub vs_func: RecipeFunction,
+    pub ps_func: Option<RecipeFunction>,
     pub dual_source_blending: bool,
     pub capture_line: String,
     pub icb_pso: OnceLock<Option<Obj>>,
@@ -190,13 +196,27 @@ impl GraphicsIcbRecipe {
         let Some(metal) = dev.mtl.as_ref() else {
             return 0;
         };
-        let info = apply_superset_key_to_info(&self.info, key);
+        let Some(vs_obj) = self.vs_func.resolve(metal) else {
+            return 0;
+        };
+        let ps_obj = match self.ps_func.as_ref() {
+            Some(pf) => match pf.resolve(metal) {
+                Some(o) => Some(o),
+                None => return 0,
+            },
+            None => None,
+        };
+        let mut info = apply_superset_key_to_info(&self.info, key);
+        info.vertex_function = vs_obj.handle();
+        info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
         let mut err_handle = 0u64;
-        // SAFETY: `metal` is a live `MTLDevice`; `vs_func` and `ps_func` retain the shader
+        // SAFETY: `metal` is a live `MTLDevice`; `vs_obj` and `ps_obj` retain the shader
         // functions referenced by `info`, and `err_handle` is a stack out-pointer.
         let pso_handle = unsafe {
             MTLDevice_newRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
         };
+        drop(ps_obj);
+        drop(vs_obj);
         // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
         let err_obj = unsafe { Obj::adopt(err_handle) };
         // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
@@ -235,6 +255,7 @@ pub struct Graphics {
     pub device: *mut Device,
     pub is_compute: bool,
     pub desc_hash: u64,
+    pub cached_metal_hash: Option<u64>,
     pub pso: Option<Obj>,
     pub slot_mask: u32,
     pub fill_mode: u32,
@@ -249,6 +270,7 @@ pub struct Graphics {
     pub tessellation: bool,
     pub has_ps: bool,
     pub writes_uav: bool,
+    pub vs_reads_texture: bool,
     pub depth_reads: bool,
     pub depth_writes: bool,
     pub stencil_reads: bool,
@@ -271,6 +293,26 @@ impl ComRefCounted for Graphics {
 
 impl Drop for Graphics {
     fn drop(&mut self) {
+        if let Some(hash) = self.cached_metal_hash
+            && !self.device.is_null()
+        {
+            // SAFETY: `self.device` was `add_ref_com`'d when `self` was constructed and is live.
+            let dev = unsafe { &*self.device };
+            let evicted = {
+                let mut cache = lock(&dev.graphics_psos);
+                if let Some(entry) = cache.get_mut(&hash) {
+                    entry.live_refs = entry.live_refs.saturating_sub(1);
+                    if entry.live_refs == 0 {
+                        cache.remove(&hash)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(evicted);
+        }
         if !self.device.is_null() {
             // SAFETY: `self.device` was `add_ref_com`'d when `self` was constructed.
             unsafe { release_com(self.device) };
@@ -412,11 +454,18 @@ impl Graphics {
             return fallback;
         };
         let compiled = recipe.icb_pso.get_or_init(|| {
+            let vs_obj = recipe.vs_func.resolve(metal)?;
+            let ps_obj = match recipe.ps_func.as_ref() {
+                Some(pf) => Some(pf.resolve(metal)?),
+                None => None,
+            };
             let mut info = recipe.info;
+            info.vertex_function = vs_obj.handle();
+            info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
             info.support_indirect_command_buffers = 1;
             let mut err_handle = 0u64;
-            // SAFETY: `metal` is a live `MTLDevice`; `recipe.vs_func` and `recipe.ps_func`
-            // retain the Metal functions referenced by `info`; `err_handle` is a stack out-pointer.
+            // SAFETY: `metal` is a live `MTLDevice`; `vs_obj` and `ps_obj` retain the Metal
+            // functions referenced by `info`; `err_handle` is a stack out-pointer.
             let pso_handle = unsafe {
                 MTLDevice_newRenderPipelineState(
                     metal.handle(),
@@ -424,6 +473,8 @@ impl Graphics {
                     &raw mut err_handle,
                 )
             };
+            drop(ps_obj);
+            drop(vs_obj);
             // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
             let err_obj = unsafe { Obj::adopt(err_handle) };
             // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
@@ -457,6 +508,7 @@ impl Graphics {
             device: ptr::null_mut(),
             is_compute: false,
             desc_hash: 0,
+            cached_metal_hash: None,
             pso: None,
             slot_mask: 0,
             fill_mode: 0,
@@ -471,6 +523,7 @@ impl Graphics {
             tessellation: false,
             has_ps: false,
             writes_uav: false,
+            vs_reads_texture: false,
             depth_reads,
             depth_writes,
             stencil_reads,
@@ -1122,14 +1175,18 @@ fn initialize_dsso(
     ]
 }
 
-unsafe fn compile_pixel_shader(
+unsafe fn compile_pixel_shader_with<R>(
     dev: &Device,
-    metal: &Obj,
     desc: &GraphicsPipelineStateDesc,
     shader_ps: &mut CachedShader,
     colors: &[WMTColorAttachmentBlendInfo; 8],
     dual_source_blending: bool,
-) -> Result<Obj, Hresult> {
+    compile: impl FnOnce(
+        &mut CachedShader,
+        *mut Sm50ShaderCompilationArgumentData,
+        &CompileTarget<'_>,
+    ) -> Result<R, Hresult>,
+) -> Result<R, Hresult> {
     let mut common = Sm50ShaderCommonData {
         next: ptr::null_mut(),
         r#type: SM50_SHADER_COMMON,
@@ -1177,21 +1234,71 @@ unsafe fn compile_pixel_shader(
     };
     let d = shader_ps.digest();
     let ps_name = format!("ps_main{:02x}{:02x}{:02x}{:02x}", d[0], d[1], d[2], d[3]);
-    // SAFETY: `rootsig` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
+    let target = CompileTarget {
+        name: &ps_name,
+        stage: "ps",
+        metal_version: dev.metal_version,
+    };
+    compile(shader_ps, (&raw mut rootsig).cast(), &target)
+}
+
+unsafe fn compile_pixel_shader(
+    dev: &Device,
+    metal: &Obj,
+    desc: &GraphicsPipelineStateDesc,
+    shader_ps: &mut CachedShader,
+    colors: &[WMTColorAttachmentBlendInfo; 8],
+    dual_source_blending: bool,
+) -> Result<Obj, Hresult> {
+    let compile = |ps: &mut CachedShader, args, target: &CompileTarget<'_>| {
+        // SAFETY: `args` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain
+        // built by `compile_pixel_shader_with`.
+        unsafe {
+            compile_function(
+                metal,
+                &dev.shader_functions,
+                FunctionKind::Shader,
+                ps,
+                None,
+                args,
+                target,
+            )
+        }
+    };
+    // SAFETY: `desc`, `shader_ps`, and `colors` are valid per caller contract; `compile_pixel_shader_with`
+    // builds a valid `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
     unsafe {
-        compile_function(
-            metal,
-            &dev.shader_functions,
-            FunctionKind::Shader,
-            shader_ps,
-            None,
-            (&raw mut rootsig).cast(),
-            &CompileTarget {
-                name: &ps_name,
-                stage: "ps",
-                metal_version: dev.metal_version,
-            },
-        )
+        compile_pixel_shader_with(dev, desc, shader_ps, colors, dual_source_blending, compile)
+    }
+}
+
+unsafe fn compile_pixel_shader_recipe(
+    dev: &Device,
+    metal: &Obj,
+    desc: &GraphicsPipelineStateDesc,
+    shader_ps: &mut CachedShader,
+    colors: &[WMTColorAttachmentBlendInfo; 8],
+    dual_source_blending: bool,
+) -> Result<(Obj, RecipeFunction), Hresult> {
+    let compile = |ps: &mut CachedShader, args, target: &CompileTarget<'_>| {
+        // SAFETY: `args` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain
+        // built by `compile_pixel_shader_with`.
+        unsafe {
+            compile_recipe_function(
+                metal,
+                &dev.shader_functions,
+                FunctionKind::Shader,
+                ps,
+                None,
+                args,
+                target,
+            )
+        }
+    };
+    // SAFETY: `desc`, `shader_ps`, and `colors` are valid per caller contract; `compile_pixel_shader_with`
+    // builds a valid `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
+    unsafe {
+        compile_pixel_shader_with(dev, desc, shader_ps, colors, dual_source_blending, compile)
     }
 }
 
@@ -1600,9 +1707,11 @@ pub struct CachedGraphicsPso {
     pub pso: Obj,
     pub slot_mask: u32,
     pub writes_uav: bool,
+    pub vs_reads_texture: bool,
     pub vertex_digest: Sha1Digest,
     pub pixel_digest: Sha1Digest,
     pub icb_recipe: Option<Arc<GraphicsIcbRecipe>>,
+    pub live_refs: usize,
 }
 
 enum CompiledPipelineStage {
@@ -1614,6 +1723,7 @@ enum CompiledPipelineStage {
 struct CompiledPipeline {
     slot_mask: u32,
     writes_uav: bool,
+    vs_reads_texture: bool,
     stage: CompiledPipelineStage,
     threads_per_patch: u32,
     patch_per_group: u32,
@@ -1678,8 +1788,9 @@ unsafe fn build_geometry_pso(
     let rootsig_blob = rs_blob.map_or_else(|| vertex_bytes.to_vec(), <[u8]>::to_vec);
     let (mut pixel_shader_opt, pixel_refl) =
         reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
-    let writes_uav =
-        vertex_refl.writes_uav != 0 || geometry_refl.writes_uav != 0 || pixel_refl.writes_uav != 0;
+    let writes_uav = ((vertex_refl.writes_uav | geometry_refl.writes_uav | pixel_refl.writes_uav)
+        & REFL_WRITES_UAV)
+        != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
@@ -1764,6 +1875,7 @@ unsafe fn build_geometry_pso(
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
+        vs_reads_texture: true,
         stage: CompiledPipelineStage::Geometry,
         threads_per_patch: 0,
         patch_per_group: 0,
@@ -1860,10 +1972,12 @@ unsafe fn build_tessellation_pso(
         .to_vec();
     let (mut pixel_shader_opt, pixel_refl) =
         reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
-    let writes_uav = vertex_refl.writes_uav != 0
-        || hull_refl.writes_uav != 0
-        || domain_refl.writes_uav != 0
-        || pixel_refl.writes_uav != 0;
+    let writes_uav = ((vertex_refl.writes_uav
+        | hull_refl.writes_uav
+        | domain_refl.writes_uav
+        | pixel_refl.writes_uav)
+        & REFL_WRITES_UAV)
+        != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
@@ -1951,6 +2065,7 @@ unsafe fn build_tessellation_pso(
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
+        vs_reads_texture: true,
         stage: CompiledPipelineStage::Tessellation,
         threads_per_patch,
         patch_per_group,
@@ -2026,8 +2141,8 @@ unsafe fn build_vertex_pso(
         bytecode_length: rs_len,
     };
     // SAFETY: `rootsig` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
-    let vs_func = unsafe {
-        compile_function(
+    let (vs_obj, vs_func) = unsafe {
+        compile_recipe_function(
             metal,
             &dev.shader_functions,
             FunctionKind::Shader,
@@ -2045,7 +2160,8 @@ unsafe fn build_vertex_pso(
 
     let (mut pixel_shader_opt, pixel_refl) =
         reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
-    let writes_uav = vertex_refl.writes_uav != 0 || pixel_refl.writes_uav != 0;
+    let writes_uav = ((vertex_refl.writes_uav | pixel_refl.writes_uav) & REFL_WRITES_UAV) != 0;
+    let vs_reads_texture = (vertex_refl.writes_uav & REFL_VS_READS_TEXTURE) != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
@@ -2076,18 +2192,20 @@ unsafe fn build_vertex_pso(
     }
 
     let mut pixel_digest = [0u8; 20];
-    let ps_func = if let Some(pixel_shader) = pixel_shader_opt.as_mut() {
+    let (ps_obj, ps_func) = if let Some(pixel_shader) = pixel_shader_opt.as_mut() {
         let ps_mut = Arc::get_mut(pixel_shader).ok_or(E_FAIL)?;
         // SAFETY: `metal`, `d`, `ps_mut`, and `info.colors` are valid.
-        let f = unsafe { compile_pixel_shader(dev, metal, d, ps_mut, &info.colors, dual_source) }?;
+        let (f, rf) = unsafe {
+            compile_pixel_shader_recipe(dev, metal, d, ps_mut, &info.colors, dual_source)
+        }?;
         pixel_digest = *ps_mut.digest();
-        Some(f)
+        (Some(f), Some(rf))
     } else {
-        None
+        (None, None)
     };
 
-    info.vertex_function = vs_func.handle();
-    info.fragment_function = ps_func.as_ref().map_or(0, Obj::handle);
+    info.vertex_function = vs_obj.handle();
+    info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
     info.immutable_vertex_buffers = IMMUTABLE_VERTEX_BUFFERS;
     info.immutable_fragment_buffers = IMMUTABLE_ROOT_BUFFERS;
     let mut err_handle = 0u64;
@@ -2095,6 +2213,8 @@ unsafe fn build_vertex_pso(
     let pso_handle = unsafe {
         MTLDevice_newRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
     };
+    drop(ps_obj);
+    drop(vs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
     // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
@@ -2106,8 +2226,11 @@ unsafe fn build_vertex_pso(
         return Err(E_FAIL);
     };
     name_pipeline(p.handle(), capture_line.clone());
+    let mut recipe_info = info;
+    recipe_info.vertex_function = 0;
+    recipe_info.fragment_function = 0;
     let icb_recipe = Arc::new(GraphicsIcbRecipe {
-        info,
+        info: recipe_info,
         vs_func,
         ps_func,
         dual_source_blending: dual_source,
@@ -2118,6 +2241,7 @@ unsafe fn build_vertex_pso(
     Ok(CompiledPipeline {
         slot_mask,
         writes_uav,
+        vs_reads_texture,
         stage: CompiledPipelineStage::Standard,
         threads_per_patch: 0,
         patch_per_group: 0,
@@ -2234,14 +2358,18 @@ pub unsafe fn create_graphics_pipeline_state(
     let metal_pso_hash = unsafe { hash_graphics_metal_pso_desc(desc) };
     let standard = !has_bytecode(&d.gs) && !tessellation;
     let cached = if standard {
-        let cache = lock(&dev.graphics_psos);
-        cache.get(&metal_pso_hash).map(|cached| {
+        let mut cache = lock(&dev.graphics_psos);
+        cache.get_mut(&metal_pso_hash).map(|cached| {
             // SAFETY: the cached `Obj` holds a live Metal pipeline.
             let pso = unsafe { Obj::retain(cached.pso.handle()) };
+            if pso.is_some() {
+                cached.live_refs += 1;
+            }
             (
                 pso,
                 cached.slot_mask,
                 cached.writes_uav,
+                cached.vs_reads_texture,
                 cached.vertex_digest,
                 cached.pixel_digest,
                 cached.icb_recipe.clone(),
@@ -2251,62 +2379,79 @@ pub unsafe fn create_graphics_pipeline_state(
         None
     };
 
-    let compiled =
-        if let Some((pso, slot_mask, writes_uav, vertex_digest, pixel_digest, icb_recipe)) = cached
-        {
-            CompiledPipeline {
-                slot_mask,
-                writes_uav,
-                stage: CompiledPipelineStage::Standard,
-                threads_per_patch: 0,
-                patch_per_group: 0,
-                mtl_pso: pso,
-                geometry_variants: [const { None }; 6],
-                geometry_state: None,
-                tessellation_variants: [const { None }; 3],
-                tessellation_state: None,
-                vertex_digest,
-                pixel_digest,
-                geometry_digest: [0; 20],
-                icb_recipe,
+    let mut cached_metal_hash = None;
+    let compiled = if let Some((
+        Some(pso),
+        slot_mask,
+        writes_uav,
+        vs_reads_texture,
+        vertex_digest,
+        pixel_digest,
+        icb_recipe,
+    )) = cached
+    {
+        cached_metal_hash = Some(metal_pso_hash);
+        CompiledPipeline {
+            slot_mask,
+            writes_uav,
+            vs_reads_texture,
+            stage: CompiledPipelineStage::Standard,
+            threads_per_patch: 0,
+            patch_per_group: 0,
+            mtl_pso: Some(pso),
+            geometry_variants: [const { None }; 6],
+            geometry_state: None,
+            tessellation_variants: [const { None }; 3],
+            tessellation_state: None,
+            vertex_digest,
+            pixel_digest,
+            geometry_digest: [0; 20],
+            icb_recipe,
+        }
+    } else {
+        let compiled = if standard {
+            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+            unsafe { build_vertex_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
+        } else if tessellation {
+            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+            unsafe {
+                build_tessellation_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
             }
         } else {
-            let compiled = if standard {
-                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-                unsafe { build_vertex_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
-            } else if tessellation {
-                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-                unsafe {
-                    build_tessellation_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
+            // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
+            unsafe { build_geometry_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line) }
+        };
+        let compiled = match compiled {
+            Ok(c) => c,
+            Err(hr) => return hr,
+        };
+        if standard && let Some(pso) = compiled.mtl_pso.as_ref() {
+            let mut cache = lock(&dev.graphics_psos);
+            match cache.entry(metal_pso_hash) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().live_refs += 1;
+                    cached_metal_hash = Some(metal_pso_hash);
                 }
-            } else {
-                // SAFETY: `dev`, `metal`, `d`, and `input_elems_slice` are valid.
-                unsafe {
-                    build_geometry_pso(dev, metal, d, input_elems_slice, rs_blob, capture_line)
-                }
-            };
-            let compiled = match compiled {
-                Ok(c) => c,
-                Err(hr) => return hr,
-            };
-            if standard && let Some(pso) = compiled.mtl_pso.as_ref() {
-                // SAFETY: `pso` is live; the cache takes a reference of its own.
-                if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
-                    lock(&dev.graphics_psos).insert(
-                        metal_pso_hash,
-                        CachedGraphicsPso {
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // SAFETY: `pso` is live; the cache takes a reference of its own.
+                    if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
+                        entry.insert(CachedGraphicsPso {
                             pso: cached_pso,
                             slot_mask: compiled.slot_mask,
                             writes_uav: compiled.writes_uav,
+                            vs_reads_texture: compiled.vs_reads_texture,
                             vertex_digest: compiled.vertex_digest,
                             pixel_digest: compiled.pixel_digest,
                             icb_recipe: compiled.icb_recipe.clone(),
-                        },
-                    );
+                            live_refs: 1,
+                        });
+                        cached_metal_hash = Some(metal_pso_hash);
+                    }
                 }
             }
-            compiled
-        };
+        }
+        compiled
+    };
 
     let depth_stencil_states = initialize_dsso(dev, metal, d);
     if recording_on() {
@@ -2370,6 +2515,7 @@ pub unsafe fn create_graphics_pipeline_state(
         device: device_ptr,
         is_compute: false,
         desc_hash,
+        cached_metal_hash,
         pso: compiled.mtl_pso,
         slot_mask: compiled.slot_mask,
         fill_mode,
@@ -2384,6 +2530,7 @@ pub unsafe fn create_graphics_pipeline_state(
         tessellation,
         has_ps: !pixel_bytes.is_empty(),
         writes_uav: compiled.writes_uav,
+        vs_reads_texture: compiled.vs_reads_texture,
         depth_reads,
         depth_writes,
         stencil_reads,
@@ -2416,6 +2563,7 @@ impl Graphics {
             device: ptr::null_mut(),
             is_compute: false,
             desc_hash: 0,
+            cached_metal_hash: None,
             pso,
             slot_mask: 0,
             fill_mode: 0,
@@ -2430,6 +2578,7 @@ impl Graphics {
             tessellation: false,
             has_ps: false,
             writes_uav: false,
+            vs_reads_texture: false,
             depth_reads: false,
             depth_writes: false,
             stencil_reads: false,

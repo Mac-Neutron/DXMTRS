@@ -363,6 +363,24 @@ fn build_msl_source(
     }
     source.push_str("cmd.reset();\n");
     source.push_str("if (i >= count) return;\n");
+    match command_type {
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW => {
+            source.push_str(
+                "if (arg.draw.instance_count == 0 || arg.draw.vertex_count_per_instance == 0) return;\n",
+            );
+        }
+        D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED => {
+            source.push_str(
+                "if (arg.draw_indexed.instance_count == 0 || arg.draw_indexed.index_count_per_instance == 0) return;\n",
+            );
+        }
+        D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH => {
+            source.push_str(
+                "if (arg.dispatch.x == 0 || arg.dispatch.y == 0 || arg.dispatch.z == 0) return;\n",
+            );
+        }
+        _ => {}
+    }
     source.push_str(
         "device ulong * rootsig_qwords = command_data.rootsig_qwords + (i * command_data.rootsig_qwords_stride);\n",
     );

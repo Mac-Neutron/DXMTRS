@@ -2095,3 +2095,51 @@ fn fast_blit_allows_sdr_zero_hdr_metadata_and_unscaled_scrgb() {
     assert!(!p.state().fast_blit, "HDR_PQ must not enable fast_blit");
     p.frame_done(frame3);
 }
+
+#[test]
+fn warm_prebuilds_pipelines_and_prefetches_without_advancing_frame_id() {
+    let _serial = serial();
+    reset();
+    let desc = PresenterDesc {
+        device: DEVICE,
+        layer: LAYER,
+        library: LIBRARY,
+        scale_factor: 1.0,
+        sample_count: 1,
+    };
+    // SAFETY: the fakes' objects, alive for the test.
+    let p = unsafe { Presenter::with_prefetch(&desc, true) };
+    assert!(p.change_layer_properties(
+        WMT_PIXEL_FORMAT_BGRA8_UNORM,
+        WMT_COLOR_SPACE_SRGB,
+        320.0,
+        240.0,
+        1,
+    ));
+    let _ = take();
+
+    p.warm();
+    assert_eq!(p.state().frame_requested, 0);
+    let warm_log = take();
+    assert_eq!(pipelines_built(&warm_log), 2, "{warm_log}");
+    assert!(
+        warm_log.contains("MetalLayer_setProps layer") && warm_log.contains("drawable=320x240"),
+        "{warm_log}"
+    );
+    assert!(
+        warm_log.contains("MetalLayer_setColorSpace layer sRGB"),
+        "{warm_log}"
+    );
+
+    let _ = take();
+    let (frame_id, _) = p.synchronize();
+    assert_eq!(frame_id, 1);
+    let sync_log = take();
+    assert_eq!(pipelines_built(&sync_log), 0, "{sync_log}");
+
+    let drawable = p.acquire_drawable();
+    assert!(drawable.is_some());
+    p.frame_done(frame_id);
+    drop(drawable);
+    drop(p);
+}

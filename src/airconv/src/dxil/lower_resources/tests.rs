@@ -183,6 +183,7 @@ fn make_shader(entry: EntryInfo) -> DxilShader {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     }
 }
 
@@ -1075,6 +1076,7 @@ fn compile_rw_uav_cs(mode: &str) -> String {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: true,
+        vs_reads_texture_bit: 0,
     };
     // RTS0 1.0: 1 descriptor table with 1 UAV range (u0..u{range_size - 1}).
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 1, range_size, 0, 0, 0];
@@ -1742,6 +1744,7 @@ fn compile_static_sampler_ps(mip_lod_bias: f32) -> String {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        vs_reads_texture_bit: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with 2 SRVs (t0..t1) + 1 static sampler (s0).
@@ -2729,4 +2732,163 @@ fn raw_buffer_loads_do_not_emit_cluster_cfg_diamonds() {
         "expected zext i32 ... to i64 byte-offset GEP:\n{ir}"
     );
     assert!(ir.contains("getelementptr i8, ptr addrspace(1)"), "{ir}");
+}
+
+#[test]
+fn structured_buffer_load_uses_natural_alignment_up_to_16_bytes() {
+    let align_case = |kind: u32, stride: u32, eoff: u64| -> (u32, String) {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"struct_align.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let handle_ty = tcx.ptr(tcx.int(8), 0);
+        let byte_ty = tcx.int(8);
+        let bool_ty = tcx.int(1);
+        let int_ty = tcx.int(32);
+        let long_ty = tcx.int(64);
+        let float_ty = tcx.float();
+        let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+        let function = ok(m.add_function(
+            b"main",
+            tcx.function(
+                tcx.void(),
+                &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+                false,
+            ),
+        ));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(entry_bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+        let idx = function.param(tcx, 2).unwrap();
+        let out_ptr = function.param(tcx, 3).unwrap();
+
+        let bindings = StubBindings {
+            buf: Some(function.param(tcx, 0).unwrap()),
+            buf_meta: Some(function.param(tcx, 1).unwrap()),
+            ..StubBindings::default()
+        };
+        let create_handle = declare_dx_op(
+            &m,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let srv_h = b.call(
+            create_handle,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let resret = tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+        let raw_fn = declare_dx_op(
+            &m,
+            b"dx.op.rawBufferLoad.f32",
+            resret,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+        let call = b.call(
+            raw_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                srv_h,
+                idx,
+                cx.const_int(int_ty, eoff, false),
+                cx.const_int(byte_ty, 0xf, false),
+                cx.const_int(int_ty, 4, false),
+            ],
+        );
+        b.aligned_store(b.extract_value(call, 0), out_ptr, 4);
+        b.ret_void();
+
+        let resource = Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        };
+        let view = Handle {
+            cls: resource_class::SRV,
+            range: 0,
+            index: cx.const_int(int_ty, 0, false),
+            resource: &resource,
+        };
+        let computed = effective_struct_load_alignment(&view, call, Some(4), 4);
+
+        let mut entry = make_entry();
+        entry.resources = vec![resource];
+        let shader = make_shader(entry);
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+        };
+        // SAFETY: `call` is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+        // SAFETY: `function` is live and handle calls are unused after lowering.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        (computed, String::from_utf8(m.print()).unwrap())
+    };
+
+    if module::wave3_opt_enabled() {
+        let (align_16, ir_16) = align_case(resource_kind::STRUCTURED_BUFFER, 16, 0);
+        assert_eq!(align_16, 16);
+        assert!(
+            ir_16.contains("load <4 x float>, ptr addrspace(1) "),
+            "{ir_16}"
+        );
+        assert!(ir_16.contains(", align 16"), "{ir_16}");
+
+        let (align_688_448, ir_688_448) = align_case(resource_kind::STRUCTURED_BUFFER, 688, 448);
+        assert_eq!(align_688_448, 16);
+        assert!(
+            ir_688_448.contains("load <4 x float>, ptr addrspace(1) "),
+            "{ir_688_448}"
+        );
+        assert!(ir_688_448.contains(", align 16"), "{ir_688_448}");
+
+        let (align_688_4, ir_688_4) = align_case(resource_kind::STRUCTURED_BUFFER, 688, 4);
+        assert_eq!(align_688_4, 4);
+        assert!(
+            ir_688_4.contains("load <4 x float>, ptr addrspace(1) "),
+            "{ir_688_4}"
+        );
+        assert!(ir_688_4.contains(", align 4"), "{ir_688_4}");
+
+        let (align_raw, ir_raw) = align_case(resource_kind::RAW_BUFFER, 0, 0);
+        assert_eq!(align_raw, 4);
+        assert!(
+            ir_raw.contains("load <4 x float>, ptr addrspace(1) "),
+            "{ir_raw}"
+        );
+        assert!(ir_raw.contains(", align 4"), "{ir_raw}");
+    }
 }

@@ -50,13 +50,16 @@ use crate::{
         root_blob, shader_blob,
     },
     root_signature::object::cast_root_signature,
-    shader_cache::{CachedShader, CompileTarget, FunctionKind, Sha1Digest, compile_function},
+    shader_cache::{
+        CachedShader, CompileTarget, FunctionKind, RecipeFunction, Sha1Digest,
+        compile_recipe_function,
+    },
 };
 
 /// Retained Metal compute pipeline descriptor and function for lazy ICB PSO compilation.
 pub struct ComputeIcbRecipe {
     pub info: WMTComputePipelineInfo,
-    pub cs_func: Obj,
+    pub cs_func: RecipeFunction,
     pub icb_pso: OnceLock<Option<Obj>>,
 }
 
@@ -69,6 +72,7 @@ pub struct Compute {
     pub device: *mut Device,
     pub is_compute: bool,
     pub desc_hash: u64,
+    pub cached_desc_hash: Option<u64>,
     pub pso: Option<Obj>,
     pub threadgroup_size: WMTSize,
     pub icb_recipe: Option<Arc<ComputeIcbRecipe>>,
@@ -94,10 +98,12 @@ impl Compute {
             return fallback;
         };
         let compiled = recipe.icb_pso.get_or_init(|| {
+            let cs_obj = recipe.cs_func.resolve(metal)?;
             let mut info = recipe.info;
+            info.compute_function = cs_obj.handle();
             info.support_indirect_command_buffers = 1;
             let mut err_handle = 0u64;
-            // SAFETY: `metal` is a live `MTLDevice`; `recipe.cs_func` retains the compute
+            // SAFETY: `metal` is a live `MTLDevice`; `cs_obj` retains the compute
             // function referenced by `info`; `err_handle` is a stack out-pointer.
             let pso_handle = unsafe {
                 create_compute_pipeline_state_with_hint(
@@ -107,6 +113,7 @@ impl Compute {
                     &raw mut err_handle,
                 )
             };
+            drop(cs_obj);
             // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
             let err_obj = unsafe { Obj::adopt(err_handle) };
             // SAFETY: `pso_handle` is 0 or a newly retained `MTLComputePipelineState` handle.
@@ -131,6 +138,26 @@ impl ComRefCounted for Compute {
 
 impl Drop for Compute {
     fn drop(&mut self) {
+        if let Some(hash) = self.cached_desc_hash
+            && !self.device.is_null()
+        {
+            // SAFETY: `self.device` was `add_ref_com`'d when `self` was constructed and is live.
+            let dev = unsafe { &*self.device };
+            let evicted = {
+                let mut cache = lock(&dev.compute_psos);
+                if let Some(entry) = cache.get_mut(&hash) {
+                    entry.live_refs = entry.live_refs.saturating_sub(1);
+                    if entry.live_refs == 0 {
+                        cache.remove(&hash)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+            drop(evicted);
+        }
         if !self.device.is_null() {
             // SAFETY: `self.device` was `add_ref_com`'d when `self` was constructed.
             unsafe { release_com(self.device) };
@@ -385,8 +412,8 @@ unsafe fn initialize_compute(
         return Err(E_FAIL);
     };
     // SAFETY: `common` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
-    let cs_func = unsafe {
-        compile_function(
+    let (cs_obj, cs_func) = unsafe {
+        compile_recipe_function(
             metal,
             &dev.shader_functions,
             FunctionKind::Shader,
@@ -402,7 +429,7 @@ unsafe fn initialize_compute(
     }?;
     let digest_cs = *cs_mut.digest();
 
-    let info = compute_pipeline_info(cs_func.handle(), threadgroup_size);
+    let info = compute_pipeline_info(cs_obj.handle(), threadgroup_size);
     let mut err_handle = 0u64;
     // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
     let pso_handle = unsafe {
@@ -413,6 +440,7 @@ unsafe fn initialize_compute(
             &raw mut err_handle,
         )
     };
+    drop(cs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
     // SAFETY: `pso_handle` is 0 or a newly retained `MTLComputePipelineState` handle.
@@ -423,8 +451,10 @@ unsafe fn initialize_compute(
         crate::err!("Failed to create compute PSO: {msg}");
         return Err(E_FAIL);
     };
+    let mut recipe_info = info;
+    recipe_info.compute_function = 0;
     let icb_recipe = Arc::new(ComputeIcbRecipe {
-        info,
+        info: recipe_info,
         cs_func,
         icb_pso: OnceLock::new(),
     });
@@ -441,6 +471,7 @@ pub struct CachedComputePso {
     pub threadgroup_size: WMTSize,
     pub digest: Sha1Digest,
     pub icb_recipe: Option<Arc<ComputeIcbRecipe>>,
+    pub live_refs: usize,
 }
 
 /// # Safety
@@ -466,10 +497,13 @@ pub unsafe fn create_compute_pipeline_state(
     // SAFETY: `desc` is valid.
     let desc_hash = unsafe { hash_compute_desc(desc) };
     let cached = {
-        let cache = lock(&dev.compute_psos);
-        cache.get(&desc_hash).map(|cached| {
+        let mut cache = lock(&dev.compute_psos);
+        cache.get_mut(&desc_hash).map(|cached| {
             // SAFETY: the cached `Obj` holds a live Metal pipeline.
             let pso = unsafe { Obj::retain(cached.pso.handle()) };
+            if pso.is_some() {
+                cached.live_refs += 1;
+            }
             (
                 pso,
                 cached.threadgroup_size,
@@ -478,8 +512,10 @@ pub unsafe fn create_compute_pipeline_state(
             )
         })
     };
+    let mut cached_desc_hash = None;
     let (mtl_pso, threadgroup_size, digest_cs, icb_recipe) =
         if let Some((Some(pso), tg, digest, icb_recipe)) = cached {
+            cached_desc_hash = Some(desc_hash);
             (pso, tg, digest, icb_recipe)
         } else {
             // SAFETY: `dev` and `d` are valid.
@@ -488,18 +524,27 @@ pub unsafe fn create_compute_pipeline_state(
                 Err(hr) => return hr,
             };
             let icb_recipe = Some(icb_recipe);
-            // SAFETY: `pso` is live; the cache takes a reference of its own.
-            if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
-                lock(&dev.compute_psos).insert(
-                    desc_hash,
-                    CachedComputePso {
-                        pso: cached_pso,
-                        threadgroup_size: tg,
-                        digest,
-                        icb_recipe: icb_recipe.clone(),
-                    },
-                );
+            let mut cache = lock(&dev.compute_psos);
+            match cache.entry(desc_hash) {
+                std::collections::hash_map::Entry::Occupied(mut entry) => {
+                    entry.get_mut().live_refs += 1;
+                    cached_desc_hash = Some(desc_hash);
+                }
+                std::collections::hash_map::Entry::Vacant(entry) => {
+                    // SAFETY: `pso` is live; the cache takes a reference of its own.
+                    if let Some(cached_pso) = unsafe { Obj::retain(pso.handle()) } {
+                        entry.insert(CachedComputePso {
+                            pso: cached_pso,
+                            threadgroup_size: tg,
+                            digest,
+                            icb_recipe: icb_recipe.clone(),
+                            live_refs: 1,
+                        });
+                        cached_desc_hash = Some(desc_hash);
+                    }
+                }
             }
+            drop(cache);
             (pso, tg, digest, icb_recipe)
         };
     if recording_on() {
@@ -519,6 +564,7 @@ pub unsafe fn create_compute_pipeline_state(
         device: device_ptr,
         is_compute: true,
         desc_hash,
+        cached_desc_hash,
         pso: Some(mtl_pso),
         threadgroup_size,
         icb_recipe,

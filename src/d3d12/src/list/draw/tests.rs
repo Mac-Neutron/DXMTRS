@@ -95,6 +95,7 @@ fn new_test_compute_pso() -> Compute {
         device: ptr::null_mut(),
         is_compute: true,
         desc_hash: 0,
+        cached_desc_hash: None,
         pso,
         threadgroup_size: WMTSize {
             width: 4,
@@ -150,6 +151,8 @@ fn new_test_allocator(list_type: u32) -> *mut Allocator {
         icb: Vec::new(),
         icb_free: FxHashMap::default(),
         kept_textures: Vec::new(),
+        kept_psos: Vec::with_capacity(64),
+        last_kept_pso: 0,
         clear_uav: None,
         clear_rtv: None,
         copy_temp_allocator: None,

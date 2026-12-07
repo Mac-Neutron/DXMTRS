@@ -926,7 +926,7 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
     // SAFETY: `next_enc` holds the single timestamp sample (`num_samples == 1`).
     assert_eq!(unsafe { (*next_enc).num_samples }, 1);
 
-    // 3. CopyResource(backbuffer, placed_src) must NOT defer (`deferred_present_copy == None`).
+    // 3. CopyResource(backbuffer, placed_src) with GPU_PRIVATE also defers.
     // SAFETY: `raw_list`, `dst_res`, and `src_placed` are valid test objects.
     unsafe {
         copy_resource(
@@ -936,15 +936,20 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
         );
     }
     src_placed.placed_heap = ptr::null_mut();
-    // SAFETY: `alloc_ptr` has active Blit encoder for the non-deferred placed copy.
+    // SAFETY: `alloc_ptr` has active Blit encoder for the deferred placed GPU_PRIVATE copy.
     let placed_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
     assert!(!placed_blit_ptr.is_null());
     // SAFETY: `placed_blit_ptr` points to active `BlitEncoderData`.
     let placed_has_dpc = unsafe { &*placed_blit_ptr }.deferred_present_copy.is_some();
-    assert!(!placed_has_dpc, "placed-heap source must NOT be deferred");
+    assert!(
+        placed_has_dpc,
+        "placed-heap GPU_PRIVATE source must be deferred"
+    );
 
-    // 4. CopyResource(backbuffer, non_default_or_shared_src) must NOT defer.
-    src_committed.heap_props.r#type = 2; // D3D12_HEAP_TYPE_UPLOAD
+    // 4. Placed backbuffer destination and non-PRIVATE source must NOT defer.
+    // SAFETY: `alloc_ptr` is uniquely held during test recording.
+    unsafe { (*alloc_ptr).invalidate_current_pass() };
+    dst_res.placed_heap = ptr::without_provenance_mut::<HeapObject>(0xDEAD_1000);
     // SAFETY: `raw_list`, `dst_res`, and `src_committed` are valid test objects.
     unsafe {
         copy_resource(
@@ -953,13 +958,21 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
             (&raw mut *src_committed).cast(),
         );
     }
-    // SAFETY: `alloc_ptr` has active Blit encoder for the non-deferred upload copy.
-    let upload_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
-    assert!(!upload_blit_ptr.is_null());
-    // SAFETY: `upload_blit_ptr` points to active `BlitEncoderData`.
-    let upload_has_dpc = unsafe { &*upload_blit_ptr }.deferred_present_copy.is_some();
-    assert!(!upload_has_dpc, "non-DEFAULT source must NOT be deferred");
+    dst_res.placed_heap = ptr::null_mut();
+    // SAFETY: `alloc_ptr` has active Blit encoder for the non-deferred placed-dst copy.
+    let dst_placed_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
+    assert!(!dst_placed_blit_ptr.is_null());
+    // SAFETY: `dst_placed_blit_ptr` points to active `BlitEncoderData`.
+    let dst_placed_has_dpc = unsafe { &*dst_placed_blit_ptr }
+        .deferred_present_copy
+        .is_some();
+    assert!(
+        !dst_placed_has_dpc,
+        "placed-heap destination must NOT be deferred"
+    );
 
+    // SAFETY: `alloc_ptr` is uniquely held during test recording.
+    unsafe { (*alloc_ptr).invalidate_current_pass() };
     let shared_src_tex = Arc::new(Texture::new(info, dev));
     let _ = shared_src_tex.rename(shared_src_tex.allocate(TextureAllocationFlags::SHARED));
     src_committed.heap_props.r#type = 1; // D3D12_HEAP_TYPE_DEFAULT
@@ -978,6 +991,312 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
     // SAFETY: `shared_blit_ptr` points to active `BlitEncoderData`.
     let shared_has_dpc = unsafe { &*shared_blit_ptr }.deferred_present_copy.is_some();
     assert!(!shared_has_dpc, "non-PRIVATE source must NOT be deferred");
+
+    // SAFETY: `raw_list` is open.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+}
+
+#[test]
+fn copy_resource_defers_placed_gpu_private_src_with_zero_heap_type() {
+    use std::sync::Arc;
+
+    use dxmt_core::resource::{Texture, TextureAllocationFlags};
+    use winemetal_wire::{WMT_TEXTURE_TYPE2D, WMTTextureInfo};
+
+    use crate::{
+        abi::{
+            pipeline::SampleDesc,
+            resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
+            vtbl::ID3D12Resource2Vtbl,
+        },
+        allocator::Allocator,
+        encoder::BlitEncoderData,
+        heap::HeapObject,
+        list::{copy::copy_resource, state::close},
+        resource::Resource,
+    };
+
+    let harness = CopyTestHarness::new(None, 64);
+    let raw_list = harness.raw_list;
+    let alloc_ptr = harness.raw_alloc.cast::<Allocator>();
+    // SAFETY: `harness.dev_ptr` is live with valid `mtl`.
+    let dev = unsafe { (*harness.dev_ptr).mtl.as_ref() }.expect("mtl");
+    let info = WMTTextureInfo {
+        pixel_format: 70,
+        width: 16,
+        height: 16,
+        depth: 1,
+        array_length: 1,
+        bits: (WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    let src_tex = Arc::new(Texture::new(info, dev));
+    let _ = src_tex.rename(src_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
+    let dst_tex = Arc::new(Texture::new(info, dev));
+    let _ = dst_tex.rename(dst_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
+
+    // SAFETY: placeholder vtable for test `Resource`s.
+    let res_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    let make_desc = || ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_desc: SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0,
+        flags: 0,
+    };
+    let mut src_placed = Box::new(Resource {
+        vtbl: res_vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(src_tex),
+        buffer: None,
+        placed_heap: ptr::without_provenance_mut::<HeapObject>(0xDEAD_2000),
+        placed_offset: 0,
+        placed_size: 4096,
+        swapchain_flip_discard_queue: None,
+        desc: make_desc(),
+        heap_props: HeapProperties {
+            r#type: 0,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+    });
+    let mut dst_res = Box::new(Resource {
+        vtbl: res_vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(dst_tex),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: Some(7),
+        desc: make_desc(),
+        heap_props: HeapProperties {
+            r#type: 1,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+    });
+
+    // SAFETY: `raw_list`, `dst_res`, and `src_placed` are valid test objects.
+    unsafe {
+        copy_resource(
+            raw_list,
+            (&raw mut *dst_res).cast(),
+            (&raw mut *src_placed).cast(),
+        );
+    }
+    src_placed.placed_heap = ptr::null_mut();
+
+    // SAFETY: `alloc_ptr` has an active `BlitEncoderData`.
+    let blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
+    assert!(!blit_ptr.is_null());
+    // SAFETY: `blit_ptr` points to the active `BlitEncoderData`.
+    let blit = unsafe { &*blit_ptr };
+    let dpc = blit
+        .deferred_present_copy
+        .as_ref()
+        .expect("placed GPU_PRIVATE source must populate deferred_present_copy");
+    assert_eq!(dpc.queue_pool_id, 7);
+    assert_ne!(dpc.src_handle, 0);
+    assert_ne!(dpc.dst_handle, 0);
+
+    // SAFETY: `raw_list` is open.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+}
+
+#[test]
+fn copy_texture_region_defers_full_texture_and_skips_partial_sub_box() {
+    use std::sync::Arc;
+
+    use dxmt_core::resource::{Texture, TextureAllocationFlags};
+    use winemetal_wire::{WMT_TEXTURE_TYPE2D, WMTTextureInfo};
+
+    use super::copy_texture_region;
+    use crate::{
+        abi::{
+            list_ops::{
+                D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX, TextureCopyLocation,
+                TextureCopyLocationBody,
+            },
+            pipeline::SampleDesc,
+            resource::{
+                D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3d12Box, HeapProperties, ResourceDesc,
+            },
+            vtbl::ID3D12Resource2Vtbl,
+        },
+        allocator::Allocator,
+        encoder::BlitEncoderData,
+        list::state::close,
+        resource::Resource,
+    };
+
+    let harness = CopyTestHarness::new(None, 64);
+    let raw_list = harness.raw_list;
+    let alloc_ptr = harness.raw_alloc.cast::<Allocator>();
+    // SAFETY: `harness.dev_ptr` is live with valid `mtl`.
+    let dev = unsafe { (*harness.dev_ptr).mtl.as_ref() }.expect("mtl");
+    let info = WMTTextureInfo {
+        pixel_format: 70,
+        width: 16,
+        height: 16,
+        depth: 1,
+        array_length: 1,
+        bits: (WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    let src_tex = Arc::new(Texture::new(info, dev));
+    let _ = src_tex.rename(src_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
+    let dst_tex = Arc::new(Texture::new(info, dev));
+    let _ = dst_tex.rename(dst_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
+
+    // SAFETY: placeholder vtable for test `Resource`s.
+    let res_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    let make_desc = || ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 16,
+        height: 16,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format: 28,
+        sample_desc: SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: 0,
+        flags: 0,
+    };
+    let make_heap = || HeapProperties {
+        r#type: 1,
+        cpu_page_property: 0,
+        memory_pool_preference: 0,
+        creation_node_mask: 1,
+        visible_node_mask: 1,
+    };
+    let mut src_res = Box::new(Resource {
+        vtbl: res_vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(src_tex),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
+        desc: make_desc(),
+        heap_props: make_heap(),
+    });
+    let mut dst_res = Box::new(Resource {
+        vtbl: res_vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(dst_tex),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: Some(7),
+        desc: make_desc(),
+        heap_props: make_heap(),
+    });
+
+    let dst_loc = TextureCopyLocation {
+        resource: (&raw mut *dst_res).cast(),
+        r#type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        location: TextureCopyLocationBody {
+            subresource_index: 0,
+        },
+    };
+    let src_loc = TextureCopyLocation {
+        resource: (&raw mut *src_res).cast(),
+        r#type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+        location: TextureCopyLocationBody {
+            subresource_index: 0,
+        },
+    };
+
+    // 1. Full-texture CopyTextureRegion populates `deferred_present_copy`.
+    // SAFETY: `raw_list`, `dst_loc`, and `src_loc` are valid test objects.
+    unsafe {
+        copy_texture_region(
+            raw_list,
+            (&raw const dst_loc).cast(),
+            0,
+            0,
+            0,
+            (&raw const src_loc).cast(),
+            ptr::null(),
+        );
+    }
+    // SAFETY: `alloc_ptr` has an active `BlitEncoderData`.
+    let full_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
+    assert!(!full_blit_ptr.is_null());
+    // SAFETY: `full_blit_ptr` points to the active `BlitEncoderData`.
+    let full_blit = unsafe { &*full_blit_ptr };
+    let dpc = full_blit
+        .deferred_present_copy
+        .as_ref()
+        .expect("full-texture CopyTextureRegion must populate deferred_present_copy");
+    assert_eq!(dpc.queue_pool_id, 7);
+    assert_ne!(dpc.src_handle, 0);
+    assert_ne!(dpc.dst_handle, 0);
+
+    // 2. Partial sub-box CopyTextureRegion on a fresh BlitEncoderData leaves `deferred_present_copy == None`.
+    // SAFETY: `alloc_ptr` is uniquely held during test recording.
+    unsafe { (*alloc_ptr).invalidate_current_pass() };
+    let partial_box = D3d12Box {
+        left: 0,
+        top: 0,
+        front: 0,
+        right: 8,
+        bottom: 16,
+        back: 1,
+    };
+    // SAFETY: `raw_list`, `dst_loc`, `src_loc`, and `partial_box` are valid test objects.
+    unsafe {
+        copy_texture_region(
+            raw_list,
+            (&raw const dst_loc).cast(),
+            0,
+            0,
+            0,
+            (&raw const src_loc).cast(),
+            (&raw const partial_box).cast(),
+        );
+    }
+    // SAFETY: `alloc_ptr` has an active `BlitEncoderData`.
+    let partial_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
+    assert!(!partial_blit_ptr.is_null());
+    // SAFETY: `partial_blit_ptr` points to the active `BlitEncoderData`.
+    let partial_blit = unsafe { &*partial_blit_ptr };
+    assert!(
+        partial_blit.deferred_present_copy.is_none(),
+        "partial sub-box CopyTextureRegion must NOT populate deferred_present_copy"
+    );
 
     // SAFETY: `raw_list` is open.
     assert_eq!(unsafe { close(raw_list) }, S_OK);

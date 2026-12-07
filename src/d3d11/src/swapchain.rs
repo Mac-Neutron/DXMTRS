@@ -1084,6 +1084,9 @@ fn create_impl(
         // SAFETY: a null target: the window's own output.
         let _ = unsafe { fullscreen::enter_fullscreen_mode(&*sc, ptr::null_mut()) };
     }
+    if let Some(presenter) = sc.core.presenter.as_ref() {
+        presenter.warm();
+    }
     let raw = Box::into_raw(sc);
     // SAFETY: `out` is non-null.
     unsafe { *out = raw.cast::<c_void>() };

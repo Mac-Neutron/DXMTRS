@@ -165,3 +165,88 @@ fn resolve_indirect_commands_msl_is_per_thread_parallel() {
         parsed.source.matches('}').count()
     );
 }
+
+#[test]
+fn zero_work_early_return_precedes_resource_binding_and_draw() {
+    let cbv_arg = || IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+        u: IndirectArgumentDescUnion {
+            constant_buffer_view: ManuallyDrop::new(IndirectArgumentRootView {
+                root_parameter_index: 0,
+            }),
+        },
+    };
+
+    let draw_arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+    let draw_parsed =
+        command_signature::build_msl_source(24, &[cbv_arg(), draw_arg], Some(&[0])).expect("draw");
+    let draw_guard = draw_parsed
+        .source
+        .find(
+            "if (arg.draw.instance_count == 0 || arg.draw.vertex_count_per_instance == 0) return;",
+        )
+        .expect("draw zero-work return");
+    let draw_vb = draw_parsed
+        .source
+        .find("cmd.set_vertex_buffer")
+        .expect("set_vertex_buffer");
+    let draw_emit = draw_parsed
+        .source
+        .find("cmd.draw_primitives")
+        .expect("draw_primitives");
+    assert!(draw_guard < draw_vb);
+    assert!(draw_guard < draw_emit);
+
+    let draw_idx_arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+    let draw_idx_parsed =
+        command_signature::build_msl_source(28, &[cbv_arg(), draw_idx_arg], Some(&[0]))
+            .expect("draw_indexed");
+    let draw_idx_guard = draw_idx_parsed
+        .source
+        .find("if (arg.draw_indexed.instance_count == 0 || arg.draw_indexed.index_count_per_instance == 0) return;")
+        .expect("draw_indexed zero-work return");
+    let draw_idx_vb = draw_idx_parsed
+        .source
+        .find("cmd.set_vertex_buffer")
+        .expect("set_vertex_buffer");
+    let draw_idx_emit = draw_idx_parsed
+        .source
+        .find("cmd.draw_indexed_primitives")
+        .expect("draw_indexed_primitives");
+    assert!(draw_idx_guard < draw_idx_vb);
+    assert!(draw_idx_guard < draw_idx_emit);
+
+    let dispatch_arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_DISPATCH,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+    let dispatch_parsed =
+        command_signature::build_msl_source(20, &[cbv_arg(), dispatch_arg], Some(&[0]))
+            .expect("dispatch");
+    let dispatch_guard = dispatch_parsed
+        .source
+        .find("if (arg.dispatch.x == 0 || arg.dispatch.y == 0 || arg.dispatch.z == 0) return;")
+        .expect("dispatch zero-work return");
+    let dispatch_kb = dispatch_parsed
+        .source
+        .find("cmd.set_kernel_buffer")
+        .expect("set_kernel_buffer");
+    let dispatch_emit = dispatch_parsed
+        .source
+        .find("cmd.concurrent_dispatch_threadgroups")
+        .expect("concurrent_dispatch_threadgroups");
+    assert!(dispatch_guard < dispatch_kb);
+    assert!(dispatch_guard < dispatch_emit);
+}
