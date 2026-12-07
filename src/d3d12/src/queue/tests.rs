@@ -20,8 +20,8 @@ use winemetal_sys::{
         WMT_COMPUTE_COMMAND_USE_RESOURCE, WMT_COMPUTE_COMMAND_WAIT_FOR_FENCE,
         WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
         WMT_RENDER_COMMAND_DRAW, WMT_RENDER_COMMAND_SET_PSO, WMT_RENDER_COMMAND_UPDATE_FENCE,
-        WMT_RENDER_COMMAND_WAIT_FOR_FENCE, WMT_RENDER_STAGE_PRE_RASTER, WMT_RENDER_STAGE_VERTEX,
-        WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE,
+        WMT_RENDER_COMMAND_WAIT_FOR_FENCE, WMT_RENDER_STAGE_FRAGMENT, WMT_RENDER_STAGE_PRE_RASTER,
+        WMT_RENDER_STAGE_VERTEX, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE,
         WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMTBufferInfo, WMTClearColor,
         WMTColorAttachmentInfo, WMTDepthAttachmentInfo, WMTRenderPassInfo,
         WMTRenderPassSampleBufferInfo, WMTSampleBufferAttachmentInfo, WMTStencilAttachmentInfo,
@@ -1562,14 +1562,15 @@ fn gpu_fence_signal_encodes_shared_event_directly_with_ring_timestamps() {
     SIGNAL_EVENT_CALLS.with(|c| c.borrow_mut().clear());
     assert_eq!(queue.signal(&fence_obj, 7), crate::com::S_OK);
     let calls = SIGNAL_EVENT_CALLS.with(|c| c.borrow().clone());
-    // `gpu` (0xE100), `gpu_shared` (0xE201), and `shared` (0xE200) are signaled on the GPU CB.
+    // `shared` (0xE200), `gpu_shared` (0xE201), and `gpu` (0xE100) are signaled on the GPU CB
+    // (`shared` first so transitive waits on `shared` do not race with `gpu` or `gpu_shared`).
     let generation = fence_obj.fence.current();
     assert_eq!(
         calls,
         vec![
-            (0x7000, generation.gpu.handle(), 7),
-            (0x7000, generation.gpu_shared.handle(), 7),
             (0x7000, generation.shared.handle(), 7),
+            (0x7000, generation.gpu_shared.handle(), 7),
+            (0x7000, generation.gpu.handle(), 7),
         ]
     );
 
@@ -2863,7 +2864,22 @@ fn queue_wait_skips_cpu_owe_when_signal_already_gpu_direct() {
         let fence = make_test_fence_object();
 
         assert_eq!(q1.signal(&fence, 1), crate::com::S_OK);
+        WAIT_EVENT_CALLS.with(|v| v.borrow_mut().clear());
+        RECORD_WAIT_EVENTS.with(|c| c.set(true));
         assert_eq!(q2.wait(&fence, wait_val), crate::com::S_OK);
+        RECORD_WAIT_EVENTS.with(|c| c.set(false));
+        let wait_calls = WAIT_EVENT_CALLS.with(|v| v.borrow().clone());
+        let generation = fence.fence.current();
+        let expected_event = if expected_wait_2 {
+            generation.gpu.handle()
+        } else {
+            generation.shared.handle()
+        };
+        assert_eq!(
+            wait_calls,
+            vec![(0x7000, expected_event, wait_val)],
+            "unexpected wait event for wait_val={wait_val}"
+        );
 
         assert_eq!(
             q2.pool.cpu_work.load(Ordering::Acquire),
@@ -2947,12 +2963,27 @@ fn queue_wait_keeps_cpu_owe_when_signal_has_cpu_pending() {
         .any(|s| s.lock().expect("slot").waits.iter().any(|&(_, v)| v == 1));
     assert!(has_wait_1);
 
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0xE800));
+    let fence2 = make_test_fence_object();
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
+    SIGNAL_EVENT_CALLS.with(|c| c.borrow_mut().clear());
+    let sig_hr = q2.signal(&fence2, 1);
+    let sig_calls = SIGNAL_EVENT_CALLS.with(|c| c.borrow().clone());
+    let gen2_shared = fence2.fence.current().shared.handle();
+    let gen2_completed = fence2.fence.completed_value();
+
     {
         let mut gate = WAIT_PENDING_GATE.0.lock().expect("gate");
         *gate = true;
         drop(gate);
         WAIT_PENDING_GATE.1.notify_all();
     }
+    assert_eq!(sig_hr, crate::com::S_OK);
+    assert!(
+        !sig_calls.iter().any(|&(_, ev, _)| ev == gen2_shared),
+        "transitive signal after CPU-owed wait must not encode shared on GPU: {sig_calls:?}"
+    );
+    assert_eq!(gen2_completed, 0);
     drop(q2);
     drop(q1);
     drop(list);
@@ -3597,10 +3628,18 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
                 all_subresources: true,
             },
         });
-        assert!(
-            order.active_raw.contains_key(&res_a),
-            "Write->ShaderRead ({read_state:#x}) must activate persistent active_raw"
-        );
+        if read_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
+            assert!(
+                order.active_raw_frag.contains_key(&res_a)
+                    && !order.active_raw.contains_key(&res_a),
+                "Write->PixelShaderRead ({read_state:#x}) must activate persistent active_raw_frag"
+            );
+        } else {
+            assert!(
+                order.active_raw.contains_key(&res_a),
+                "Write->ShaderRead ({read_state:#x}) must activate persistent active_raw"
+            );
+        }
 
         // Two consecutive non-join compute consumers must BOTH see active_raw[A] (NEVER cleared on first!).
         let mut c1 = EncoderData::new(EncoderType::Compute, 1);
@@ -3610,8 +3649,8 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
         let f_c1 = order.order_precise(&c1, &[], false, false, false);
         assert!(order.waits.contains(&f_write_a));
         assert!(
-            order.active_raw.contains_key(&res_a),
-            "first non-join consumer must NOT clear active_raw[A]"
+            order.active_raw.contains_key(&res_a) || order.active_raw_frag.contains_key(&res_a),
+            "first non-join consumer must NOT clear active_raw[A] or active_raw_frag[A]"
         );
 
         let mut c2 = EncoderData::new(EncoderType::Compute, 2);
@@ -3634,8 +3673,8 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
             },
         });
         assert!(
-            !order.active_raw.contains_key(&res_a),
-            "Read->Write transition must remove active_raw[A]"
+            !order.active_raw.contains_key(&res_a) && !order.active_raw_frag.contains_key(&res_a),
+            "Read->Write transition must remove active_raw[A] and active_raw_frag[A]"
         );
         let mut e_rewrite_a = make_render_encoder(3, false);
         e_rewrite_a.base.writes[0] = res_a;
@@ -3813,6 +3852,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
     };
 
     let mut order = OrderState::new(false);
+    order.stage_precise = false;
     seed_order_handles(&mut order);
 
     let key_a = core::ptr::without_provenance::<c_void>(0x1111_AAAA);
@@ -4865,14 +4905,14 @@ fn order_precise_post_join_non_join_encoders_wait_on_last_join_fence_in_parallel
             all_subresources: true,
         },
     });
-    assert!(order.active_raw.contains_key(&r0_key));
+    assert!(order.active_raw.contains_key(&r0_key) || order.active_raw_frag.contains_key(&r0_key));
 
     // Present full join via `order(None, true, false)` (same path as `join_render`/`join_blit`),
     // clearing DAG maps and setting `last_join_fence = Some(F_join)`.
     let f_join = order.order(None, true, false);
     assert_eq!(order.last_join_fence.map(|f| f.fence), Some(f_join));
     assert!(order.last_writer.is_empty());
-    assert!(order.active_raw.is_empty());
+    assert!(order.active_raw.is_empty() && order.active_raw_frag.is_empty());
 
     // E1 reads R0 (`!full_join`): must wait on `F_join` (NOT empty `[]`!).
     let mut e1 = make_render_encoder(1, false);
@@ -5431,10 +5471,10 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
     });
     assert!(
         order
-            .active_uav_raw
+            .active_uav_raw_frag
             .iter()
             .any(|fr| fr.fence == compute_fence),
-        "COMMON -> SRV must collect live Compute even when stale last_writer exists"
+        "COMMON -> PIXEL_SHADER_RESOURCE must collect live Compute into active_uav_raw_frag even when stale last_writer exists"
     );
 
     let r1 = make_render_encoder(2, false);
@@ -6101,6 +6141,7 @@ fn fix_c_folded_timestamp_blit_with_legacy_join_does_not_force_full_join_under_o
 #[test]
 fn legacy_order_uses_128_fence_wrap_and_skips_dag_maps() {
     let mut order = OrderState::new(false);
+    order.order_precise = false;
     assert!(!order.order_precise);
     assert_eq!(
         order.fence_wrap_count(),
@@ -6727,6 +6768,11 @@ fn merged_render_passes_splice_pre_tail_and_propagate_visibility_buffer() {
     let dev = Box::into_raw(dev);
     let queue = Queue::new_for_test(dev);
     seed_test_fences(&queue);
+    {
+        let mut commit = queue.commit.lock().expect("commit");
+        commit.order.order_precise = false;
+        commit.merge.order_precise = super::merge::OrderPrecise::Off;
+    }
 
     // 1. Merge Render0 (no pre_tail, vis=0) + Render1 (pre_head..pre_tail, vis=0x9000):
     //    - single MTLRenderCommandEncoder with `visibility_buffer == 0x9000` and `visibility_accumulate == 1`
@@ -7838,6 +7884,555 @@ fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
     drop(flush_list);
 
     drop(q);
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
+fn capture_render_fence_stages(
+    order: &mut OrderState,
+    fence: u16,
+    before: u8,
+) -> Vec<(u16, u64, u8)> {
+    RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
+    RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    // SAFETY: fake `MTLRenderCommandEncoder` handle `0x8200` is intercepted by `fake_render_encode_commands`.
+    unsafe {
+        order.encode_render(
+            0x8200,
+            fence,
+            before,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            NO_FENCE,
+        );
+    };
+    RECORD_FENCES.with(|c| c.set(false));
+    RENDER_FENCE_STAGES.with(|v| v.borrow_mut().pop().unwrap_or_default())
+}
+
+#[test]
+fn stage_precise_pixel_srv_waits_at_fragment_while_join_stays_at_vertex() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let f_join = order.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x1010_0001);
+
+    let mut e0 = make_render_encoder(1, false);
+    e0.base.writes[0] = key_a;
+    e0.base.write_count = 1;
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+    assert!(order.active_raw_frag.contains_key(&key_a));
+    assert!(!order.active_raw.contains_key(&key_a));
+
+    let e1 = make_render_encoder(2, false);
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+
+    let waits: Vec<(u64, u8)> = stages
+        .iter()
+        .filter(|&&(t, _, _)| t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE)
+        .map(|&(_, fh, st)| (fh, st))
+        .collect();
+    assert!(
+        waits.contains(&(
+            order.fence_handles[usize::from(f_join)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "last_join_fence must wait at VERTEX; waits={waits:?}"
+    );
+    assert!(
+        waits.contains(&(
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "PIXEL_SHADER_RESOURCE RAW wait must wait at FRAGMENT; waits={waits:?}"
+    );
+}
+
+#[test]
+fn stage_precise_non_pixel_srv_and_common_wait_at_vertex() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+
+    let _ = order.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x1020_0001);
+    let key_b = core::ptr::without_provenance::<c_void>(0x1020_0002);
+
+    let mut e0 = make_render_encoder(1, false);
+    e0.base.writes[0] = key_a;
+    e0.base.write_count = 1;
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+    let e1 = make_render_encoder(2, false);
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages1 = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "NON_PIXEL_SHADER_RESOURCE must wait at VERTEX; stages={stages1:?}"
+    );
+
+    let _ = order.order(None, true, false);
+    let mut e2 = make_render_encoder(3, false);
+    e2.base.writes[0] = key_b;
+    e2.base.write_count = 1;
+    let f2 = order.order_precise(&e2.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_b,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_COMMON,
+            all_subresources: true,
+        },
+    });
+    let e3 = make_render_encoder(4, false);
+    let f3 = order.order_precise(&e3.base, &[], false, false, false);
+    let stages3 = capture_render_fence_stages(&mut order, f3, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages3.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f2)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "transition to COMMON must wait at VERTEX; stages={stages3:?}"
+    );
+}
+
+#[test]
+fn stage_precise_read_to_read_promotion_moves_frag_raw_to_vertex() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+
+    let _ = order.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x1030_0001);
+
+    let mut e0 = make_render_encoder(1, false);
+    e0.base.writes[0] = key_a;
+    e0.base.write_count = 1;
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+    assert!(order.active_raw_frag.contains_key(&key_a));
+    assert!(!order.active_raw.contains_key(&key_a));
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+    assert!(!order.active_raw_frag.contains_key(&key_a));
+    assert!(order.active_raw.contains_key(&key_a));
+
+    let e1 = make_render_encoder(2, false);
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "PIXEL_SRV -> NON_PIXEL_SRV promotion must upgrade wait to VERTEX; stages={stages:?}"
+    );
+}
+
+#[test]
+fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+
+    let f_join = order.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x1040_0001);
+    let key_b = core::ptr::without_provenance::<c_void>(0x1040_0002);
+
+    let e0 = make_render_encoder(1, false);
+    let f0 = order.order_precise(&e0.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            all_subresources: true,
+        },
+    });
+    assert!(
+        !order.pending_full_join,
+        "COMMON -> RENDER_TARGET under stage_precise must avoid pending_full_join"
+    );
+
+    let mut e1 = make_render_encoder(2, false);
+    e1.base.writes[0] = key_a;
+    e1.base.write_count = 1;
+    let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    let stages = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_join)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "last_join_fence stays at VERTEX; stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "COMMON -> RENDER_TARGET WAR wait must wait at FRAGMENT; stages={stages:?}"
+    );
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_b,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            all_subresources: true,
+        },
+    });
+    assert!(
+        order.pending_full_join,
+        "COMMON -> UNORDERED_ACCESS must still trigger pending_full_join"
+    );
+}
+
+#[test]
+fn stage_precise_asymmetric_transitive_dominance() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    // 1. `frag_wait` (`f_b`) dominating `vtx_wait` (`f_a`) must NOT eliminate `vtx_wait`.
+    let mut order1 = OrderState::new(false);
+    seed_order_handles(&mut order1);
+    let _ = order1.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x1050_0001);
+    let key_b = core::ptr::without_provenance::<c_void>(0x1050_0002);
+
+    let mut e_a = make_render_encoder(1, false);
+    e_a.base.writes[0] = key_a;
+    e_a.base.write_count = 1;
+    let f_a = order1.order_precise(&e_a.base, &[], false, false, false);
+    order1.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+
+    // `e_b` waits on `f_a` (via `active_raw[key_a]`), so `f_b` transitively dominates `f_a`.
+    let mut e_b = make_render_encoder(2, false);
+    e_b.base.writes[0] = key_b;
+    e_b.base.write_count = 1;
+    let f_b = order1.order_precise(&e_b.base, &[], false, false, false);
+    assert!(order1.waits.contains(&f_a));
+    order1.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_b,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+
+    let e_c = make_render_encoder(3, false);
+    let f_c = order1.order_precise(&e_c.base, &[], false, false, false);
+    let stages1 = capture_render_fence_stages(&mut order1, f_c, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order1.fence_handles[usize::from(f_a)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "frag_wait dominating vtx_wait must NOT eliminate vtx_wait; stages={stages1:?}"
+    );
+    assert!(
+        stages1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order1.fence_handles[usize::from(f_b)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "frag_wait f_b must remain at FRAGMENT; stages={stages1:?}"
+    );
+
+    // 2. `vtx_wait` (`f_y`) dominating `frag_wait` (`f_x`) MUST eliminate `frag_wait`.
+    let mut order2 = OrderState::new(false);
+    seed_order_handles(&mut order2);
+    let _ = order2.order(None, true, false);
+    let key_x = core::ptr::without_provenance::<c_void>(0x1050_0003);
+    let key_y = core::ptr::without_provenance::<c_void>(0x1050_0004);
+
+    let mut e_x = make_render_encoder(1, false);
+    e_x.base.writes[0] = key_x;
+    e_x.base.write_count = 1;
+    let f_x = order2.order_precise(&e_x.base, &[], false, false, false);
+    order2.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_x,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+
+    // `e_y` waits on `f_x` (via `active_raw_frag[key_x]`), so `f_y` transitively dominates `f_x`.
+    let mut e_y = make_render_encoder(2, false);
+    e_y.base.writes[0] = key_y;
+    e_y.base.write_count = 1;
+    let f_y = order2.order_precise(&e_y.base, &[], false, false, false);
+    assert!(order2.waits.contains(&f_x));
+    order2.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_y,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+
+    let e_z = make_render_encoder(3, false);
+    let f_z = order2.order_precise(&e_z.base, &[], false, false, false);
+    let stages2 = capture_render_fence_stages(&mut order2, f_z, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages2.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order2.fence_handles[usize::from(f_y)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "vtx_wait f_y must wait at VERTEX; stages={stages2:?}"
+    );
+    assert!(
+        !stages2.iter().any(|&(t, fh, _)| {
+            t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE && fh == order2.fence_handles[usize::from(f_x)]
+        }),
+        "vtx_wait dominating frag_wait must eliminate f_x; stages={stages2:?}"
+    );
+}
+
+#[test]
+fn stage_precise_fallbacks_to_before_stage() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let key_a = core::ptr::without_provenance::<c_void>(0x1060_0001);
+
+    // 1. Direct order_precise fallbacks: `uav_writes`, `use_geometry`, `use_tessellation`, `stage_precise = false`.
+    for (label, mut_enc, stage_precise, expected_before) in [
+        (
+            "uav_writes",
+            (|r: &mut RenderEncoderData| r.uav_writes = true) as fn(&mut RenderEncoderData),
+            true,
+            WMT_RENDER_STAGE_VERTEX,
+        ),
+        (
+            "use_geometry",
+            (|r: &mut RenderEncoderData| r.use_geometry = true) as fn(&mut RenderEncoderData),
+            true,
+            WMT_RENDER_STAGE_PRE_RASTER,
+        ),
+        (
+            "use_tessellation",
+            (|r: &mut RenderEncoderData| r.use_tessellation = true) as fn(&mut RenderEncoderData),
+            true,
+            WMT_RENDER_STAGE_PRE_RASTER,
+        ),
+        (
+            "stage_precise=false",
+            (|_: &mut RenderEncoderData| {}) as fn(&mut RenderEncoderData),
+            false,
+            WMT_RENDER_STAGE_VERTEX,
+        ),
+    ] {
+        let mut order = OrderState::new(false);
+        seed_order_handles(&mut order);
+        order.stage_precise = stage_precise;
+        let _ = order.order(None, true, false);
+
+        let mut e0 = make_render_encoder(1, false);
+        e0.base.writes[0] = key_a;
+        e0.base.write_count = 1;
+        let f0 = order.order_precise(&e0.base, &[], false, false, false);
+        order.advance_barriers(&BarrierEvent {
+            barrier_id: 1,
+            kind: BarrierEventKind::Transition {
+                key: key_a,
+                before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+                after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+                all_subresources: true,
+            },
+        });
+
+        let mut e1 = make_render_encoder(2, false);
+        mut_enc(&mut e1);
+        let f1 = order.order_precise(&e1.base, &[], false, false, false);
+        let stages = capture_render_fence_stages(&mut order, f1, expected_before);
+        assert!(
+            stages.contains(&(
+                WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+                order.fence_handles[usize::from(f0)],
+                expected_before
+            )),
+            "{label} must fall back to {expected_before}; stages={stages:?}"
+        );
+    }
+
+    // 2. `has_any_pre_tail` in `Queue::execute` clears `wait_stages` so `pre_fence` waits at `before`.
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev = Box::into_raw(dev);
+    let queue = Queue::new_for_test(dev);
+    seed_test_fences(&queue);
+
+    let rt0 = make_test_rt_view(70, 0x7700);
+    let rt1 = make_test_rt_view(70, 0x7701);
+    let key_rt0 = rt0.descriptor_ptr();
+
+    let mut r0 = make_render_encoder(0, false);
+    init_test_render_rt(&mut r0, &rt0);
+    r0.base.writes[0] = key_rt0;
+    r0.base.write_count = 1;
+
+    let mut pre1 = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut r1 = make_render_encoder(1, false);
+    init_test_render_rt(&mut r1, &rt1);
+    r1.base.barriers = 1;
+    r1.base.barriers_last = 1;
+    r1.pre_head.next = MemPtr::from_ptr((&raw mut pre1).cast::<u8>());
+    r1.pre_tail = (&raw mut pre1).cast::<WmtcmdBase>();
+    r0.base.next = &raw mut r1.base;
+
+    let mut list = List::new_closed(ptr::null_mut());
+    list.submission.entry = &raw mut r0.base;
+    list.submission.encoder_count = 2;
+    list.submission.barrier_count = 1;
+    list.submission.barrier_events.push(BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_rt0,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+        },
+    });
+
+    RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
+    RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    COMPUTE_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    queue.execute(&[&list]);
+    RECORD_FENCES.with(|c| c.set(false));
+
+    let stages = RENDER_FENCE_STAGES.with(|v| v.borrow().clone());
+    let c_ops = COMPUTE_FENCE_OPS.with(|v| v.borrow().clone());
+    assert_eq!(stages.len(), 2);
+    assert_eq!(c_ops.len(), 1);
+    let pre_fence_handle = c_ops[0]
+        .iter()
+        .find(|&&(t, _)| t == WMT_COMPUTE_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh)| fh)
+        .expect("pre_tail compute update fence");
+    assert!(
+        stages[1].contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            pre_fence_handle,
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "has_any_pre_tail render pass must wait on pre_fence at VERTEX; stages={:?}",
+        stages[1]
+    );
+
+    drop(list);
+    drop(queue);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
     drop(unsafe { Box::from_raw(dev) });
 }

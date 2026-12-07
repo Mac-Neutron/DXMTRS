@@ -69,9 +69,9 @@ use winemetal_sys::{
         WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMTBufferInfo, WMTFXTemporalScalerProps,
         WMTRenderPassInfo, WMTRenderPassSampleBufferInfo, WMTSampleBufferAttachmentInfo, WMTSize,
         WMTUTF8_STRING_ENCODING, WmtcmdBase, WmtcmdBlitCopyTexture, WmtcmdBlitFenceOp,
-        WmtcmdBlitResolvecounters, WmtcmdComputeDispatch, WmtcmdComputeMemoryBarrier,
-        WmtcmdComputeSetbuffer, WmtcmdComputeSetbytes, WmtcmdComputeSetpso,
-        WmtcmdComputeUseresource, WmtcmdRenderFenceOp, WmtcmdRenderSetpso,
+        WmtcmdBlitNop, WmtcmdBlitResolvecounters, WmtcmdComputeDispatch,
+        WmtcmdComputeMemoryBarrier, WmtcmdComputeSetbuffer, WmtcmdComputeSetbytes,
+        WmtcmdComputeSetpso, WmtcmdComputeUseresource, WmtcmdRenderFenceOp, WmtcmdRenderSetpso,
     },
 };
 
@@ -461,7 +461,8 @@ impl InflightPool {
     /// Returns whether any committed command buffer with CPU resolves or CPU waits has not retired.
     #[must_use]
     pub fn has_pending_cpu_deferrals(&self) -> bool {
-        self.has_pending_resolves()
+        self.cpu_work.load(Ordering::Acquire) != 0
+            || self.has_pending_resolves()
             || self.cpu_wait_retired_seq.load(Ordering::Acquire)
                 < self.last_cpu_wait_seq.load(Ordering::Acquire)
     }
@@ -1237,6 +1238,8 @@ impl Queue {
                 self.pool.owe(&mut inflight);
             }
             inflight.waits.append(&mut commit.pending_cpu_waits);
+        }
+        if !inflight.waits.is_empty() {
             self.pool
                 .last_cpu_wait_seq
                 .fetch_max(inflight.seq, Ordering::Release);
@@ -1793,14 +1796,22 @@ impl Queue {
         if encoder == 0 {
             return;
         }
-        let fence = Self::order_encoder(
-            &mut commit.order,
-            &EncoderData::new(EncoderType::Blit, 0),
-            &[],
-            true,
-            false,
-            false,
-        );
+        let blit_enc = BlitEncoderData {
+            base: EncoderData::new(EncoderType::Blit, 0),
+            cmd_head: WmtcmdBlitNop {
+                r#type: 0,
+                reserved: [0; 3],
+                next: MemPtr::NULL,
+            },
+            cmd_tail: ptr::null_mut(),
+            reads: [ptr::null(); 8],
+            read_count: 0,
+            reads_unknown: false,
+            has_query_resolve: false,
+            deferred_present_copy: None,
+            retained_objs: Vec::new(),
+        };
+        let fence = Self::order_encoder(&mut commit.order, &blit_enc.base, &[], true, false, false);
         let mut cmd = WmtcmdBlitCopyTexture {
             r#type: WMT_BLIT_COMMAND_COPY_TEXTURE,
             reserved: [0; 3],
@@ -2783,6 +2794,7 @@ impl Queue {
                             }
                             commit.order.waits.clear();
                             commit.order.waits.push(pre_fence);
+                            commit.order.wait_stages.clear();
                         }
                         let mut trailing = [WMTRenderPassSampleBufferInfo {
                             sample_buffer: 0,
@@ -4257,21 +4269,40 @@ impl Queue {
                 commit.blocked_on_cpu_event = None;
             }
         }
-        let owes = self.pool.has_pending_cpu_deferrals() || fence.fence.cpu_pending() != 0;
         let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
         Self::drain_pending_waits(&mut commit, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
+        let owes = inflight.owes_cpu
+            || !commit.pending_cpu_waits.is_empty()
+            || self.pool.has_pending_cpu_deferrals()
+            || fence.fence.cpu_pending() != 0;
         let hold = owes && self.pool.custom_resolves.load(Ordering::Acquire) != 0;
         let gpu_shared_ok = !hold && commit.blocked_on_cpu_event.is_none();
         if owes {
             fence.fence.add_cpu_pending();
         }
         let generation = fence.fence.ask(value);
-        if !hold {
-            // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.gpu` is a live
-            // `MTLEvent`.
+        if owes {
+            if !hold {
+                // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.gpu` is a
+                // live `MTLEvent`.
+                unsafe {
+                    MTLCommandBuffer_encodeSignalEvent(
+                        cmdbuf_handle,
+                        generation.gpu.handle(),
+                        value,
+                    );
+                }
+            }
+        } else {
+            // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.shared` is a
+            // live `MTLSharedEvent`.
             unsafe {
-                MTLCommandBuffer_encodeSignalEvent(cmdbuf_handle, generation.gpu.handle(), value);
+                MTLCommandBuffer_encodeSignalEvent(
+                    cmdbuf_handle,
+                    generation.shared.handle(),
+                    value,
+                );
             }
         }
         if gpu_shared_ok {
@@ -4298,16 +4329,12 @@ impl Queue {
                 forward: hold,
                 gpu_shared_encoded: gpu_shared_ok,
             });
-            let signal_target_seq = inflight.seq;
-            fence.record_queue_signal(value, &self.pool, signal_target_seq);
-            self.commit_open_cmdbuf_locked(&mut commit, inflight);
-            debug_assert_eq!(signal_target_seq, commit.last_committed_seq);
-            return S_OK;
-        }
-        // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.shared` is a live
-        // `MTLSharedEvent`.
-        unsafe {
-            MTLCommandBuffer_encodeSignalEvent(cmdbuf_handle, generation.shared.handle(), value);
+        } else if !hold {
+            // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.gpu` is a live
+            // `MTLEvent`.
+            unsafe {
+                MTLCommandBuffer_encodeSignalEvent(cmdbuf_handle, generation.gpu.handle(), value);
+            }
         }
         let signal_target_seq = inflight.seq;
         fence.record_queue_signal(value, &self.pool, signal_target_seq);
@@ -4488,14 +4515,19 @@ impl Queue {
         );
         let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
-        // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `generation.gpu` is a live
-        // `MTLEvent`.
-        unsafe {
-            MTLCommandBuffer_encodeWaitForEvent(cmdbuf_handle, generation.gpu.handle(), value);
-        }
         let gpu_direct = settings().enabled(Flags::GPU_FENCE_SIGNAL)
             && fence.fence.asked_value() >= value
             && fence.fence.cpu_pending() == 0;
+        let wait_event = if gpu_direct {
+            generation.shared.handle()
+        } else {
+            generation.gpu.handle()
+        };
+        // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and `wait_event` is a live
+        // `MTLSharedEvent` or `MTLEvent`.
+        unsafe {
+            MTLCommandBuffer_encodeWaitForEvent(cmdbuf_handle, wait_event, value);
+        }
         if !gpu_direct {
             self.pool.owe(&mut inflight);
             // SAFETY: `generation.shared` is a live `MTLSharedEvent`.

@@ -107,6 +107,12 @@ pub enum DeferredResolves {
     On,
 }
 
+/// Whether cross-list precise ordering is active (`ORDER_PRECISE`).
+pub enum OrderPrecise {
+    Off,
+    On,
+}
+
 /// Reusable scratch state for render-pass merge planning and clear folding
 ///
 /// (`d3d12_command_queue.cpp:227-574`).
@@ -115,6 +121,7 @@ pub struct MergePlan {
     pub deferred_resolves: DeferredResolves,
     pub extended: bool,
     pub superset: bool,
+    pub order_precise: OrderPrecise,
     pub merged: Vec<*mut EncoderData>,
     pub merged_lists: Vec<usize>,
     pub merge_step_barriers: Vec<bool>,
@@ -141,6 +148,11 @@ impl MergePlan {
             },
             extended,
             superset: false,
+            order_precise: if settings().enabled(Flags::ORDER_PRECISE) {
+                OrderPrecise::On
+            } else {
+                OrderPrecise::Off
+            },
             merged: Vec::with_capacity(64),
             merged_lists: Vec::with_capacity(64),
             merge_step_barriers: Vec::with_capacity(64),
@@ -640,7 +652,8 @@ impl MergePlan {
                     .clear_folds
                     .iter()
                     .any(|f| f.list == l && ptr::eq(f.target, cursor));
-            let mut ok = (next_ref.pre_tail.is_null() || !settings().enabled(Flags::ORDER_PRECISE))
+            let mut ok = (next_ref.pre_tail.is_null()
+                || matches!(self.order_precise, OrderPrecise::Off))
                 && att_ok
                 && vis_ok
                 && clear_fold_ok;
@@ -668,7 +681,7 @@ impl MergePlan {
                     unsafe { refuse_merge(cursor, &MergeRefusal::Barrier(why)) };
                 } else {
                     let refusal = if !next_ref.pre_tail.is_null()
-                        && settings().enabled(Flags::ORDER_PRECISE)
+                        && matches!(self.order_precise, OrderPrecise::On)
                     {
                         MergeRefusal::Resolver
                     } else if !att_ok {

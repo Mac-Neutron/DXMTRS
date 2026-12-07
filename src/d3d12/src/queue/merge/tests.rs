@@ -1928,6 +1928,7 @@ fn merge_plan_allows_pre_tail_when_not_order_precise_and_merges_compatible_visib
         ..Submission::default()
     };
     let mut plan = MergePlan::new(true, true, true);
+    plan.order_precise = super::OrderPrecise::Off;
     let mut info = crate::queue::init_render_pass_info();
     // SAFETY: `r0` and `r1` are valid `RenderEncoderData` nodes in `sub`.
     unsafe { plan.plan_merge(&raw mut r0, 0, &[&sub], &mut info, false, false) };

@@ -87,12 +87,14 @@ bitflags::bitflags! {
         /// and `MTLEvent` barriers unless `MTLCommandBuffer.waitUntilCompleted` has completed
         /// first, so CPU-side `resolveCounterRange` in `waiting_thread_loop` is the default.
         const GPU_TIMESTAMPS = 1 << 22;
-        /// `DXMT_D3D12_SIGNAL_TIMELINE`: on unless `0` (non-Windows). Per-queue shared timeline.
+        /// `DXMT_D3D12_SIGNAL_TIMELINE`: off unless `1` (non-Windows). Per-queue shared timeline.
         const SIGNAL_TIMELINE = 1 << 23;
-        /// `DXMT_D3D12_ORDER_PRECISE`: off unless `1`. Cross-list bindless-sound encoder ordering.
+        /// `DXMT_D3D12_ORDER_PRECISE`: on unless `0`. Cross-list bindless-sound encoder ordering.
         const ORDER_PRECISE = 1 << 24;
-        /// `DXMT_D3D12_MERGE_SUPERSET`: off unless `1`. Attachment-superset render-pass expansion.
+        /// `DXMT_D3D12_MERGE_SUPERSET`: on unless `0`. Attachment-superset render-pass expansion.
         const MERGE_SUPERSET = 1 << 25;
+        /// `DXMT_D3D12_STAGE_PRECISE`: on unless `0`. Stage-precise render fence waits.
+        const STAGE_PRECISE = 1 << 26;
     }
 }
 
@@ -166,10 +168,11 @@ impl Settings {
             (Flags::GPU_TIMESTAMPS, is("DXMT_D3D12_GPU_TIMESTAMPS", "1")),
             (
                 Flags::SIGNAL_TIMELINE,
-                cfg!(not(windows)) && !is("DXMT_D3D12_SIGNAL_TIMELINE", "0"),
+                cfg!(not(windows)) && is("DXMT_D3D12_SIGNAL_TIMELINE", "1"),
             ),
-            (Flags::ORDER_PRECISE, is("DXMT_D3D12_ORDER_PRECISE", "1")),
-            (Flags::MERGE_SUPERSET, is("DXMT_D3D12_MERGE_SUPERSET", "1")),
+            (Flags::ORDER_PRECISE, !is("DXMT_D3D12_ORDER_PRECISE", "0")),
+            (Flags::MERGE_SUPERSET, !is("DXMT_D3D12_MERGE_SUPERSET", "0")),
+            (Flags::STAGE_PRECISE, !is("DXMT_D3D12_STAGE_PRECISE", "0")),
         ];
         let flags = table
             .into_iter()

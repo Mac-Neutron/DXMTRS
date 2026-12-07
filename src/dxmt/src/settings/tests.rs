@@ -13,7 +13,7 @@ fn unset_variables_give_the_defaults() {
     let s = with(&[]);
     assert_eq!(s.d3d11_compression, Compression::Default);
     assert_eq!(s.d3d12_compression, Compression::Default);
-    let mut expected = Flags::PRIVATE_HEAP
+    let expected = Flags::PRIVATE_HEAP
         | Flags::MERGE
         | Flags::DEFER_RESOLVES
         | Flags::SM6
@@ -27,10 +27,10 @@ fn unset_variables_give_the_defaults() {
         | Flags::MAX_THREADS_HINT
         | Flags::BARRIER_PRECISE
         | Flags::DSV_PRUNE
-        | Flags::DISCARD_STORE;
-    if cfg!(not(windows)) {
-        expected |= Flags::SIGNAL_TIMELINE;
-    }
+        | Flags::DISCARD_STORE
+        | Flags::ORDER_PRECISE
+        | Flags::MERGE_SUPERSET
+        | Flags::STAGE_PRECISE;
     assert_eq!(s.flags, expected);
     assert_eq!(s.capture_frame, None);
     assert_eq!((s.mtl_capture_enabled, s.capture_executable), (None, None));
@@ -54,16 +54,17 @@ fn on_by_default_flags_turn_off_only_for_zero() {
         ("DXMT_D3D12_BARRIER_PRECISE", "0"),
         ("DXMT_D3D12_DSV_PRUNE", "0"),
         ("DXMT_D3D12_DISCARD_STORE", "0"),
-        ("DXMT_D3D12_SIGNAL_TIMELINE", "0"),
+        ("DXMT_D3D12_ORDER_PRECISE", "0"),
+        ("DXMT_D3D12_MERGE_SUPERSET", "0"),
+        ("DXMT_D3D12_STAGE_PRECISE", "0"),
     ]);
     assert_eq!(s.flags, Flags::DEFER_RESOLVES);
 
     let s = with(&[("DXMT_D3D12_DISCARD", "no")]);
     assert!(s.flags.contains(Flags::DISCARD_LOAD_STORE));
-    assert_eq!(
-        with(&[("DXMT_D3D12_SIGNAL_TIMELINE", "no")]).enabled(Flags::SIGNAL_TIMELINE),
-        cfg!(not(windows))
-    );
+    assert!(with(&[("DXMT_D3D12_ORDER_PRECISE", "no")]).enabled(Flags::ORDER_PRECISE));
+    assert!(with(&[("DXMT_D3D12_MERGE_SUPERSET", "no")]).enabled(Flags::MERGE_SUPERSET));
+    assert!(with(&[("DXMT_D3D12_STAGE_PRECISE", "no")]).enabled(Flags::STAGE_PRECISE));
 }
 
 #[test]
@@ -78,26 +79,12 @@ fn off_by_default_flags_turn_on_only_for_one() {
     assert!(!with(&[("DXMT_D3D12_GPU_TIMESTAMPS", "0")]).enabled(Flags::GPU_TIMESTAMPS));
     assert!(with(&[("DXMT_D3D12_NATIVE_16BIT", "1")]).enabled(Flags::NATIVE_16BIT_OPS));
     assert!(!with(&[("DXMT_D3D12_NATIVE_16BIT", "true")]).enabled(Flags::NATIVE_16BIT_OPS));
-    assert!(!with(&[]).enabled(Flags::ORDER_PRECISE));
-    assert!(with(&[("DXMT_D3D12_ORDER_PRECISE", "1")]).enabled(Flags::ORDER_PRECISE));
-    assert!(!with(&[("DXMT_D3D12_ORDER_PRECISE", "true")]).enabled(Flags::ORDER_PRECISE));
-    assert!(!with(&[("DXMT_D3D12_ORDER_PRECISE", "0")]).enabled(Flags::ORDER_PRECISE));
-    assert!(!with(&[]).enabled(Flags::MERGE_SUPERSET));
-    assert!(with(&[("DXMT_D3D12_MERGE_SUPERSET", "1")]).enabled(Flags::MERGE_SUPERSET));
-    assert!(!with(&[("DXMT_D3D12_MERGE_SUPERSET", "true")]).enabled(Flags::MERGE_SUPERSET));
-    assert!(!with(&[("DXMT_D3D12_MERGE_SUPERSET", "0")]).enabled(Flags::MERGE_SUPERSET));
-    assert_eq!(
-        with(&[]).enabled(Flags::SIGNAL_TIMELINE),
-        cfg!(not(windows))
-    );
+    assert!(!with(&[]).enabled(Flags::SIGNAL_TIMELINE));
     assert_eq!(
         with(&[("DXMT_D3D12_SIGNAL_TIMELINE", "1")]).enabled(Flags::SIGNAL_TIMELINE),
         cfg!(not(windows))
     );
-    assert_eq!(
-        with(&[("DXMT_D3D12_SIGNAL_TIMELINE", "true")]).enabled(Flags::SIGNAL_TIMELINE),
-        cfg!(not(windows))
-    );
+    assert!(!with(&[("DXMT_D3D12_SIGNAL_TIMELINE", "true")]).enabled(Flags::SIGNAL_TIMELINE));
     assert!(!with(&[("DXMT_D3D12_SIGNAL_TIMELINE", "0")]).enabled(Flags::SIGNAL_TIMELINE));
 }
 
