@@ -7395,13 +7395,17 @@ fn open_cb_signal_target_seq_and_zero_csb_query_heap() {
             "standalone deferred_present_copy must commit 0 MTLCommandBuffers"
         );
     }
-    // SAFETY: `dev` is valid in this test.
-    let deferred_some = unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_some() };
+    let deferred_some = q_def
+        .commit
+        .lock()
+        .expect("commit")
+        .deferred_present_copy
+        .is_some();
     assert!(
         deferred_some,
-        "trailing CopyResource to FLIP_DISCARD backbuffer must defer onto Device"
+        "trailing CopyResource to FLIP_DISCARD backbuffer must defer onto owning Queue"
     );
-    // Submitting subsequent work on another queue must materialize & clear `deferred_present_copy`.
+    // Submitting subsequent work on another queue must NOT steal or clear `q_def`'s deferral.
     let mut empty_exec = List::new_closed(dev);
     // SAFETY: `dev` is live; `List::drop` releases one ref.
     unsafe { crate::com::add_ref_com(dev) };
@@ -7409,11 +7413,25 @@ fn open_cb_signal_target_seq_and_zero_csb_query_heap() {
     empty_exec.submission.entry = &raw mut null_enc;
     empty_exec.submission.encoder_count = 1;
     q_other.execute(&[&empty_exec]);
-    // SAFETY: `dev` is valid in this test.
-    let deferred_none = unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_none() };
+    assert!(
+        q_def
+            .commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some(),
+        "another queue's execute must not steal or clear q_def's deferred_present_copy"
+    );
+    q_def.execute(&[&empty_exec]);
+    let deferred_none = q_def
+        .commit
+        .lock()
+        .expect("commit")
+        .deferred_present_copy
+        .is_none();
     assert!(
         deferred_none,
-        "subsequent Queue::execute must materialize and clear pending deferred present copy"
+        "subsequent Queue::execute on owning queue must materialize and clear deferred present copy"
     );
     drop(empty_exec);
     drop(copy_list);
@@ -7696,13 +7714,17 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
     q.execute(&[&list0]);
     assert_eq!(q.commit.lock().expect("commit").execute_calls, 0);
     assert_ne!(dst_ts[0], 0);
-    // SAFETY: `dev` is valid.
-    assert!(unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_some() });
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some()
+    );
 
     // 2. Multi-encoder path: [Blit(real), deferred_present_copy, timestamp_only] defers dpc AND
     //    records the trailing timestamp_only sample.
-    // SAFETY: `dev` is valid.
-    *unsafe { (*dev).deferred_present_copy.lock().expect("lock") } = None;
+    q.commit.lock().expect("commit").deferred_present_copy = None;
     let mut copy_cmd2 = copy_cmd;
     let mut dpc_blit2 = BlitEncoderData {
         base: EncoderData::new(EncoderType::Blit, 2),
@@ -7753,8 +7775,13 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
     q.execute(&[&list1]);
     let seq_committed = q.commit.lock().expect("commit").last_committed_seq;
     q.pool.wait_retired_seq(seq_committed);
-    // SAFETY: `dev` is valid.
-    assert!(unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_some() });
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some()
+    );
     assert_ne!(
         qv.load(1),
         0,
@@ -7816,7 +7843,7 @@ fn order_skips_early_vertex_fence_when_strict_serial_or_uav_writes() {
 }
 
 #[test]
-fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
+fn signal_and_wait_flush_deferred_present_copy_before_fence_ordering() {
     use std::sync::Arc;
 
     let mut dev_box = Device::new_dummy();
@@ -7846,67 +7873,39 @@ fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
 
     let seed_dpc = || crate::device::DeferredPresentCopy {
         queue_pool_id: q.pool.pool_id(),
-        mtl_queue: None,
-        timeline: None,
         src_tex: Arc::clone(&src_tex),
         dst_tex: Arc::clone(&dst_tex),
         src_handle: 0xABCD,
         dst_handle: 0xDCBA,
     };
 
-    // 1. `Queue::signal` must preserve pending `deferred_present_copy` so UE5.5's post-ExecuteCommandLists
-    //    `PayloadFence` signal does not flush the deferred copy before `Present`.
-    // SAFETY: `dev` is live.
-    *unsafe { (*dev).deferred_present_copy.lock().expect("lock") } = Some(seed_dpc());
+    // 1. `Queue::signal` must flush pending `deferred_present_copy` before fence ordering.
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
     let fence = make_test_fence_object();
     assert_eq!(q.signal(&fence, 5), crate::com::S_OK);
-    // SAFETY: `dev` is live.
-    let dpc_kept_after_signal = unsafe { &*dev }
-        .deferred_present_copy
-        .lock()
-        .expect("lock")
-        .is_some();
     assert!(
-        dpc_kept_after_signal,
-        "Queue::signal must preserve deferred_present_copy until Present/execute"
-    );
-    assert_eq!(q.commit.lock().expect("commit").timeline_value, 0);
-    assert_eq!(fence.fence.asked_value(), 5);
-
-    // 2. `Queue::wait` must also preserve pending `deferred_present_copy`.
-    assert_eq!(q.wait(&fence, 5), crate::com::S_OK);
-    // SAFETY: `dev` is live.
-    let dpc_kept_after_wait = unsafe { &*dev }
-        .deferred_present_copy
-        .lock()
-        .expect("lock")
-        .is_some();
-    assert!(
-        dpc_kept_after_wait,
-        "Queue::wait must preserve deferred_present_copy until Present/execute"
-    );
-    assert_eq!(q.commit.lock().expect("commit").timeline_value, 0);
-
-    // 3. Subsequent `Queue::execute` must flush & clear `deferred_present_copy`.
-    let mut flush_list = List::new_closed(dev);
-    // SAFETY: `dev` is live; `List::drop` releases one ref.
-    unsafe { crate::com::add_ref_com(dev) };
-    let mut null_enc = EncoderData::new(EncoderType::Null, 0);
-    flush_list.submission.entry = &raw mut null_enc;
-    flush_list.submission.encoder_count = 1;
-    q.execute(&[&flush_list]);
-    // SAFETY: `dev` is live.
-    let dpc_empty_after_execute = unsafe { &*dev }
-        .deferred_present_copy
-        .lock()
-        .expect("lock")
-        .is_none();
-    assert!(
-        dpc_empty_after_execute,
-        "Queue::execute must flush deferred_present_copy"
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_none(),
+        "Queue::signal must flush deferred_present_copy"
     );
     assert_eq!(q.commit.lock().expect("commit").timeline_value, 1);
-    drop(flush_list);
+    assert_eq!(fence.fence.asked_value(), 5);
+
+    // 2. `Queue::wait` must also flush pending `deferred_present_copy`.
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+    assert_eq!(q.wait(&fence, 6), crate::com::S_OK);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_none(),
+        "Queue::wait must flush deferred_present_copy"
+    );
+    assert_eq!(q.commit.lock().expect("commit").timeline_value, 2);
 
     drop(q);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
@@ -7914,7 +7913,7 @@ fn signal_and_wait_preserve_deferred_present_copy_until_execute() {
 }
 
 #[test]
-fn deferred_present_copy_works_with_signal_timeline_disabled() {
+fn deferred_present_copy_executes_inline_when_signal_timeline_disabled() {
     use std::sync::Arc;
 
     let mut dev_box = Device::new_dummy();
@@ -7925,13 +7924,8 @@ fn deferred_present_copy_works_with_signal_timeline_disabled() {
     let mut q_def = Queue::new_for_test(dev);
     // SAFETY: fake non-zero `MTLCommandQueue` handle.
     q_def.mtl_queue = unsafe { Obj::adopt(0x6301) };
-    let mut q_other = Queue::new_for_test(dev);
-    // SAFETY: fake non-zero `MTLCommandQueue` handle.
-    q_other.mtl_queue = unsafe { Obj::adopt(0x6302) };
     assert!(!q_def.signal_timeline);
     assert!(q_def.timeline.is_none());
-    assert!(!q_other.signal_timeline);
-    assert!(q_other.timeline.is_none());
 
     // SAFETY: fake device handle; test `NSObject_release` is a no-op.
     let tex_dev = unsafe { Obj::adopt(1) }.expect("fake device handle");
@@ -7991,66 +7985,28 @@ fn deferred_present_copy_works_with_signal_timeline_disabled() {
     copy_list.submission.entry = &raw mut blit.base;
     copy_list.submission.encoder_count = 1;
     q_def.execute(&[&copy_list]);
-    {
+    let (execute_calls, last_committed_seq, dpc_none) = {
         let c = q_def.commit.lock().expect("commit");
-        assert_eq!(
-            c.execute_calls, 0,
-            "standalone deferred_present_copy must skip open_cmdbuf with signal_timeline=false"
-        );
-        assert_eq!(
-            c.last_committed_seq, 0,
-            "standalone deferred_present_copy must commit 0 MTLCommandBuffers"
-        );
-    }
-    // SAFETY: `dev` is valid in this test.
-    let stored_ok = unsafe { (*dev).deferred_present_copy.lock().expect("lock") }
-        .as_ref()
-        .is_some_and(|pc| pc.timeline.is_none() && pc.mtl_queue.is_some());
-    assert!(
-        stored_ok,
-        "deferred_present_copy must be stored on Device with mtl_queue and timeline=None"
-    );
-
-    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
-    SIGNAL_EVENT_CALLS.with(|v| v.borrow_mut().clear());
-    WAIT_EVENT_CALLS.with(|v| v.borrow_mut().clear());
-    RECORD_WAIT_EVENTS.with(|c| c.set(true));
-
-    let mut empty_exec = List::new_closed(dev);
-    // SAFETY: `dev` is live; `List::drop` releases one ref.
-    unsafe { crate::com::add_ref_com(dev) };
-    let mut null_enc = EncoderData::new(EncoderType::Null, 2);
-    empty_exec.submission.entry = &raw mut null_enc;
-    empty_exec.submission.encoder_count = 1;
-    q_other.execute(&[&empty_exec]);
-
-    RECORD_WAIT_EVENTS.with(|c| c.set(false));
-    let signals = SIGNAL_EVENT_CALLS.with(|v| core::mem::take(&mut *v.borrow_mut()));
-    let waits = WAIT_EVENT_CALLS.with(|v| core::mem::take(&mut *v.borrow_mut()));
-
-    // SAFETY: `dev` is valid in this test.
-    let deferred_none = unsafe { (*dev).deferred_present_copy.lock().expect("lock").is_none() };
-    assert!(
-        deferred_none,
-        "subsequent Queue::execute must materialize and clear pending deferred present copy"
+        (
+            c.execute_calls,
+            c.last_committed_seq,
+            c.deferred_present_copy.is_none(),
+        )
+    };
+    assert_eq!(
+        execute_calls, 1,
+        "deferred_present_copy must execute inline when signal_timeline=false"
     );
     assert_eq!(
-        signals.len(),
-        1,
-        "cross-queue fallback must signal one-shot shared event on owner barrier CB"
+        last_committed_seq, 1,
+        "inline execution with signal_timeline=false must commit 1 MTLCommandBuffer"
     );
-    assert_eq!(
-        waits.len(),
-        1,
-        "cross-queue fallback must encode wait on consumer CB for the one-shot shared event"
+    assert!(
+        dpc_none,
+        "deferred_present_copy must not remain deferred when signal_timeline=false"
     );
-    assert_eq!(signals[0].1, waits[0].1);
-    assert_eq!(signals[0].2, 1);
-    assert_eq!(waits[0].2, 1);
 
-    drop(empty_exec);
     drop(copy_list);
-    drop(q_other);
     drop(q_def);
 
     // SAFETY: `dev` was allocated via `Box::into_raw`.

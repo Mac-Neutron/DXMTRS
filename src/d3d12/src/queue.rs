@@ -885,6 +885,7 @@ pub struct QueueCommitState {
     pub pending_resolve_pool_waits: Vec<(Weak<InflightPool>, u64)>,
     pub pending_resolve_fence_waits: Vec<ResolveFenceWait>,
     pub blocked_on_cpu_event: Option<(Arc<Obj>, u64)>,
+    pub deferred_present_copy: Option<crate::device::DeferredPresentCopy>,
 }
 
 impl QueueCommitState {
@@ -908,6 +909,7 @@ impl QueueCommitState {
             pending_resolve_pool_waits: Vec::new(),
             pending_resolve_fence_waits: Vec::new(),
             blocked_on_cpu_event: None,
+            deferred_present_copy: None,
         }
     }
 }
@@ -949,6 +951,7 @@ impl Drop for Queue {
         {
             fg.drain();
         }
+        self.flush_deferred_present_copy();
         {
             let commit = lock(&self.commit);
             if commit.open {
@@ -1743,32 +1746,18 @@ impl Queue {
     }
 
     pub fn flush_deferred_present_copy(&self) {
-        if self.device.is_null() {
-            return;
-        }
-        // SAFETY: `self.device` is live for `self`'s lifetime.
-        let pending = lock(unsafe { &(*self.device).deferred_present_copy }).take();
-        let Some(pc) = pending else {
+        let mut commit = lock(&self.commit);
+        let Some(pc) = commit.deferred_present_copy.take() else {
             return;
         };
-        let mut commit = lock(&self.commit);
         let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
         Self::drain_pending_waits(&mut commit, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
-        Self::encode_deferred_present_copy_blit(
-            self.pool.pool_id(),
-            self.mtl_device_handle(),
-            &mut commit,
-            &mut inflight,
-            cmdbuf_handle,
-            &pc,
-        );
+        Self::encode_deferred_present_copy_blit(&mut commit, &mut inflight, cmdbuf_handle, &pc);
         self.commit_open_cmdbuf(commit, inflight);
     }
 
     fn encode_deferred_present_copy_blit(
-        my_pool_id: usize,
-        mtl_device: u64,
         commit: &mut QueueCommitState,
         inflight: &mut InflightCommandBuffer,
         cmdbuf_handle: u64,
@@ -1776,45 +1765,6 @@ impl Queue {
     ) {
         if pc.src_handle == 0 || pc.dst_handle == 0 || cmdbuf_handle == 0 {
             return;
-        }
-        if pc.queue_pool_id != my_pool_id {
-            if let Some((tl, tl_val)) = pc.timeline.as_ref()
-                && *tl_val != 0
-            {
-                // SAFETY: `cmdbuf_handle` and `tl` are live Metal objects.
-                unsafe { MTLCommandBuffer_encodeWaitForEvent(cmdbuf_handle, tl.handle(), *tl_val) };
-            } else if let Some(owner_q) = pc.mtl_queue.as_ref()
-                && owner_q.handle() != 0
-                && mtl_device != 0
-            {
-                // SAFETY: `mtl_device` is a live `MTLDevice` handle.
-                let raw_ev = unsafe { MTLDevice_newSharedEvent(mtl_device) };
-                // SAFETY: `newSharedEvent` returns a +1 `MTLSharedEvent` handle or 0.
-                if let Some(ev) = unsafe { Obj::adopt(raw_ev) } {
-                    // SAFETY: `owner_q` is a live `MTLCommandQueue` handle.
-                    let barrier_cb = unsafe { MTLCommandQueue_commandBuffer(owner_q.handle()) };
-                    // SAFETY: `commandBuffer` returns an autoreleased `MTLCommandBuffer` handle or
-                    // 0.
-                    if let Some(barrier_obj) = unsafe { Obj::retain(barrier_cb) } {
-                        // SAFETY: `barrier_obj` and `ev` are live Metal objects.
-                        unsafe {
-                            MTLCommandBuffer_encodeSignalEvent(
-                                barrier_obj.handle(),
-                                ev.handle(),
-                                1,
-                            );
-                        }
-                        // SAFETY: `barrier_obj` is a live `MTLCommandBuffer`.
-                        unsafe { MTLCommandBuffer_commit(barrier_obj.handle()) };
-                        drop(barrier_obj);
-                        // SAFETY: `cmdbuf_handle` and `ev` are live Metal objects.
-                        unsafe {
-                            MTLCommandBuffer_encodeWaitForEvent(cmdbuf_handle, ev.handle(), 1);
-                        }
-                        inflight.retained_objs.push(ev);
-                    }
-                }
-            }
         }
         // SAFETY: `pc.src_handle` and `pc.dst_handle` are live `MTLTexture` handles kept alive by
         // `pc.src_tex` and `pc.dst_tex`.
@@ -1830,7 +1780,7 @@ impl Queue {
         if encoder == 0 {
             return;
         }
-        let blit_enc = BlitEncoderData {
+        let mut blit_enc = BlitEncoderData {
             base: EncoderData::new(EncoderType::Blit, 0),
             cmd_head: WmtcmdBlitNop {
                 r#type: 0,
@@ -1845,6 +1795,10 @@ impl Queue {
             deferred_present_copy: None,
             retained_objs: Vec::new(),
         };
+        blit_enc.reads[0] = Arc::as_ptr(&pc.src_tex).cast();
+        blit_enc.read_count = 1;
+        blit_enc.base.writes[0] = Arc::as_ptr(&pc.dst_tex).cast();
+        blit_enc.base.write_count = 1;
         let fence = Self::order_encoder(&mut commit.order, &blit_enc.base, &[], true, false, false);
         let mut cmd = WmtcmdBlitCopyTexture {
             r#type: WMT_BLIT_COMMAND_COPY_TEXTURE,
@@ -1858,6 +1812,9 @@ impl Queue {
         unsafe { commit.order.encode_blit(encoder, fence, cmd_ptr, cmd_ptr) };
         // SAFETY: `encoder` is ended once.
         unsafe { MTLCommandEncoder_endEncoding(encoder) };
+        if commit.order.order_precise {
+            commit.order.pending_full_join = true;
+        }
         crate::count!("#deferred present copies materialized", 1);
     }
 
@@ -1989,19 +1946,13 @@ impl Queue {
         let (mut slot_idx, mut cmdbuf_handle) = self.open_cmdbuf(&mut commit_guard);
         Self::drain_pending_waits(&mut commit_guard, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
-        if !self.device.is_null() {
-            // SAFETY: `self.device` is live for `self`'s lifetime.
-            let pending_copy = lock(unsafe { &(*self.device).deferred_present_copy }).take();
-            if let Some(pc) = pending_copy {
-                Self::encode_deferred_present_copy_blit(
-                    self.pool.pool_id(),
-                    mtl_device,
-                    &mut commit_guard,
-                    &mut inflight,
-                    cmdbuf_handle,
-                    &pc,
-                );
-            }
+        if let Some(pc) = commit_guard.deferred_present_copy.take() {
+            Self::encode_deferred_present_copy_blit(
+                &mut commit_guard,
+                &mut inflight,
+                cmdbuf_handle,
+                &pc,
+            );
         }
         let mut pending_defer_copy: Option<crate::encoder::DeferredPresentCopyDesc> = None;
         let dumping = dump::is_dumping();
@@ -3115,6 +3066,8 @@ impl Queue {
                         let data = unsafe { &*data };
                         if let Some(ref dpc) = data.deferred_present_copy
                             && !dumping
+                            && self.signal_timeline
+                            && self.timeline.is_some()
                             && dpc.queue_pool_id == self.pool.pool_id()
                             && commit.timestamps.pending_samples.is_empty()
                             && cur_ref.num_samples == 0
@@ -4182,26 +4135,9 @@ impl Queue {
             commit_guard.order.pending_full_join = true;
         }
         self.commit_open_cmdbuf_locked(&mut commit_guard, inflight);
-        if let Some(dpc) = pending_defer_copy
-            && !self.device.is_null()
-        {
-            let timeline = if self.signal_timeline {
-                self.timeline
-                    .as_ref()
-                    .map(|tl| (Arc::clone(tl), commit_guard.timeline_value))
-            } else {
-                None
-            };
-            let mtl_queue = self.mtl_queue.as_ref().and_then(|q| {
-                // SAFETY: `q` is a live `MTLCommandQueue` owned by `self.mtl_queue`.
-                unsafe { Obj::retain(q.handle()) }
-            });
-            // SAFETY: `self.device` is live for `self`'s lifetime.
-            let mut slot = lock(unsafe { &(*self.device).deferred_present_copy });
-            *slot = Some(crate::device::DeferredPresentCopy {
+        if let Some(dpc) = pending_defer_copy {
+            commit_guard.deferred_present_copy = Some(crate::device::DeferredPresentCopy {
                 queue_pool_id: dpc.queue_pool_id,
-                mtl_queue,
-                timeline,
                 src_tex: dpc.src_tex,
                 dst_tex: dpc.dst_tex,
                 src_handle: dpc.src_handle,
@@ -4224,10 +4160,21 @@ impl Queue {
             && !commit.open
             && let Some(tl) = self.timeline.as_ref().map(Arc::clone)
         {
-            if !commit.pending_waits.is_empty() || !commit.pending_cpu_waits.is_empty() {
+            if commit.deferred_present_copy.is_some()
+                || !commit.pending_waits.is_empty()
+                || !commit.pending_cpu_waits.is_empty()
+            {
                 let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
                 Self::drain_pending_waits(&mut commit, cmdbuf_handle);
-                let inflight = lock(&self.pool.slots[slot_idx]);
+                let mut inflight = lock(&self.pool.slots[slot_idx]);
+                if let Some(pc) = commit.deferred_present_copy.take() {
+                    Self::encode_deferred_present_copy_blit(
+                        &mut commit,
+                        &mut inflight,
+                        cmdbuf_handle,
+                        &pc,
+                    );
+                }
                 self.commit_open_cmdbuf_locked(&mut commit, inflight);
             }
             if let Some((ref ev, ev_val)) = commit.blocked_on_cpu_event {
@@ -4313,6 +4260,9 @@ impl Queue {
         let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
         Self::drain_pending_waits(&mut commit, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
+        if let Some(pc) = commit.deferred_present_copy.take() {
+            Self::encode_deferred_present_copy_blit(&mut commit, &mut inflight, cmdbuf_handle, &pc);
+        }
         let owes = inflight.owes_cpu
             || !commit.pending_cpu_waits.is_empty()
             || self.pool.has_pending_cpu_deferrals()
@@ -4434,6 +4384,7 @@ impl Queue {
     /// Encodes a GPU wait on `fence` for `value` (`Wait`, `d3d12_command_queue.cpp:2063`).
     pub fn wait(&self, fence: &FenceObject, value: u64) -> Hresult {
         crate::scope!("queue.Wait");
+        self.flush_deferred_present_copy();
         let my_pool_id = self.pool.pool_id();
         let generation = fence.fence.current();
         // SAFETY: `generation.shared` is a live `MTLSharedEvent`.
@@ -4625,31 +4576,25 @@ impl Queue {
             Self::drain_pending_waits(&mut commit, cmdbuf_handle);
             let mut inflight = lock(&self.pool.slots[slot_idx]);
             let mut forwarded_src: Option<Arc<dxmt_core::resource::Texture>> = None;
-            if !self.device.is_null() {
-                // SAFETY: `self.device` is live for `self`'s lifetime.
-                let pending_copy = lock(unsafe { &(*self.device).deferred_present_copy }).take();
-                if let Some(pc) = pending_copy {
-                    if pc.queue_pool_id == self.pool.pool_id()
-                        && backbuffer
-                            .texture()
-                            .is_some_and(|t| Arc::ptr_eq(t, &pc.dst_tex))
-                    {
-                        // SAFETY: `pc.src_handle` is kept alive by `pc.src_tex`.
-                        if let Some(obj) = unsafe { Obj::retain(pc.src_handle) } {
-                            inflight.retained_objs.push(obj);
-                        }
-                        forwarded_src = Some(pc.src_tex);
-                        crate::count!("#deferred present copies elided", 1);
-                    } else {
-                        Self::encode_deferred_present_copy_blit(
-                            self.pool.pool_id(),
-                            mtl_device,
-                            &mut commit,
-                            &mut inflight,
-                            cmdbuf_handle,
-                            &pc,
-                        );
+            if let Some(pc) = commit.deferred_present_copy.take() {
+                if pc.queue_pool_id == self.pool.pool_id()
+                    && backbuffer
+                        .texture()
+                        .is_some_and(|t| Arc::ptr_eq(t, &pc.dst_tex))
+                {
+                    // SAFETY: `pc.src_handle` is kept alive by `pc.src_tex`.
+                    if let Some(obj) = unsafe { Obj::retain(pc.src_handle) } {
+                        inflight.retained_objs.push(obj);
                     }
+                    forwarded_src = Some(pc.src_tex);
+                    crate::count!("#deferred present copies elided", 1);
+                } else {
+                    Self::encode_deferred_present_copy_blit(
+                        &mut commit,
+                        &mut inflight,
+                        cmdbuf_handle,
+                        &pc,
+                    );
                 }
             }
             let view_handle = forwarded_src
@@ -4758,6 +4703,9 @@ impl Queue {
             }
             inflight.semaphore = latency_waitable;
             presenter.frame_done(frame_id);
+            if commit.order.order_precise {
+                commit.order.pending_full_join = true;
+            }
             self.commit_open_cmdbuf(commit, inflight);
         }
         if handed {
@@ -4904,30 +4852,11 @@ fn for_each_ts_only_sample(lists: &[&List], mut f: impl FnMut(&crate::encoder::E
 
 impl Queue {
     fn store_deferred_present_copy(
-        &self,
-        commit_guard: &QueueCommitState,
+        commit_guard: &mut QueueCommitState,
         dpc: &crate::encoder::DeferredPresentCopyDesc,
     ) {
-        if self.device.is_null() {
-            return;
-        }
-        let timeline = if self.signal_timeline {
-            self.timeline
-                .as_ref()
-                .map(|tl| (Arc::clone(tl), commit_guard.timeline_value))
-        } else {
-            None
-        };
-        let mtl_queue = self.mtl_queue.as_ref().and_then(|q| {
-            // SAFETY: `q` is a live `MTLCommandQueue` owned by `self.mtl_queue`.
-            unsafe { Obj::retain(q.handle()) }
-        });
-        // SAFETY: `self.device` was verified non-null above.
-        let mut slot = lock(unsafe { &(*self.device).deferred_present_copy });
-        *slot = Some(crate::device::DeferredPresentCopy {
+        commit_guard.deferred_present_copy = Some(crate::device::DeferredPresentCopy {
             queue_pool_id: dpc.queue_pool_id,
-            mtl_queue,
-            timeline,
             src_tex: Arc::clone(&dpc.src_tex),
             dst_tex: Arc::clone(&dpc.dst_tex),
             src_handle: dpc.src_handle,
@@ -4953,17 +4882,15 @@ impl Queue {
             None => return false,
         };
         if found_dpc.is_some()
-            && (self.device.is_null()
+            && (!self.signal_timeline
+                || self.timeline.is_none()
                 || dump::is_dumping()
                 || !commit_guard.pending_cpu_waits.is_empty())
         {
             return false;
         }
-        if !self.device.is_null() {
-            // SAFETY: `self.device` is live for `self`'s lifetime.
-            if lock(unsafe { &(*self.device).deferred_present_copy }).is_some() {
-                return false;
-            }
+        if commit_guard.deferred_present_copy.is_some() {
+            return false;
         }
         let mut has_samples = false;
         for_each_ts_only_sample(lists, |_| has_samples = true);
@@ -4984,7 +4911,7 @@ impl Queue {
         }
         if !has_samples && !has_resolves {
             if let Some(dpc) = found_dpc {
-                self.store_deferred_present_copy(commit_guard, dpc);
+                Self::store_deferred_present_copy(commit_guard, dpc);
             }
             return true;
         }
@@ -5041,7 +4968,7 @@ impl Queue {
                 }
             }
             if let Some(dpc) = found_dpc {
-                self.store_deferred_present_copy(commit_guard, dpc);
+                Self::store_deferred_present_copy(commit_guard, dpc);
             }
             return true;
         }
@@ -5130,7 +5057,7 @@ impl Queue {
         }
         self.pool.seq_cv.notify_one();
         if let Some(dpc) = found_dpc {
-            self.store_deferred_present_copy(commit_guard, dpc);
+            Self::store_deferred_present_copy(commit_guard, dpc);
         }
         true
     }

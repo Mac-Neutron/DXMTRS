@@ -34,6 +34,22 @@ static IID_D3D12_DEVICE: Guid = Guid::new(
     [0xbe, 0x54, 0x18, 0x21, 0x33, 0x9b, 0x85, 0xf7],
 );
 
+/// `ID3D12CommandQueue`.
+static IID_D3D12_COMMAND_QUEUE: Guid = Guid::new(
+    0x0ec8_70a6,
+    0x5d7e,
+    0x4c22,
+    [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed],
+);
+
+/// `ID3D12Object`.
+static IID_ID3D12_OBJECT: Guid = Guid::new(
+    0xc4fe_c28f,
+    0x7966,
+    0x4e95,
+    [0x9f, 0x94, 0xf4, 0x31, 0xcb, 0x56, 0xc3, 0xb8],
+);
+
 /// NVAPI Reflex interface IDs probed by Streamline (`slInit`) and games.
 pub const REFLEX_IDS: [u32; 5] = [
     0xaef9_6ca1, // NvAPI_D3D_GetSleepStatus
@@ -49,20 +65,30 @@ const fn reflex_query_enabled_with(force_reflex: bool, d3d12_or_streamline_loade
 
 /// Whether Reflex entry points should be exposed from `nvapi_QueryInterface`.
 ///
-/// Disabled when `d3d12.dll`, `sl.interposer.dll`, or `sl.reflex.dll` is loaded in the process
-/// unless `DXMT_NVAPI_REFLEX=1` is set so Streamline does not activate Reflex pacing during
-/// `slInit`.
+/// Disabled when D3D12, Streamline (`sl.*.dll`), or NGX (`nvngx.dll`/`_nvngx.dll`) is loaded
+/// in the process unless `DXMT_NVAPI_REFLEX=1` is set so Streamline does not activate Reflex
+/// pacing during `slInit`.
 #[must_use]
 pub fn reflex_query_enabled() -> bool {
     let force_reflex = std::env::var("DXMT_NVAPI_REFLEX").as_deref() == Ok("1");
     #[cfg(windows)]
-    let d3d12_or_streamline_loaded = [c"d3d12.dll", c"sl.interposer.dll", c"sl.reflex.dll"]
-        .iter()
-        .any(|name| {
-            // SAFETY: static NUL-terminated ASCII module names passed to `GetModuleHandleA`.
-            let handle = unsafe { crate::ffi::GetModuleHandleA(name.as_ptr().cast::<u8>()) };
-            !handle.is_null()
-        });
+    let d3d12_or_streamline_loaded = [
+        c"d3d12.dll",
+        c"sl.interposer.dll",
+        c"sl.common.dll",
+        c"sl.reflex.dll",
+        c"sl.pcl.dll",
+        c"sl.dlss.dll",
+        c"sl.dlss_g.dll",
+        c"nvngx.dll",
+        c"_nvngx.dll",
+    ]
+    .iter()
+    .any(|name| {
+        // SAFETY: static NUL-terminated ASCII module names passed to `GetModuleHandleA`.
+        let handle = unsafe { crate::ffi::GetModuleHandleA(name.as_ptr().cast::<u8>()) };
+        !handle.is_null()
+    });
     #[cfg(not(windows))]
     let d3d12_or_streamline_loaded = false;
     reflex_query_enabled_with(force_reflex, d3d12_or_streamline_loaded)
@@ -70,24 +96,34 @@ pub fn reflex_query_enabled() -> bool {
 
 /// Whether Reflex should report supported for `device`.
 ///
-/// Disabled by default on `ID3D12Device` unless `DXMT_NVAPI_REFLEX=1` is set so Streamline does
-/// not force 1-frame render-ahead clamping without real Reflex pacing.
+/// Disabled by default when D3D12/Streamline/NGX is loaded or on any D3D12 COM object
+/// (`ID3D12Device`, `ID3D12CommandQueue`, `ID3D12Object`) unless `DXMT_NVAPI_REFLEX=1` is set
+/// so Streamline does not force 1-frame render-ahead clamping without real Reflex pacing.
 fn reflex_supported(device: *mut c_void) -> bool {
-    reflex_supported_with(
-        device,
-        std::env::var("DXMT_NVAPI_REFLEX").as_deref() == Ok("1"),
-    )
+    let force_reflex = std::env::var("DXMT_NVAPI_REFLEX").as_deref() == Ok("1");
+    reflex_supported_with(device, force_reflex, reflex_query_enabled())
 }
 
-fn reflex_supported_with(device: *mut c_void, force_reflex: bool) -> bool {
+fn reflex_supported_with(device: *mut c_void, force_reflex: bool, query_enabled: bool) -> bool {
     if force_reflex {
         return true;
     }
-    // SAFETY: `device` is a non-null caller-supplied COM `IUnknown` pointer; `Held` releases any
-    // returned `ID3D12Device` interface reference when dropped.
-    (unsafe { query_interface(device, &IID_D3D12_DEVICE) })
-        .map(Held)
-        .is_none()
+    if !query_enabled {
+        return false;
+    }
+    ![
+        &IID_D3D12_DEVICE,
+        &IID_D3D12_COMMAND_QUEUE,
+        &IID_ID3D12_OBJECT,
+    ]
+    .into_iter()
+    .any(|iid| {
+        // SAFETY: `device` is a non-null caller-supplied COM `IUnknown` pointer; `Held`
+        // releases any returned interface reference when dropped.
+        (unsafe { query_interface(device, iid) })
+            .map(Held)
+            .is_some()
+    })
 }
 
 /// `ID3D11Device` up to `GetImmediateContext`, its slot 40.

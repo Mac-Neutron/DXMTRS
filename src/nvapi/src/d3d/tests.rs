@@ -6,9 +6,9 @@ use core::{
 use dxmt_util::com::{E_NOINTERFACE, Guid, Hresult, IUnknownVtbl, S_OK};
 
 use super::{
-    IID_D3D12_DEVICE, REFLEX_IDS, extn_op_is_known, fill_sli, get_latency, get_sleep_status, query,
-    query_with, reflex_query_enabled_with, reflex_supported_with, set_latency_marker,
-    set_sleep_mode, sleep,
+    IID_D3D12_COMMAND_QUEUE, IID_D3D12_DEVICE, IID_ID3D12_OBJECT, REFLEX_IDS, extn_op_is_known,
+    fill_sli, get_latency, get_sleep_status, query, query_with, reflex_query_enabled_with,
+    reflex_supported_with, set_latency_marker, set_sleep_mode, sleep,
 };
 use crate::nv::{
     EXTN_OP_FP16_ATOMIC, EXTN_OP_SHFL, EXTN_OP_UINT64_ATOMIC, FrameReport,
@@ -58,10 +58,17 @@ fn sli_is_one_afr_group_and_leaves_the_version() {
     );
 }
 
+enum MockKind {
+    D3d11,
+    D3d12Device,
+    D3d12Queue,
+    D3d12Object,
+}
+
 #[repr(C)]
 struct MockDevice {
     vtbl: *const IUnknownVtbl,
-    is_d3d12: bool,
+    kind: MockKind,
     refs: AtomicU32,
 }
 
@@ -74,7 +81,13 @@ unsafe extern "system" fn mock_query_interface(
     let dev = unsafe { &*this.cast::<MockDevice>() };
     // SAFETY: `riid` is a valid `Guid` pointer.
     let iid = unsafe { riid.read_unaligned() };
-    if dev.is_d3d12 && iid == IID_D3D12_DEVICE {
+    let matched = match dev.kind {
+        MockKind::D3d11 => false,
+        MockKind::D3d12Device => iid == IID_D3D12_DEVICE,
+        MockKind::D3d12Queue => iid == IID_D3D12_COMMAND_QUEUE,
+        MockKind::D3d12Object => iid == IID_ID3D12_OBJECT,
+    };
+    if matched {
         dev.refs.fetch_add(1, Ordering::Relaxed);
         // SAFETY: `out` is a writable pointer.
         unsafe { out.write(this) };
@@ -104,10 +117,10 @@ static MOCK_VTBL: IUnknownVtbl = IUnknownVtbl {
 };
 
 impl MockDevice {
-    const fn new(is_d3d12: bool) -> Self {
+    const fn new(kind: MockKind) -> Self {
         Self {
             vtbl: &raw const MOCK_VTBL,
-            is_d3d12,
+            kind,
             refs: AtomicU32::new(1),
         }
     }
@@ -115,7 +128,7 @@ impl MockDevice {
 
 #[test]
 fn d3d12_device_gets_not_supported_on_all_reflex_entry_points() {
-    let mut dev = MockDevice::new(true);
+    let mut dev = MockDevice::new(MockKind::D3d12Device);
     let dev_ptr = (&raw mut dev).cast::<c_void>();
 
     let mut sleep_status = GetSleepStatusParams {
@@ -206,7 +219,7 @@ fn d3d12_device_gets_not_supported_on_all_reflex_entry_points() {
 
 #[test]
 fn non_d3d12_device_keeps_ok_and_force_reflex_overrides_d3d12() {
-    let mut d3d11_dev = MockDevice::new(false);
+    let mut d3d11_dev = MockDevice::new(MockKind::D3d11);
     let d3d11_ptr = (&raw mut d3d11_dev).cast::<c_void>();
 
     let mut sleep_status = GetSleepStatusParams {
@@ -265,11 +278,87 @@ fn non_d3d12_device_keeps_ok_and_force_reflex_overrides_d3d12() {
     assert_eq!(latency.frame_report[0].times[0], 0);
     assert_eq!(d3d11_dev.refs.load(Ordering::Relaxed), 1);
 
-    let mut d3d12_dev = MockDevice::new(true);
+    assert!(!reflex_supported_with(d3d11_ptr, false, false));
+    assert!(reflex_supported_with(d3d11_ptr, false, true));
+    assert!(reflex_supported_with(d3d11_ptr, true, false));
+    assert_eq!(d3d11_dev.refs.load(Ordering::Relaxed), 1);
+
+    let mut d3d12_dev = MockDevice::new(MockKind::D3d12Device);
     let d3d12_ptr = (&raw mut d3d12_dev).cast::<c_void>();
-    assert!(!reflex_supported_with(d3d12_ptr, false));
-    assert!(reflex_supported_with(d3d12_ptr, true));
+    assert!(!reflex_supported_with(d3d12_ptr, false, true));
+    assert!(reflex_supported_with(d3d12_ptr, true, false));
     assert_eq!(d3d12_dev.refs.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn d3d12_command_queue_gets_not_supported_on_all_reflex_entry_points() {
+    let mut dev = MockDevice::new(MockKind::D3d12Queue);
+    let dev_ptr = (&raw mut dev).cast::<c_void>();
+
+    let mut sleep_status = GetSleepStatusParams {
+        version: GET_SLEEP_STATUS_PARAMS_VER1,
+        low_latency_mode: 7,
+        fs_vrr: 8,
+        cpl_vsync_on: 9,
+        sleep_interval_us: 1234,
+        use_game_sleep: 5,
+        rsvd: [0; 121],
+    };
+    assert_eq!(
+        get_sleep_status(dev_ptr, &raw mut sleep_status),
+        NOT_SUPPORTED
+    );
+
+    let sleep_mode = SetSleepModeParams {
+        version: SET_SLEEP_MODE_PARAMS_VER1,
+        low_latency_mode: 1,
+        low_latency_boost: 1,
+        minimum_interval_us: 0,
+        use_markers_to_optimize: 1,
+        rsvd: [0; 31],
+    };
+    assert_eq!(
+        set_sleep_mode(dev_ptr, (&raw const sleep_mode).cast::<u32>()),
+        NOT_SUPPORTED
+    );
+
+    let marker = LatencyMarkerParams {
+        version: LATENCY_MARKER_PARAMS_VER1,
+        frame_id: 1,
+        marker_type: 0,
+        rsvd0: 0,
+        rsvd: [0; 56],
+    };
+    assert_eq!(
+        set_latency_marker(dev_ptr, (&raw const marker).cast::<u32>()),
+        NOT_SUPPORTED
+    );
+
+    assert_eq!(sleep(dev_ptr), NOT_SUPPORTED);
+
+    let mut latency = LatencyResultParams {
+        version: LATENCY_RESULT_PARAMS_VER1,
+        frame_report: [const {
+            FrameReport {
+                times: [42; 14],
+                gpu_active_render_time_us: 999,
+                gpu_frame_time_us: 1500,
+                rsvd: [0; 120],
+            }
+        }; 64],
+        rsvd: [0; 32],
+    };
+    assert_eq!(get_latency(dev_ptr, &raw mut latency), NOT_SUPPORTED);
+    assert_eq!(dev.refs.load(Ordering::Relaxed), 1);
+}
+
+#[test]
+fn d3d12_object_gets_not_supported_unless_forced() {
+    let mut obj = MockDevice::new(MockKind::D3d12Object);
+    let obj_ptr = (&raw mut obj).cast::<c_void>();
+    assert!(!reflex_supported_with(obj_ptr, false, true));
+    assert!(reflex_supported_with(obj_ptr, true, false));
+    assert_eq!(obj.refs.load(Ordering::Relaxed), 1);
 }
 
 #[test]

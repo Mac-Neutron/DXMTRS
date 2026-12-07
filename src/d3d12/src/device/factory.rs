@@ -225,7 +225,6 @@ pub unsafe fn create(
         last_gpu_ts: AtomicU64::new(min_gpu_ts),
         scatter_timestamps_pso: OnceLock::new(),
         dummy_timestamp_fill: OnceLock::new(),
-        deferred_present_copy: Mutex::new(None),
     });
     let raw = Box::into_raw(dev);
     // SAFETY: `raw` is a live `Device` and `riid`/`out` are caller-supplied pointers.

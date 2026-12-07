@@ -87,7 +87,7 @@ pub fn sha1(bytes: &[u8]) -> Sha1Digest {
 /// Computes the 40-byte reflection cache key (`d3d12_shader_cache.cpp:97`).
 #[must_use]
 pub fn reflection_key(digest: &Sha1Digest) -> [u8; 40] {
-    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 4"));
+    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 5"));
     let mut key = [0_u8; 40];
     key[..20].copy_from_slice(digest);
     key[20..].copy_from_slice(&*TAG);

@@ -38,8 +38,6 @@ use crate::{
 /// Pending full-texture copy into a `FLIP_DISCARD` swapchain backbuffer deferred until `Present`.
 pub struct DeferredPresentCopy {
     pub queue_pool_id: usize,
-    pub mtl_queue: Option<Obj>,
-    pub timeline: Option<(Arc<Obj>, u64)>,
     pub src_tex: Arc<Texture>,
     pub dst_tex: Arc<Texture>,
     pub src_handle: u64,
@@ -80,7 +78,6 @@ pub struct Device {
     pub last_gpu_ts: AtomicU64,
     pub scatter_timestamps_pso: OnceLock<Option<Obj>>,
     pub dummy_timestamp_fill: OnceLock<Option<Obj>>,
-    pub deferred_present_copy: Mutex<Option<DeferredPresentCopy>>,
 }
 
 // SAFETY: `adapter` is a thread-safe COM `IMTLDXGIAdapter` pointer owned for the lifetime of `Device`.
@@ -130,7 +127,6 @@ impl Device {
             last_gpu_ts: AtomicU64::new(1),
             scatter_timestamps_pso: OnceLock::new(),
             dummy_timestamp_fill: OnceLock::new(),
-            deferred_present_copy: Mutex::new(None),
         })
     }
 
