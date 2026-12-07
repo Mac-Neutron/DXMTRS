@@ -16,6 +16,7 @@ use crate::{
     },
     dxil::{
         initialize::DxilShader,
+        lower::LowerCaches,
         signature::Io,
         types::{EntryInfo, Resource, ResourceFlags, component_type},
     },
@@ -299,6 +300,7 @@ fn typed_buffer_store_emits_oob_guard() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     // SAFETY: `store_call` is live in `function` and is not reused after `lower`.
     ok(unsafe { lowering.lower(store_call) });
@@ -428,6 +430,7 @@ fn cbuffer_load_uses_byte_gep_and_aligned_load() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     for call in [load_short, load_float, load_long, load_double] {
         // SAFETY: each call is live in `function` and is not reused after `lower`.
@@ -607,6 +610,7 @@ fn lower_raw_buffer_case(
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     // SAFETY: `call` is live in `function` and is not reused after `lower`.
     ok(unsafe { lowering.lower(call) });
@@ -1275,6 +1279,7 @@ fn lower_i16_uav_store(typed_buffer: bool, is_signed: bool) -> String {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     // SAFETY: `call` is live in `function` and is not reused after `lower`.
     ok(unsafe { lowering.lower(call) });
@@ -1852,6 +1857,10 @@ fn static_sampler_mip_lod_bias_constant_folding() {
         "expected 2 gradient scale fmuls:\n{ir_bias}"
     );
     // Descriptor table, texture handle/metadata, and static sampler loads carry !invariant.load.
+    let all_const_loads = ir_bias
+        .lines()
+        .filter(|l| l.contains("load ") && l.contains("ptr addrspace(2)"))
+        .count();
     let inv_loads = ir_bias
         .lines()
         .filter(|l| {
@@ -1859,8 +1868,8 @@ fn static_sampler_mip_lod_bias_constant_folding() {
         })
         .count();
     assert!(
-        inv_loads >= 20,
-        "expected !invariant.load on rootsig/descriptor/static_sampler loads:\n{ir_bias}"
+        inv_loads >= 10 && all_const_loads == inv_loads,
+        "expected !invariant.load on rootsig/descriptor/static_sampler loads ({inv_loads}/{all_const_loads}):\n{ir_bias}"
     );
 }
 
@@ -1989,6 +1998,7 @@ fn cbuffer_load_legacy_uses_align16_and_invariant_only_on_constant_space() {
             vertex_outputs: None,
             uav_fences: None,
             position_slice: None,
+            caches: LowerCaches::default(),
         };
         // SAFETY: `legacy_call` is live in `function` and is not reused after `lower`.
         ok(unsafe { lowering.lower(legacy_call) });
@@ -2262,6 +2272,7 @@ fn calculate_lod_and_compute_coarse_respect_dx_precise_and_safe_fmf() {
             vertex_outputs: None,
             uav_fences: None,
             position_slice: None,
+            caches: LowerCaches::default(),
         };
         // SAFETY: `lod_call` is live in `function` and is not reused after `lower`.
         ok(unsafe { lowering.lower(lod_call) });
@@ -2444,6 +2455,7 @@ fn gep_byte_offsets_use_zext_not_sext() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     for call in [cbuf_dyn, cbuf_high, raw_dyn, raw_high] {
         // SAFETY: each call is live in `function` and is not reused after `lower`.
@@ -2575,6 +2587,7 @@ fn structured_buffer_same_element_shares_single_bounds_check() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     for call in calls {
         // SAFETY: each call is live in `function` and is not reused after `lower`.
@@ -2713,6 +2726,7 @@ fn raw_buffer_loads_do_not_emit_cluster_cfg_diamonds() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     for call in calls {
         // SAFETY: each call is live in `function` and is not reused after `lower`.
@@ -2850,6 +2864,7 @@ fn structured_buffer_load_uses_natural_alignment_up_to_16_bytes() {
             vertex_outputs: None,
             uav_fences: None,
             position_slice: None,
+            caches: LowerCaches::default(),
         };
         // SAFETY: `call` is live in `function` and is not reused after `lower`.
         ok(unsafe { lowering.lower(call) });
@@ -2891,4 +2906,429 @@ fn structured_buffer_load_uses_natural_alignment_up_to_16_bytes() {
         );
         assert!(ir_raw.contains(", align 4"), "{ir_raw}");
     }
+}
+
+#[test]
+fn raw_buffer_add_nuw_shares_base_pointer_and_bounds() {
+    use core::{ffi::CStr, ptr};
+
+    use super::super::lower::lift;
+    use crate::dxil::metadata::{is_call, op_code};
+
+    assert!(module::wave3_opt_enabled());
+
+    let ir_src = c"
+declare ptr @dx.op.createHandle(i32, i8, i32, i32, i1)
+declare { float, float, float, float, i32 } @dx.op.rawBufferLoad.f32(i32, ptr, i32, i32, i8, i32)
+
+define void @main(ptr addrspace(1) %buf, i64 %meta, i32 %base, ptr addrspace(1) %out) {
+entry:
+  %h = call ptr @dx.op.createHandle(i32 57, i8 0, i32 0, i32 0, i1 false)
+  %off16 = add nuw i32 %base, 16
+  %off448 = add nuw i32 %base, 448
+  %off464 = add nuw i32 %base, 464
+  %r0 = call { float, float, float, float, i32 } @dx.op.rawBufferLoad.f32(i32 139, ptr %h, i32 %base, i32 undef, i8 15, i32 4)
+  %r1 = call { float, float, float, float, i32 } @dx.op.rawBufferLoad.f32(i32 139, ptr %h, i32 %off16, i32 undef, i8 15, i32 4)
+  %r2 = call { float, float, float, float, i32 } @dx.op.rawBufferLoad.f32(i32 139, ptr %h, i32 %off448, i32 undef, i8 15, i32 4)
+  %r3 = call { float, float, float, float, i32 } @dx.op.rawBufferLoad.f32(i32 139, ptr %h, i32 %off464, i32 undef, i8 15, i32 4)
+  %v0 = extractvalue { float, float, float, float, i32 } %r0, 0
+  %v1 = extractvalue { float, float, float, float, i32 } %r1, 0
+  %v2 = extractvalue { float, float, float, float, i32 } %r2, 0
+  %v3 = extractvalue { float, float, float, float, i32 } %r3, 0
+  %s01 = fadd float %v0, %v1
+  %s23 = fadd float %v2, %v3
+  %sum = fadd float %s01, %s23
+  store float %sum, ptr addrspace(1) %out, align 4
+  ret void
+}
+";
+    let cx = Context::new();
+    let mut raw_m = ptr::null_mut();
+    let mut msg = ptr::null_mut();
+    // SAFETY: `ir_src` is NUL-terminated and outlives the buffer; `"ir"` is NUL-terminated.
+    let buf = unsafe {
+        sys::create_memory_buffer_with_memory_range(
+            ir_src.as_ptr(),
+            ir_src.count_bytes(),
+            c"ir".as_ptr(),
+            1,
+        )
+    };
+    // SAFETY: `cx` and `buf` are live; `raw_m` and `msg` are writable.
+    let failed = unsafe { sys::parse_ir_in_context2(cx.raw(), buf, &raw mut raw_m, &raw mut msg) };
+    // SAFETY: `buf` was created above and is disposed once.
+    unsafe { sys::dispose_memory_buffer(buf) };
+    if failed != 0 {
+        // SAFETY: `msg` is a NUL-terminated error message from LLVM.
+        let text = unsafe { CStr::from_ptr(msg) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `msg` is disposed once.
+        unsafe { sys::dispose_message(msg) };
+        panic!("{text}");
+    }
+    // SAFETY: `raw_m` is a valid module owned here for `cx`.
+    let m = unsafe { crate::llvm::Module::from_raw(&cx, raw_m) };
+    module::set_up(&m);
+
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    // SAFETY: `m` is live and `"main"` is NUL-terminated.
+    let raw_fn = unsafe { sys::get_named_function(m.raw(), c"main".as_ptr()) };
+    assert!(!raw_fn.is_null());
+    // SAFETY: `raw_fn` is a live function of `m`.
+    let raw_ty = unsafe { sys::global_get_value_type(raw_fn) };
+    // SAFETY: `raw_ty` is the live function type of `raw_fn`.
+    let fn_ty = unsafe { tcx.lift(raw_ty) }.unwrap();
+    // SAFETY: `raw_fn` is a live function of `m` with type `fn_ty`.
+    let function = unsafe { Func::new(raw_fn, fn_ty, tcx.ptr(fn_ty, 0)) };
+
+    let mut calls = Vec::new();
+    // SAFETY: `raw_fn` has an entry basic block.
+    let entry_bb = unsafe { sys::get_entry_basic_block(raw_fn) };
+    // SAFETY: `entry_bb` is a live basic block.
+    let mut inst = unsafe { sys::get_first_instruction(entry_bb) };
+    while !inst.is_null() {
+        if is_call(inst) && op_code(inst) == op::RAW_BUFFER_LOAD {
+            calls.push(ok(lift(&cx, inst)));
+        }
+        // SAFETY: `inst` is a live instruction in `entry_bb`.
+        inst = unsafe { sys::get_next_instruction(inst) };
+    }
+    assert_eq!(calls.len(), 4);
+
+    let b = Builder::new(&cx);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let mut entry = make_entry();
+    entry.resources = vec![Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::RAW_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    }];
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        caches: LowerCaches::default(),
+    };
+    for call in calls {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `raw_fn` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(raw_fn) };
+
+    let mut verify_msg = ptr::null_mut();
+    // SAFETY: `m` is live and `verify_msg` is writable.
+    let broken =
+        unsafe { sys::verify_module(m.raw(), sys::RETURN_STATUS_ACTION, &raw mut verify_msg) };
+    if !verify_msg.is_null() {
+        // SAFETY: `verify_msg` is a NUL-terminated error message.
+        let text = unsafe { CStr::from_ptr(verify_msg) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `verify_msg` is disposed once.
+        unsafe { sys::dispose_message(verify_msg) };
+        assert_eq!(broken, 0, "{text}");
+    }
+    assert_eq!(broken, 0);
+
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.matches("zext i32 %base to i64").count(),
+        1,
+        "expected a single shared zext for all 4 loads:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("trunc i64 %meta to i32").count(),
+        1,
+        "expected single cached metadata trunc:\n{ir}"
+    );
+    for c_off in [16, 448, 464] {
+        let pat = format!(", i64 {c_off}");
+        assert!(
+            ir.lines()
+                .any(|l| l.contains("getelementptr i8, ptr addrspace(1) ") && l.contains(&pat)),
+            "expected constant-offset GEP +{c_off}:\n{ir}"
+        );
+    }
+    assert!(
+        !ir.contains("cluster.fast") && !ir.contains("cluster.slow") && !ir.contains("br "),
+        "raw buffer loads must emit zero CFG diamonds:\n{ir}"
+    );
+    for end_bytes in [16, 32, 464, 480] {
+        let bound = format!(", {end_bytes}");
+        assert!(
+            ir.lines()
+                .any(|l| l.contains("icmp uge i32 ") && l.ends_with(&bound)),
+            "expected exact per-field bounds check for {end_bytes} bytes:\n{ir}"
+        );
+    }
+}
+
+#[test]
+fn typed_buffer_loads_in_same_block_share_descriptor_and_metadata_unpack() {
+    use core::cell::Cell;
+
+    use crate::air::builder::MemoryAccess;
+
+    struct CountingTypedBindings<'cx> {
+        handle: Val<'cx>,
+        meta: Val<'cx>,
+        srv_calls: Cell<u32>,
+    }
+
+    impl<'cx> BindingMap<'cx> for CountingTypedBindings<'cx> {
+        fn constant_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<ConstantBufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn sampler(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<SamplerDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn srv_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            self.srv_calls.set(self.srv_calls.get() + 1);
+            Ok(Some(TextureDescriptor {
+                handle: self.handle,
+                metadata: self.meta,
+                global_coherent: false,
+                kind: Kind::TextureBuffer,
+                kind_logical: Kind::TextureBuffer,
+                memory_access: MemoryAccess::Read,
+                sample_type: SampleType::Float,
+                buffer_address: None,
+            }))
+        }
+
+        fn uav_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn srv_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn uav_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn uav_counter(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<CounterDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+    }
+
+    assert!(module::wave3_opt_enabled());
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"tbuf_cache.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let float_ty = tcx.float();
+    let tex_ty = tcx.ptr(tcx.named_struct(c"struct._texture_buffer_1d_t"), 1);
+    let resret_f32 = tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+
+    let fn_ty = tcx.function(
+        tcx.void(),
+        &[tex_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+        false,
+    );
+    let function = ok(m.add_function(b"main", fn_ty));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+
+    let bindings = CountingTypedBindings {
+        handle: function.param(tcx, 0).unwrap(),
+        meta: function.param(tcx, 1).unwrap(),
+        srv_calls: Cell::new(0),
+    };
+    let idx = function.param(tcx, 2).unwrap();
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let load_fn = declare_dx_op(
+        &m,
+        b"dx.op.bufferLoad.f32",
+        resret_f32,
+        &[int_ty, handle_ty, int_ty, int_ty],
+    );
+    let mut calls = Vec::new();
+    let mut sum = cx.const_real(float_ty, 0.0);
+    for off in [0_u64, 1, 2] {
+        let elem_idx = if off == 0 {
+            idx
+        } else {
+            b.add(idx, cx.const_int(int_ty, off, false))
+        };
+        let c = b.call(
+            load_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+                srv_h,
+                elem_idx,
+                cx.undef(int_ty),
+            ],
+        );
+        sum = b.fadd(sum, b.extract_value(c, 0));
+        calls.push(c);
+    }
+    b.aligned_store(sum, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources = vec![Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::TYPED_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: component_type::F32,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    }];
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        caches: LowerCaches::default(),
+    };
+    for call in calls {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+
+    assert_eq!(bindings.srv_calls.get(), 1);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.matches("lshr i64").count(),
+        1,
+        "expected single metadata lshr i64 unpack:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("trunc i64").count(),
+        2,
+        "expected one low trunc and one high trunc:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("call { <4 x float>, i8 } @air.read_texture_buffer_1d")
+            .count(),
+        3,
+        "{ir}"
+    );
 }

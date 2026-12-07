@@ -66,6 +66,7 @@ const PIPELINE_WAVE3: &str = concat!(
     "gvn,",
     "loop-mssa(licm<allowspeculation>),",
     "loop-unroll<O2;upperbound>,",
+    "air::PromoteSmallAllocaPass,",
     "sroa<modify-cfg>,",
     "instcombine<max-iterations=1;no-verify-fixpoint>,",
     "gvn,",

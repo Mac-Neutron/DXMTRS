@@ -1,9 +1,8 @@
-//! airconv's two function passes, which the pass pipeline runs where its text names them.
+//! airconv's function passes, which the pass pipeline runs where its text names them.
 //!
-//! Ported from DXMT's `lower_16bit_texread.cpp` and `simdgroup_implicit_membarrier.cpp`. LLVM's
-//! pass manager calls each one per function through the callbacks of [`table`]
-//! (`LLVMAIRRunPasses`). The walks, the insert positions and the value names are the C++'s, so a
-//! module leaves the pipeline as it left DXMT's.
+//! `Lower16BitTexReadPass` and `SimdgroupImplicitMemBarrierPass` are ported from DXMT's C++ passes;
+//! `PromoteSmallAllocaPass` splits dynamically-indexed small allocas into scalar slots for SROA.
+//! LLVM's pass manager calls each one per function through [`table`] (`LLVMAIRRunPasses`).
 
 use core::{
     ffi::{CStr, c_void},
@@ -16,15 +15,17 @@ use crate::llvm::{sys, value_name};
 pub const LOWER_16BIT_TEXREAD: &str = "air::Lower16BitTexReadPass";
 /// The barrier pass's name in the pipeline's text, as LLVM printed the C++ class.
 pub const SIMDGROUP_IMPLICIT_MEMBARRIER: &str = "air::SimdgroupImplicitMemBarrierPass";
+/// The small-alloca promotion pass's name in the pipeline's text.
+pub const PROMOTE_SMALL_ALLOCA: &str = "air::PromoteSmallAllocaPass";
 
 /// `MemFlags::Threadgroup`, the barrier's first argument.
 const THREADGROUP_MEM_FLAGS: u64 = 2;
 /// The address space of threadgroup memory.
 const THREADGROUP_ADDRESS_SPACE: u32 = 3;
 
-/// The two passes, as the pipeline's parser is told of them.
+/// The registered airconv function passes, as the pipeline's parser is told of them.
 #[must_use]
-pub fn table() -> [sys::AirFunctionPass; 2] {
+pub fn table() -> [sys::AirFunctionPass; 3] {
     [
         sys::AirFunctionPass {
             name: LOWER_16BIT_TEXREAD.as_ptr().cast(),
@@ -36,6 +37,12 @@ pub fn table() -> [sys::AirFunctionPass; 2] {
             name: SIMDGROUP_IMPLICIT_MEMBARRIER.as_ptr().cast(),
             name_len: SIMDGROUP_IMPLICIT_MEMBARRIER.len(),
             run: run_simdgroup_implicit_membarrier,
+            ctx: ptr::null_mut(),
+        },
+        sys::AirFunctionPass {
+            name: PROMOTE_SMALL_ALLOCA.as_ptr().cast(),
+            name_len: PROMOTE_SMALL_ALLOCA.len(),
+            run: run_promote_small_alloca,
             ctx: ptr::null_mut(),
         },
     ]
@@ -55,6 +62,14 @@ extern "C" fn run_simdgroup_implicit_membarrier(
     analyses: sys::AirFunctionAnalysesRef,
 ) -> sys::Bool {
     simdgroup_implicit_membarrier(function, analyses).into()
+}
+
+extern "C" fn run_promote_small_alloca(
+    _ctx: *mut c_void,
+    function: sys::ValueRef,
+    _analyses: sys::AirFunctionAnalysesRef,
+) -> sys::Bool {
+    promote_small_alloca(function).into()
 }
 
 /// The type of `value`, a live value of the function a pass was handed.
@@ -377,4 +392,488 @@ fn simdgroup_implicit_membarrier(
         unsafe { sys::dispose_builder(builder) };
     }
     !fenced.is_empty()
+}
+
+struct AllocaLoad {
+    inst: sys::ValueRef,
+    const_elem: Option<u32>,
+    dyn_idx: Option<sys::ValueRef>,
+}
+
+struct AllocaStore {
+    inst: sys::ValueRef,
+    const_elem: Option<u32>,
+    dyn_idx: Option<sys::ValueRef>,
+}
+
+struct PromotableAlloca {
+    alloca: sys::ValueRef,
+    elem_ty: sys::TypeRef,
+    elem_bytes: u32,
+    count: u32,
+    loads: Vec<AllocaLoad>,
+    stores: Vec<AllocaStore>,
+    geps: Vec<sys::ValueRef>,
+    lifetime_calls: Vec<sys::ValueRef>,
+}
+
+/// Exact byte size of `ty` for simple scalar and nested-array GEP source types.
+fn type_byte_size(ty: sys::TypeRef) -> Option<u64> {
+    // SAFETY: `ty` is a live type of the function's context.
+    match unsafe { sys::get_type_kind(ty) } {
+        sys::HALF_TYPE_KIND => Some(2),
+        sys::FLOAT_TYPE_KIND => Some(4),
+        // SAFETY: `ty` is an integer type.
+        sys::INTEGER_TYPE_KIND => match unsafe { sys::get_int_type_width(ty) } {
+            8 => Some(1),
+            16 => Some(2),
+            32 => Some(4),
+            _ => None,
+        },
+        sys::ARRAY_TYPE_KIND => {
+            // SAFETY: `ty` is an array type.
+            let len = u64::from(unsafe { sys::get_array_length(ty) });
+            // SAFETY: `ty` is an array type.
+            let sub = type_byte_size(unsafe { sys::get_element_type(ty) })?;
+            len.checked_mul(sub)
+        }
+        _ => None,
+    }
+}
+
+/// Whether `ty` is a scalar integer or float of `elem_bits` bits.
+fn is_compatible_scalar(ty: sys::TypeRef, elem_bits: u32) -> bool {
+    // SAFETY: `ty` is a live type of the function's context.
+    match unsafe { sys::get_type_kind(ty) } {
+        sys::HALF_TYPE_KIND => elem_bits == 16,
+        sys::FLOAT_TYPE_KIND => elem_bits == 32,
+        sys::INTEGER_TYPE_KIND => {
+            // SAFETY: `ty` is an integer type.
+            let width = unsafe { sys::get_int_type_width(ty) };
+            width == elem_bits
+        }
+        _ => false,
+    }
+}
+
+/// Element metadata `(elem_ty, elem_bits, elem_bytes, count)` if `alloca` is a small array.
+fn small_array_alloca_shape(alloca: sys::ValueRef) -> Option<(sys::TypeRef, u32, u32, u32)> {
+    // SAFETY: `alloca` is a live `AllocaInst`.
+    if unsafe { sys::get_pointer_address_space(type_of(alloca)) } != 0 {
+        return None;
+    }
+    let count_op = operand(alloca, 0);
+    // SAFETY: `count_op` is a live operand of `alloca`.
+    if unsafe { sys::is_a_constant_int(count_op) }.is_null()
+        // SAFETY: `count_op` is a `ConstantInt`.
+        || unsafe { sys::const_int_get_z_ext_value(count_op) } != 1
+    {
+        return None;
+    }
+    // SAFETY: `alloca` is a live `AllocaInst`.
+    let allocated_ty = unsafe { sys::get_allocated_type(alloca) };
+    // SAFETY: `allocated_ty` is a live type.
+    if unsafe { sys::get_type_kind(allocated_ty) } != sys::ARRAY_TYPE_KIND {
+        return None;
+    }
+    // SAFETY: `allocated_ty` is an array type.
+    let count = unsafe { sys::get_array_length(allocated_ty) };
+    if !(2..=8).contains(&count) {
+        return None;
+    }
+    // SAFETY: `allocated_ty` is an array type.
+    let elem_ty = unsafe { sys::get_element_type(allocated_ty) };
+    // SAFETY: `elem_ty` is a live type.
+    let (elem_bits, elem_bytes) = match unsafe { sys::get_type_kind(elem_ty) } {
+        sys::HALF_TYPE_KIND => (16, 2),
+        sys::FLOAT_TYPE_KIND => (32, 4),
+        // SAFETY: `elem_ty` is an integer type.
+        sys::INTEGER_TYPE_KIND => match unsafe { sys::get_int_type_width(elem_ty) } {
+            16 => (16, 2),
+            32 => (32, 4),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    Some((elem_ty, elem_bits, elem_bytes, count))
+}
+
+/// Advances `(base_off, base_dyn)` across `gep`'s index operands, or `None` if unsupported.
+fn gep_step(
+    gep: sys::ValueRef,
+    base_off: u64,
+    base_dyn: Option<sys::ValueRef>,
+    elem_bytes: u64,
+) -> Option<(u64, Option<sys::ValueRef>)> {
+    // SAFETY: `gep` is a live `GetElementPtrInst`.
+    let num_ops = u32::try_from(unsafe { sys::get_num_operands(gep) }).ok()?;
+    if num_ops < 2 {
+        return None;
+    }
+    // SAFETY: `gep` is a live `GetElementPtrInst`.
+    let mut cur_ty = unsafe { sys::get_gep_source_element_type(gep) };
+    let mut const_delta: i128 = 0;
+    let mut dyn_idx: Option<sys::ValueRef> = None;
+    for op_idx in 1..num_ops {
+        if op_idx > 1 {
+            // SAFETY: `cur_ty` is a live type.
+            if unsafe { sys::get_type_kind(cur_ty) } != sys::ARRAY_TYPE_KIND {
+                return None;
+            }
+            // SAFETY: `cur_ty` is an array type.
+            cur_ty = unsafe { sys::get_element_type(cur_ty) };
+        }
+        let stride = type_byte_size(cur_ty)?;
+        let idx_val = operand(gep, op_idx);
+        // SAFETY: `idx_val` is a live value.
+        if unsafe { sys::is_a_constant_int(idx_val) }.is_null() {
+            if base_dyn.is_some() || dyn_idx.is_some() || base_off != 0 || const_delta != 0 {
+                return None;
+            }
+            // SAFETY: `idx_val` is a live value.
+            if unsafe { sys::get_type_kind(type_of(idx_val)) } != sys::INTEGER_TYPE_KIND {
+                return None;
+            }
+            if stride != elem_bytes {
+                return None;
+            }
+            dyn_idx = Some(idx_val);
+        } else {
+            // SAFETY: `idx_val` is a `ConstantInt`.
+            let s = i128::from(unsafe { sys::const_int_get_s_ext_value(idx_val) });
+            if dyn_idx.is_some() {
+                if s != 0 {
+                    return None;
+                }
+            } else {
+                const_delta = const_delta.checked_add(s.checked_mul(i128::from(stride))?)?;
+            }
+        }
+    }
+    if let Some(d) = dyn_idx {
+        return Some((0, Some(d)));
+    }
+    if base_dyn.is_some() {
+        if const_delta != 0 {
+            return None;
+        }
+        return Some((0, base_dyn));
+    }
+    let total = i128::from(base_off).checked_add(const_delta)?;
+    u64::try_from(total).ok().map(|off| (off, None))
+}
+
+/// Validates a leaf access location into `(const_elem, dyn_idx)`.
+fn leaf_location(
+    base_off: u64,
+    dyn_idx: Option<sys::ValueRef>,
+    elem_bytes: u64,
+    count: u32,
+) -> Option<(Option<u32>, Option<sys::ValueRef>)> {
+    if dyn_idx.is_some() {
+        return Some((None, dyn_idx));
+    }
+    if !base_off.is_multiple_of(elem_bytes) {
+        return None;
+    }
+    let elem = u32::try_from(base_off / elem_bytes).ok()?;
+    if elem >= count {
+        return None;
+    }
+    Some((Some(elem), None))
+}
+
+/// Analyzes `alloca` and collects all transitive GEP, load, store, and lifetime uses.
+fn analyze_promotable_alloca(alloca: sys::ValueRef) -> Option<PromotableAlloca> {
+    let (elem_ty, elem_bits, elem_bytes, count) = small_array_alloca_shape(alloca)?;
+    let mut loads = Vec::new();
+    let mut stores = Vec::new();
+    let mut geps = Vec::new();
+    let mut lifetime_calls = Vec::new();
+    let mut worklist = vec![(alloca, 0_u64, None)];
+
+    while let Some((ptr, base_off, dyn_idx)) = worklist.pop() {
+        for user in users(ptr) {
+            // SAFETY: `user` is a live instruction.
+            if !unsafe { sys::is_a_get_element_ptr_inst(user) }.is_null() {
+                if operand(user, 0) != ptr {
+                    return None;
+                }
+                let (next_off, next_dyn) =
+                    gep_step(user, base_off, dyn_idx, u64::from(elem_bytes))?;
+                geps.push(user);
+                worklist.push((user, next_off, next_dyn));
+                continue;
+            }
+            // SAFETY: `user` is a live instruction.
+            if !unsafe { sys::is_a_load_inst(user) }.is_null() {
+                // SAFETY: `user` is a `LoadInst`.
+                if unsafe { sys::get_volatile(user) } != 0
+                    // SAFETY: `user` is a `LoadInst`.
+                    || unsafe { sys::get_ordering(user) } != sys::ATOMIC_ORDERING_NOT_ATOMIC
+                {
+                    return None;
+                }
+                if !is_compatible_scalar(type_of(user), elem_bits) {
+                    return None;
+                }
+                let (const_elem, dyn_idx) =
+                    leaf_location(base_off, dyn_idx, u64::from(elem_bytes), count)?;
+                loads.push(AllocaLoad {
+                    inst: user,
+                    const_elem,
+                    dyn_idx,
+                });
+                continue;
+            }
+            // SAFETY: `user` is a live instruction.
+            if !unsafe { sys::is_a_store_inst(user) }.is_null() {
+                if operand(user, 1) != ptr || operand(user, 0) == ptr {
+                    return None;
+                }
+                // SAFETY: `user` is a `StoreInst`.
+                if unsafe { sys::get_volatile(user) } != 0
+                    // SAFETY: `user` is a `StoreInst`.
+                    || unsafe { sys::get_ordering(user) } != sys::ATOMIC_ORDERING_NOT_ATOMIC
+                {
+                    return None;
+                }
+                if !is_compatible_scalar(type_of(operand(user, 0)), elem_bits) {
+                    return None;
+                }
+                let (const_elem, dyn_idx) =
+                    leaf_location(base_off, dyn_idx, u64::from(elem_bytes), count)?;
+                stores.push(AllocaStore {
+                    inst: user,
+                    const_elem,
+                    dyn_idx,
+                });
+                continue;
+            }
+            // SAFETY: `user` is a live instruction.
+            if !unsafe { sys::is_a_call_inst(user) }.is_null() {
+                // SAFETY: `user` is a `CallInst`.
+                let callee = unsafe { sys::get_called_value(user) };
+                // SAFETY: `callee` is null or a live value.
+                if callee.is_null() || unsafe { sys::is_a_function(callee) }.is_null() {
+                    return None;
+                }
+                let name = value_name(callee);
+                if name.starts_with(b"llvm.lifetime.start")
+                    || name.starts_with(b"llvm.lifetime.end")
+                {
+                    lifetime_calls.push(user);
+                    continue;
+                }
+            }
+            return None;
+        }
+    }
+
+    let has_dyn =
+        loads.iter().any(|l| l.dyn_idx.is_some()) || stores.iter().any(|s| s.dyn_idx.is_some());
+    if !has_dyn {
+        return None;
+    }
+
+    Some(PromotableAlloca {
+        alloca,
+        elem_ty,
+        elem_bytes,
+        count,
+        loads,
+        stores,
+        geps,
+        lifetime_calls,
+    })
+}
+
+/// Rewrites one promotable small array `alloca` into `count` scalar allocas and select trees.
+fn rewrite_promoted_alloca(
+    builder: sys::BuilderRef,
+    entry_bb: sys::BasicBlockRef,
+    mut info: PromotableAlloca,
+) {
+    // SAFETY: `entry_bb` holds at least `info.alloca`.
+    let first_inst = unsafe { sys::get_first_instruction(entry_bb) };
+    // SAFETY: `builder` is live and `first_inst` is in `entry_bb`.
+    unsafe { sys::position_builder_before(builder, first_inst) };
+
+    let n = info.count as usize;
+    let mut slots = Vec::with_capacity(n);
+    for _ in 0..n {
+        // SAFETY: `builder` is positioned in `entry_bb` and `elem_ty` is a valid scalar type.
+        let slot = unsafe { sys::build_alloca(builder, info.elem_ty, c"".as_ptr()) };
+        // SAFETY: `slot` is an `AllocaInst` and `elem_bytes` is 2 or 4.
+        unsafe { sys::set_alignment(slot, info.elem_bytes) };
+        slots.push(slot);
+    }
+
+    for i in 0..info.loads.len() {
+        let Some(entry) = info.loads.get(i) else {
+            break;
+        };
+        let (load, const_elem, dyn_idx) = (entry.inst, entry.const_elem, entry.dyn_idx);
+        // SAFETY: `builder` is live and `load` is a live instruction in a block.
+        unsafe { sys::position_builder_before(builder, load) };
+        let mut val = if let Some(k) = const_elem {
+            let Some(&slot) = slots.get(k as usize) else {
+                continue;
+            };
+            // SAFETY: `slot` is an `AllocaInst` of type `elem_ty`.
+            let ld = unsafe { sys::build_load2(builder, info.elem_ty, slot, c"".as_ptr()) };
+            // SAFETY: `ld` is a `LoadInst`.
+            unsafe { sys::set_alignment(ld, info.elem_bytes) };
+            ld
+        } else if let Some(idx) = dyn_idx {
+            let idx_ty = type_of(idx);
+            let Some(&first_slot) = slots.first() else {
+                continue;
+            };
+            // SAFETY: `first_slot` is an `AllocaInst` of type `elem_ty`.
+            let mut acc =
+                unsafe { sys::build_load2(builder, info.elem_ty, first_slot, c"".as_ptr()) };
+            // SAFETY: `acc` is a `LoadInst`.
+            unsafe { sys::set_alignment(acc, info.elem_bytes) };
+            for (k, &slot) in slots.iter().enumerate().skip(1) {
+                let k_val = const_int(idx_ty, k as u64);
+                // SAFETY: `idx` and `k_val` have integer type `idx_ty`.
+                let cmp =
+                    unsafe { sys::build_i_cmp(builder, sys::INT_EQ, idx, k_val, c"".as_ptr()) };
+                // SAFETY: `slot` is an `AllocaInst` of type `elem_ty`.
+                let loaded = unsafe { sys::build_load2(builder, info.elem_ty, slot, c"".as_ptr()) };
+                // SAFETY: `loaded` is a `LoadInst`.
+                unsafe { sys::set_alignment(loaded, info.elem_bytes) };
+                // SAFETY: `cmp` is `i1` and `loaded`/`acc` have type `elem_ty`.
+                acc = unsafe { sys::build_select(builder, cmp, loaded, acc, c"".as_ptr()) };
+            }
+            acc
+        } else {
+            continue;
+        };
+        let load_ty = type_of(load);
+        if load_ty != info.elem_ty {
+            // SAFETY: `val` and `load_ty` are scalar types of equal bit width.
+            val = unsafe { sys::build_bit_cast(builder, val, load_ty, c"".as_ptr()) };
+        }
+        // SAFETY: `load` and `val` have the same type `load_ty`.
+        unsafe { sys::replace_all_uses_with(load, val) };
+        if let Some(later_loads) = info.loads.get_mut(i + 1..) {
+            for later in later_loads {
+                if later.dyn_idx == Some(load) {
+                    later.dyn_idx = Some(val);
+                }
+            }
+        }
+        for store in &mut info.stores {
+            if store.dyn_idx == Some(load) {
+                store.dyn_idx = Some(val);
+            }
+        }
+    }
+
+    for store in &info.stores {
+        // SAFETY: `builder` is live and `store.inst` is a live instruction in a block.
+        unsafe { sys::position_builder_before(builder, store.inst) };
+        let mut val = operand(store.inst, 0);
+        if type_of(val) != info.elem_ty {
+            // SAFETY: `val` and `info.elem_ty` are scalar types of equal bit width.
+            val = unsafe { sys::build_bit_cast(builder, val, info.elem_ty, c"".as_ptr()) };
+        }
+        if let Some(k) = store.const_elem {
+            let Some(&slot) = slots.get(k as usize) else {
+                continue;
+            };
+            // SAFETY: `val` has type `elem_ty` and `slot` points to `elem_ty`.
+            let st = unsafe { sys::build_store(builder, val, slot) };
+            // SAFETY: `st` is a `StoreInst`.
+            unsafe { sys::set_alignment(st, info.elem_bytes) };
+        } else if let Some(idx) = store.dyn_idx {
+            let idx_ty = type_of(idx);
+            for (k, &slot) in slots.iter().enumerate() {
+                // SAFETY: `slot` is an `AllocaInst` of type `elem_ty`.
+                let old = unsafe { sys::build_load2(builder, info.elem_ty, slot, c"".as_ptr()) };
+                // SAFETY: `old` is a `LoadInst`.
+                unsafe { sys::set_alignment(old, info.elem_bytes) };
+                let k_val = const_int(idx_ty, k as u64);
+                // SAFETY: `idx` and `k_val` have integer type `idx_ty`.
+                let cmp =
+                    unsafe { sys::build_i_cmp(builder, sys::INT_EQ, idx, k_val, c"".as_ptr()) };
+                // SAFETY: `cmp` is `i1` and `val`/`old` have type `elem_ty`.
+                let sel = unsafe { sys::build_select(builder, cmp, val, old, c"".as_ptr()) };
+                // SAFETY: `sel` has type `elem_ty` and `slot` points to `elem_ty`.
+                let st = unsafe { sys::build_store(builder, sel, slot) };
+                // SAFETY: `st` is a `StoreInst`.
+                unsafe { sys::set_alignment(st, info.elem_bytes) };
+            }
+        }
+    }
+
+    for call in info.lifetime_calls {
+        // SAFETY: `call` is an unused `void` lifetime intrinsic in the function.
+        unsafe { sys::instruction_erase_from_parent(call) };
+    }
+    for load in info.loads {
+        // SAFETY: `load.inst`'s uses were replaced above.
+        if unsafe { sys::get_first_use(load.inst) }.is_null() {
+            // SAFETY: `load.inst` is unused.
+            unsafe { sys::instruction_erase_from_parent(load.inst) };
+        }
+    }
+    for store in info.stores {
+        // SAFETY: `store.inst` is a `void` `StoreInst` with no uses.
+        unsafe { sys::instruction_erase_from_parent(store.inst) };
+    }
+    for gep in info.geps.into_iter().rev() {
+        // SAFETY: `gep` is an instruction of the function.
+        if unsafe { sys::get_first_use(gep) }.is_null() {
+            // SAFETY: `gep` has no remaining uses.
+            unsafe { sys::instruction_erase_from_parent(gep) };
+        }
+    }
+    // SAFETY: `info.alloca` is an instruction of the function.
+    if unsafe { sys::get_first_use(info.alloca) }.is_null() {
+        // SAFETY: `info.alloca` has no remaining uses.
+        unsafe { sys::instruction_erase_from_parent(info.alloca) };
+    }
+}
+
+/// `PromoteSmallAllocaPass`: splits dynamically-indexed small array allocas into scalar slots.
+///
+/// Later `SROA` can then promote the scalar slots to SSA registers and selects without stack
+/// spills.
+fn promote_small_alloca(function: sys::ValueRef) -> bool {
+    // SAFETY: `function` is a live function.
+    let entry_bb = unsafe { sys::get_entry_basic_block(function) };
+    if entry_bb.is_null() {
+        return false;
+    }
+    let mut allocas = Vec::new();
+    // SAFETY: `entry_bb` is a live basic block of `function`.
+    let mut inst = unsafe { sys::get_first_instruction(entry_bb) };
+    while !inst.is_null() {
+        // SAFETY: `inst` is a live instruction of `entry_bb`.
+        if !unsafe { sys::is_a_alloca_inst(inst) }.is_null() {
+            allocas.push(inst);
+        }
+        // SAFETY: `inst` is a live instruction of `entry_bb`.
+        inst = unsafe { sys::get_next_instruction(inst) };
+    }
+    if allocas.is_empty() {
+        return false;
+    }
+    // SAFETY: the type of a live function.
+    let cx = unsafe { sys::get_type_context(type_of(function)) };
+    // SAFETY: `cx` is a live context; `builder` is freed before return.
+    let builder = unsafe { sys::create_builder_in_context(cx) };
+    let mut changed = false;
+    for alloca in allocas {
+        if let Some(info) = analyze_promotable_alloca(alloca) {
+            rewrite_promoted_alloca(builder, entry_bb, info);
+            changed = true;
+        }
+    }
+    // SAFETY: `builder` was created above and is disposed once.
+    unsafe { sys::dispose_builder(builder) };
+    changed
 }

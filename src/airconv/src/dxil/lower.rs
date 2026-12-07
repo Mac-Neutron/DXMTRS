@@ -10,7 +10,9 @@
 //! to right). Where the C++ dereferenced a null (an IO map value the stage lacks, an empty
 //! emit), the lowering answers an `invalid operation` error instead (P15).
 
-use rustc_hash::FxHashSet;
+use core::cell::RefCell;
+
+use rustc_hash::{FxHashMap, FxHashSet};
 
 use super::{
     initialize::DxilShader,
@@ -21,13 +23,31 @@ use crate::{
     abi::SM50_SHADER_METAL_320,
     air::builder::{AirBuilder, IntUnOp, MemFlags, Signedness, ThreadScope},
     api::Error,
-    dxbc::converter::{Converter, invalid, req},
+    dxbc::converter::{BufferDescriptor, Converter, TextureDescriptor, invalid, req},
     dxil::types::{component_type, semantic_kind, shader_kind},
     llvm::{Block, Builder, Context, FastMath, Ty, TyCx, TyKind, Val, builder::FastMathGuard, sys},
 };
 
 /// The function's attribute index (`~0U`).
 const FN: sys::AttributeIndex = sys::ATTRIBUTE_FUNCTION_INDEX;
+
+/// Per-basic-block descriptor cache key: `(block, resource_class, range_id, const_index)`.
+type DescriptorKey = (sys::BasicBlockRef, u32, u32, u64);
+/// Per-basic-block buffer descriptor cache.
+type BufferDescCache<'cx> = RefCell<FxHashMap<DescriptorKey, Option<BufferDescriptor<'cx>>>>;
+/// Per-basic-block texture descriptor cache.
+type TextureDescCache<'cx> = RefCell<FxHashMap<DescriptorKey, Option<TextureDescriptor<'cx>>>>;
+
+/// Per-basic-block caches for DXIL resource lowering.
+#[derive(Default)]
+pub struct LowerCaches<'cx> {
+    pub buffer_cache: BufferDescCache<'cx>,
+    pub texture_cache: TextureDescCache<'cx>,
+    pub meta_low_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef), Val<'cx>>>,
+    pub meta_high_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef), Val<'cx>>>,
+    pub raw_base_ptrs:
+        RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
+}
 
 /// The lowering of one DXIL body's calls (`Lowering`).
 ///
@@ -40,6 +60,7 @@ pub struct Lowering<'a, 'cx> {
     pub vertex_outputs: Option<&'a EntryInfo>,
     pub uav_fences: Option<FxHashSet<sys::ValueRef>>,
     pub position_slice: Option<FxHashSet<sys::ValueRef>>,
+    pub caches: LowerCaches<'cx>,
 }
 
 impl<'a, 'cx> Lowering<'a, 'cx> {

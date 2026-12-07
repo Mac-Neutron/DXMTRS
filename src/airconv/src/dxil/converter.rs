@@ -848,6 +848,7 @@ fn lower_body<'cx>(
         vertex_outputs,
         uav_fences,
         position_slice,
+        caches: super::lower::LowerCaches::default(),
     };
     for &call in &calls {
         // SAFETY: each call once; `calls` is not read after this loop.

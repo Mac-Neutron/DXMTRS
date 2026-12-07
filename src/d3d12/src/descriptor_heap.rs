@@ -1057,8 +1057,7 @@ pub unsafe fn create_descriptor_heap(
             if let Some(ref mtl) = dev.mtl {
                 let buf_len = u64::from(heap_desc.num_descriptors) * 32;
                 let buf = Arc::new(Buffer::new(buf_len.max(32), mtl));
-                let flags =
-                    BufferAllocationFlags::GPU_READONLY | BufferAllocationFlags::CPU_WRITE_COMBINED;
+                let flags = BufferAllocationFlags::GPU_READONLY;
                 let alloc = buf.allocate(flags);
                 let mapped = alloc.mapped_memory(0);
                 if mapped.is_null() {

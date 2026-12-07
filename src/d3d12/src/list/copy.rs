@@ -392,7 +392,8 @@ pub unsafe fn copy_buffer_region(
 
 /// Checks whether a full-surface copy to a flip-discard backbuffer can be deferred.
 ///
-/// Requires a `GPU_PRIVATE` 2D single-mip/slice source and an empty active `BlitEncoderData`.
+/// Requires a committed (`placed_heap.is_null()`) `GPU_PRIVATE` 2D single-mip/slice source and
+/// an empty active `BlitEncoderData`.
 fn can_defer_present_copy(
     alloc: &Allocator,
     (dst, src): (&Resource, &Resource),
@@ -403,6 +404,7 @@ fn can_defer_present_copy(
     let queue_pool_id = dst.swapchain_flip_discard_queue?;
     if !(src.swapchain_flip_discard_queue.is_none()
         && dst.placed_heap.is_null()
+        && src.placed_heap.is_null()
         && src_private
         && dst.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && src.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D

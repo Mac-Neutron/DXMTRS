@@ -254,25 +254,61 @@ impl<'cx> Lowering<'_, 'cx> {
     /// The buffer view of a handle (`Buffer`), `None` when unbound.
     fn buffer(&self, view: &Handle<'_, 'cx>) -> Result<Option<BufferDescriptor<'cx>>, Error> {
         let conv = self.conv;
-        if view.cls == resource_class::UAV {
-            conv.binding
-                .uav_buffer(conv.air, conv.function, view.range, view.index)
-        } else {
-            conv.binding
-                .srv_buffer(conv.air, conv.function, view.range, view.index)
+        let query = || {
+            if view.cls == resource_class::UAV {
+                conv.binding
+                    .uav_buffer(conv.air, conv.function, view.range, view.index)
+            } else {
+                conv.binding
+                    .srv_buffer(conv.air, conv.function, view.range, view.index)
+            }
+        };
+        if crate::module::wave3_opt_enabled()
+            && let Some(idx) = view.index.const_u64()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), view.cls, view.range, idx);
+            if let Some(cached) = self.caches.buffer_cache.borrow().get(&key) {
+                return Ok(cached.as_ref().map(clone_buffer_descriptor));
+            }
+            let desc = query()?;
+            self.caches
+                .buffer_cache
+                .borrow_mut()
+                .insert(key, desc.as_ref().map(clone_buffer_descriptor));
+            return Ok(desc);
         }
+        query()
     }
 
     /// The texture view of a handle (`Texture`), `None` when unbound.
     fn texture(&self, view: &Handle<'_, 'cx>) -> Result<Option<TextureDescriptor<'cx>>, Error> {
         let conv = self.conv;
-        if view.cls == resource_class::UAV {
-            conv.binding
-                .uav_texture(conv.air, conv.function, view.range, view.index)
-        } else {
-            conv.binding
-                .srv_texture(conv.air, conv.function, view.range, view.index)
+        let query = || {
+            if view.cls == resource_class::UAV {
+                conv.binding
+                    .uav_texture(conv.air, conv.function, view.range, view.index)
+            } else {
+                conv.binding
+                    .srv_texture(conv.air, conv.function, view.range, view.index)
+            }
+        };
+        if crate::module::wave3_opt_enabled()
+            && let Some(idx) = view.index.const_u64()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), view.cls, view.range, idx);
+            if let Some(cached) = self.caches.texture_cache.borrow().get(&key) {
+                return Ok(cached.as_ref().map(clone_texture_descriptor));
+            }
+            let desc = query()?;
+            self.caches
+                .texture_cache
+                .borrow_mut()
+                .insert(key, desc.as_ref().map(clone_texture_descriptor));
+            return Ok(desc);
         }
+        query()
     }
 
     /// A pointer to `count` consecutive `ty` at `byte_offset`, null unless all are in bounds.
@@ -289,6 +325,58 @@ impl<'cx> Lowering<'_, 'cx> {
         let b = self.b();
         let tcx = self.tcx();
         let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(0);
+        let size = count.wrapping_mul(primitive_bits(tcx, ty) / 8);
+        if crate::module::wave3_opt_enabled()
+            && !bounds::off()
+            && !bounds::per_component()
+            && let Some(cur_bb) = b.insert_block()
+        {
+            let i8_ty = tcx.int(8);
+            let i64_ty = tcx.int(64);
+            let get_or_build_base = |base_val: Val<'cx>| -> Val<'cx> {
+                let key = (cur_bb.raw(), buffer.pointer.raw(), base_val.raw());
+                if let Some(&cached) = self.caches.raw_base_ptrs.borrow().get(&key) {
+                    return cached;
+                }
+                let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
+                let off64 = b.zext(base_val, i64_ty);
+                let base_ptr_i8 = b.gep(i8_ty, bytes, &[off64]);
+                self.caches
+                    .raw_base_ptrs
+                    .borrow_mut()
+                    .insert(key, base_ptr_i8);
+                base_ptr_i8
+            };
+            if let Some((base_val, c_off)) = split_add_nuw_const(self.cx(), byte_offset)
+                && let Some(end_size) = c_off.checked_add(size)
+            {
+                let base_ptr_i8 = get_or_build_base(base_val);
+                let off_ptr = b.gep(
+                    i8_ty,
+                    base_ptr_i8,
+                    &[self.cx().const_int(i64_ty, u64::from(c_off), false)],
+                );
+                let ptr = b.bitcast(off_ptr, tcx.ptr(ty, space));
+                let Some(metadata) = buffer.metadata else {
+                    return ptr;
+                };
+                if metadata.const_u64() == Some(0xffff_ffff) {
+                    return ptr;
+                }
+                let in_bounds = self.in_bounds(metadata, base_val, end_size);
+                return b.select(in_bounds, ptr, self.cx().null(ptr.ty()));
+            }
+            let base_ptr_i8 = get_or_build_base(byte_offset);
+            let ptr = b.bitcast(base_ptr_i8, tcx.ptr(ty, space));
+            let Some(metadata) = buffer.metadata else {
+                return ptr;
+            };
+            if metadata.const_u64() == Some(0xffff_ffff) {
+                return ptr;
+            }
+            let in_bounds = self.in_bounds(metadata, byte_offset, size);
+            return b.select(in_bounds, ptr, self.cx().null(ptr.ty()));
+        }
         let bytes = b.bitcast(buffer.pointer, tcx.ptr(tcx.int(8), space));
         let offset64 = b.zext(byte_offset, tcx.int(64));
         let ptr = b.bitcast(b.gep(tcx.int(8), bytes, &[offset64]), tcx.ptr(ty, space));
@@ -300,7 +388,6 @@ impl<'cx> Lowering<'_, 'cx> {
         {
             return ptr;
         }
-        let size = count.wrapping_mul(primitive_bits(tcx, ty) / 8);
         let in_bounds = self.in_bounds(metadata, byte_offset, size);
         b.select(in_bounds, ptr, self.cx().null(ptr.ty()))
     }
@@ -1570,6 +1657,17 @@ impl<'cx> Lowering<'_, 'cx> {
     ///
     /// `DecodeRawBufferByteLength`, `DecodeTextureBufferOffset`.
     fn decode_low(&self, metadata: Val<'cx>) -> Val<'cx> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), metadata.raw());
+            if let Some(&cached) = self.caches.meta_low_cache.borrow().get(&key) {
+                return cached;
+            }
+            let val = self.b().trunc(metadata, self.tcx().int(32));
+            self.caches.meta_low_cache.borrow_mut().insert(key, val);
+            return val;
+        }
         self.b().trunc(metadata, self.tcx().int(32))
     }
 
@@ -1577,6 +1675,19 @@ impl<'cx> Lowering<'_, 'cx> {
     ///
     /// `DecodeTextureBufferElement`, `DecodeTextureArrayLength`.
     fn decode_high(&self, metadata: Val<'cx>) -> Val<'cx> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), metadata.raw());
+            if let Some(&cached) = self.caches.meta_high_cache.borrow().get(&key) {
+                return cached;
+            }
+            let b = self.b();
+            let thirty_two = self.cx().const_int(metadata.ty(), 32, false);
+            let val = b.trunc(b.lshr(metadata, thirty_two), self.tcx().int(32));
+            self.caches.meta_high_cache.borrow_mut().insert(key, val);
+            return val;
+        }
         let b = self.b();
         let thirty_two = self.cx().const_int(metadata.ty(), 32, false);
         b.trunc(b.lshr(metadata, thirty_two), self.tcx().int(32))
@@ -2052,6 +2163,69 @@ fn const_i32_val(v: sys::ValueRef) -> Option<u32> {
     // SAFETY: `v` is verified to be a `ConstantInt`.
     let z = unsafe { sys::const_int_get_z_ext_value(v) };
     u32::try_from(z).ok()
+}
+
+const fn clone_buffer_descriptor<'cx>(d: &BufferDescriptor<'cx>) -> BufferDescriptor<'cx> {
+    BufferDescriptor {
+        pointer: d.pointer,
+        metadata: d.metadata,
+        structure_stride: d.structure_stride,
+        global_coherent: d.global_coherent,
+    }
+}
+
+const fn clone_texture_descriptor<'cx>(d: &TextureDescriptor<'cx>) -> TextureDescriptor<'cx> {
+    TextureDescriptor {
+        handle: d.handle,
+        metadata: d.metadata,
+        global_coherent: d.global_coherent,
+        kind: d.kind,
+        kind_logical: d.kind_logical,
+        memory_access: d.memory_access,
+        sample_type: match d.sample_type {
+            SampleType::Float => SampleType::Float,
+            SampleType::Int => SampleType::Int,
+            SampleType::Uint => SampleType::Uint,
+        },
+        buffer_address: d.buffer_address,
+    }
+}
+
+/// Splits an `add nuw i32 %base, C` instruction with `0 < C <= 65536` and dynamic `%base`.
+fn split_add_nuw_const<'cx>(
+    cx: &'cx crate::llvm::Context,
+    val: Val<'cx>,
+) -> Option<(Val<'cx>, u32)> {
+    // SAFETY: `val` is a live value of `cx`.
+    if unsafe { sys::is_a_instruction(val.raw()) }.is_null() {
+        return None;
+    }
+    // SAFETY: `val` is a live instruction.
+    if unsafe { sys::get_instruction_opcode(val.raw()) } != sys::ADD
+        // SAFETY: `val` is an `ADD` instruction.
+        || unsafe { sys::get_nuw(val.raw()) } == 0
+        // SAFETY: `val` is a live instruction.
+        || unsafe { sys::get_num_operands(val.raw()) } != 2
+    {
+        return None;
+    }
+    // SAFETY: `val` has 2 operands.
+    let lhs_raw = unsafe { sys::get_operand(val.raw(), 0) };
+    // SAFETY: `val` has 2 operands.
+    let rhs_raw = unsafe { sys::get_operand(val.raw(), 1) };
+    // SAFETY: `lhs_raw` is a live value.
+    if !unsafe { sys::is_a_constant_int(lhs_raw) }.is_null() {
+        return None;
+    }
+    let c_off = const_i32_val(rhs_raw)?;
+    if c_off == 0 || c_off > 65536 {
+        return None;
+    }
+    let base_val = super::lower::lift(cx, lhs_raw).ok()?;
+    if cx.tcx().int_bits(base_val.ty()) != Some(32) {
+        return None;
+    }
+    Some((base_val, c_off))
 }
 
 #[cfg(test)]

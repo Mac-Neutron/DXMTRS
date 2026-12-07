@@ -406,61 +406,8 @@ impl OrderState {
                 );
                 self.active_uav_war = war_tmp;
             }
-            BarrierEventKind::Aliasing {
-                before_key,
-                after_key,
-                after_uav,
-            } => {
-                if !self.stage_precise || after_key.is_null() {
-                    self.pending_full_join = true;
-                } else {
-                    self.collect_frontier_war(
-                        after_key,
-                        &[
-                            EncoderClass::Render,
-                            EncoderClass::RenderUav,
-                            EncoderClass::Compute,
-                            EncoderClass::Blit,
-                        ],
-                        after_uav,
-                    );
-                    let mut extra = Vec::new();
-                    for k in [before_key, after_key] {
-                        if k.is_null() {
-                            continue;
-                        }
-                        if let Some(w) = self
-                            .last_writer
-                            .get(&k)
-                            .copied()
-                            .and_then(|f| self.resolve_live(f))
-                        {
-                            push_unique_ref(&mut extra, w);
-                        }
-                        if let Some(brs) = self.last_blit_reader.get(&k) {
-                            for &f in brs {
-                                if let Some(live) = self.resolve_live(f) {
-                                    push_unique_ref(&mut extra, live);
-                                }
-                            }
-                        }
-                        if let Some(rrs) = self.last_render_reader.get(&k) {
-                            for &f in rrs {
-                                if let Some(live) = self.resolve_live(f) {
-                                    push_unique_ref(&mut extra, live);
-                                }
-                            }
-                        }
-                    }
-                    for f in extra {
-                        self.push_war(after_key, f, after_uav);
-                    }
-                    if prune_raw {
-                        self.active_raw.remove(&after_key);
-                        self.active_raw_frag.remove(&after_key);
-                        self.active_raw_tex.remove(&after_key);
-                    }
-                }
+            BarrierEventKind::Aliasing { .. } => {
+                self.pending_full_join = true;
             }
             BarrierEventKind::Transition {
                 key,
@@ -502,7 +449,10 @@ impl OrderState {
                             | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE
                             | D3D12_RESOURCE_STATE_DEPTH_READ
                             | D3D12_RESOURCE_STATE_COPY_SOURCE
-                            | D3D12_RESOURCE_STATE_RESOLVE_SOURCE))
+                            | D3D12_RESOURCE_STATE_RESOLVE_SOURCE
+                            | D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
+                            | D3D12_RESOURCE_STATE_INDEX_BUFFER
+                            | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
                         == 0;
                 let to_pure_render_attach_write =
                     to_write && after != 0 && (after & !RENDER_ATTACHMENT_WRITE_STATES) == 0;

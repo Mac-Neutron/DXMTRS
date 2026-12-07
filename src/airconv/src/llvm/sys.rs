@@ -258,6 +258,7 @@ pub const REAL_UNO: RealPredicate = 8;
 pub const REAL_UNE: RealPredicate = 14;
 
 // `LLVMAtomicOrdering`
+pub const ATOMIC_ORDERING_NOT_ATOMIC: AtomicOrdering = 0;
 pub const ATOMIC_ORDERING_MONOTONIC: AtomicOrdering = 2;
 
 // `LLVMAtomicRMWBinOp`
@@ -712,6 +713,8 @@ unsafe extern "C" {
     pub fn dispose_value_metadata_entries(entries: *mut ValueMetadataEntry);
     #[link_name = "LLVMGetInstructionParent"]
     pub fn get_instruction_parent(inst: ValueRef) -> BasicBlockRef;
+    #[link_name = "LLVMGetInstructionOpcode"]
+    pub fn get_instruction_opcode(inst: ValueRef) -> Opcode;
     #[link_name = "LLVMGetNextInstruction"]
     pub fn get_next_instruction(inst: ValueRef) -> ValueRef;
     #[link_name = "LLVMInstructionEraseFromParent"]
@@ -732,6 +735,8 @@ unsafe extern "C" {
     pub fn set_successor(term: ValueRef, i: c_uint, block: BasicBlockRef);
     #[link_name = "LLVMIsInBounds"]
     pub fn is_in_bounds(gep: ValueRef) -> Bool;
+    #[link_name = "LLVMGetAllocatedType"]
+    pub fn get_allocated_type(alloca: ValueRef) -> TypeRef;
     #[link_name = "LLVMGetGEPSourceElementType"]
     pub fn get_gep_source_element_type(gep: ValueRef) -> TypeRef;
     #[link_name = "LLVMCountIncoming"]
@@ -751,10 +756,16 @@ unsafe extern "C" {
     pub fn get_num_indices(inst: ValueRef) -> c_uint;
     #[link_name = "LLVMGetIndices"]
     pub fn get_indices(inst: ValueRef) -> *const c_uint;
+    #[link_name = "LLVMGetVolatile"]
+    pub fn get_volatile(memory_access_inst: ValueRef) -> Bool;
     #[link_name = "LLVMSetVolatile"]
     pub fn set_volatile(memory_access_inst: ValueRef, is_volatile: Bool);
+    #[link_name = "LLVMGetOrdering"]
+    pub fn get_ordering(memory_access_inst: ValueRef) -> AtomicOrdering;
     #[link_name = "LLVMSetOrdering"]
     pub fn set_ordering(memory_access_inst: ValueRef, ordering: AtomicOrdering);
+    #[link_name = "LLVMGetNUW"]
+    pub fn get_nuw(arith_inst: ValueRef) -> Bool;
     // Fast-math flags. `get_fast_math_flags` is undefined on a value `can_value_use_fast_math_flags`
     // answers 0 for.
     #[link_name = "LLVMCanValueUseFastMathFlags"]

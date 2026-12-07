@@ -964,11 +964,32 @@ fn pull_vertex_input<'cx>(
         );
         (b.extract_value(entry, 0), b.extract_value(entry, 1))
     };
-    let byte_offset = b.add(
-        b.mul(stride, index),
-        air.get_int(element.aligned_byte_offset),
-    );
-    let vec4 = pull_vec4_from_addr(air, element.format, base_addr, byte_offset)?;
+    let vec4 = if crate::module::wave3_opt_enabled() {
+        let stream_ptr = if let Some(&(_, _, ptr)) = res
+            .vertex_stream_ptrs
+            .iter()
+            .find(|&&(slot, idx, _)| slot == entry_index && idx == index.raw())
+        {
+            ptr
+        } else {
+            let stride_mul = b.mul(stride, index);
+            let off64 = b.zext(stride_mul, tcx.int(64));
+            let stream_ptr = b.gep(t.byte, base_addr, &[off64]);
+            res.vertex_stream_ptrs
+                .push((entry_index, index.raw(), stream_ptr));
+            stream_ptr
+        };
+        let elem_off = b
+            .cx()
+            .const_int(tcx.int(64), u64::from(element.aligned_byte_offset), false);
+        pull_vec4_from_addr(air, element.format, stream_ptr, elem_off)?
+    } else {
+        let byte_offset = b.add(
+            b.mul(stride, index),
+            air.get_int(element.aligned_byte_offset),
+        );
+        pull_vec4_from_addr(air, element.format, base_addr, byte_offset)?
+    };
     let file = if vec4.ty() == t.float4 {
         res.input.ptr_float4
     } else {
@@ -1111,6 +1132,11 @@ fn load_from_device_buffer<'cx>(
 ) -> Val<'cx> {
     let b = air.builder();
     let tcx = b.cx().tcx();
+    let offset = if crate::module::wave3_opt_enabled() && tcx.kind(offset.ty()) == TyKind::Int(32) {
+        b.zext(offset, tcx.int(64))
+    } else {
+        offset
+    };
     let bytes = b.gep(air.types().byte, base_addr, &[offset]);
     let typed = b.bitcast(bytes, tcx.ptr(ty, DEVICE));
     b.aligned_load(ty, b.const_gep1_32(ty, typed, element), align)

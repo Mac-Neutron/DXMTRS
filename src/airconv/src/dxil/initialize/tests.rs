@@ -364,3 +364,393 @@ fn hull_metadata_validation_rejects_invalid_values() {
         assert_eq!(err.text(), expected_err);
     }
 }
+
+fn initialize_synthetic_dxil(
+    stage: &[u8],
+    build: impl FnOnce(&Context, &Module<'_>) -> sys::MetadataRef,
+) -> DxilShader {
+    use airconv_ir::{dxil_part::DxilPart, metallib};
+
+    use crate::{llvm::sys, writer};
+
+    let cx = Context::new();
+    let m = Module::new(&cx, c"synth_dxil");
+    let i32_ty = cx.tcx().int(32);
+    let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+    let add_md = |name: &core::ffi::CStr, node: sys::MetadataRef| {
+        // SAFETY: `m`'s context is live and `node` belongs to it.
+        let val = unsafe { sys::metadata_as_value(cx.raw(), node) };
+        // SAFETY: `m` is live, `name` is NUL-terminated, `val` wraps a metadata node.
+        unsafe { sys::add_named_metadata_operand(m.raw(), name.as_ptr(), val) };
+    };
+
+    let point = build(&cx, &m);
+    add_md(
+        c"dx.shaderModel",
+        cx.md_node(&[cx.md_string(stage), int_md(6), int_md(0)]),
+    );
+    add_md(c"dx.entryPoints", point);
+    let ml =
+        writer::write(&m, &[]).unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+    let (bc, _) = metallib::parse(&ml).unwrap();
+    initialize(&DxilPart { bitcode: &bc }, 0)
+        .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())))
+}
+
+#[test]
+fn vs_buffer_ops_leave_vs_reads_texture_bit_zero() {
+    use core::ptr;
+
+    use crate::llvm::Builder;
+
+    let shader = initialize_synthetic_dxil(b"vs", |cx, m| {
+        let tcx = cx.tcx();
+        let (i1_ty, i8_ty, i32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32));
+        let handle_ty = tcx.ptr(i8_ty, 0);
+        let resret_i32 = tcx.literal_struct(&[i32_ty, i32_ty, i32_ty, i32_ty, i32_ty], false);
+        let dims_ret = tcx.literal_struct(&[i32_ty, i32_ty, i32_ty, i32_ty], false);
+
+        let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+        let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+        let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+        let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+        let bool_md = |v: bool| cx.const_int(i1_ty, u64::from(v), false).as_metadata();
+
+        let main_fn = m
+            .add_function(b"vsmain", tcx.function(tcx.void(), &[], false))
+            .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+        let bb = main_fn.append_block(cx, c"entry").unwrap();
+        let b = Builder::new(cx);
+        b.position_at_end(bb);
+
+        let decl = |name: &[u8], ret, params: &[_]| {
+            m.get_or_insert_function(name, tcx.function(ret, params, false), &[])
+                .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())))
+        };
+        let create_handle = decl(
+            b"dx.op.createHandle",
+            handle_ty,
+            &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty],
+        );
+        let raw_load = decl(
+            b"dx.op.rawBufferLoad.i32",
+            resret_i32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+        );
+        let buf_load = decl(
+            b"dx.op.bufferLoad.i32",
+            resret_i32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty],
+        );
+        let get_dims = decl(
+            b"dx.op.getDimensions",
+            dims_ret,
+            &[i32_ty, handle_ty, i32_ty],
+        );
+        let check_mapped = decl(
+            b"dx.op.checkAccessFullyMapped.i32",
+            i1_ty,
+            &[i32_ty, i32_ty],
+        );
+        let atomic_op = decl(
+            b"dx.op.atomicBinOp.i32",
+            i32_ty,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty],
+        );
+
+        let raw_srv = b.call(
+            create_handle,
+            &[
+                c32(op::CREATE_HANDLE),
+                c8(u8::try_from(resource_class::SRV).unwrap()),
+                c32(0),
+                c32(0),
+                c1(false),
+            ],
+        );
+        let typed_srv = b.call(
+            create_handle,
+            &[
+                c32(op::CREATE_HANDLE),
+                c8(u8::try_from(resource_class::SRV).unwrap()),
+                c32(1),
+                c32(1),
+                c1(false),
+            ],
+        );
+        let raw_uav = b.call(
+            create_handle,
+            &[
+                c32(op::CREATE_HANDLE),
+                c8(u8::try_from(resource_class::UAV).unwrap()),
+                c32(0),
+                c32(0),
+                c1(false),
+            ],
+        );
+
+        let r0 = b.call(
+            raw_load,
+            &[
+                c32(op::RAW_BUFFER_LOAD),
+                raw_srv,
+                c32(0),
+                cx.undef(i32_ty),
+                c8(0xf),
+                c32(4),
+            ],
+        );
+        let status = b.extract_value(r0, 4);
+        let _ = b.call(check_mapped, &[c32(op::CHECK_ACCESS_FULLY_MAPPED), status]);
+        let _ = b.call(
+            buf_load,
+            &[c32(op::BUFFER_LOAD), typed_srv, c32(0), cx.undef(i32_ty)],
+        );
+        let _ = b.call(
+            get_dims,
+            &[c32(op::GET_DIMENSIONS), typed_srv, cx.undef(i32_ty)],
+        );
+        let _ = b.call(
+            atomic_op,
+            &[
+                c32(op::ATOMIC_BIN_OP),
+                raw_uav,
+                c32(0),
+                c32(0),
+                cx.undef(i32_ty),
+                cx.undef(i32_ty),
+                c32(1),
+            ],
+        );
+        b.ret_void();
+
+        let raw_srv_md = cx.md_node(&[
+            int_md(0),
+            ptr::null_mut(),
+            cx.md_string(b"raw_srv"),
+            int_md(0),
+            int_md(0),
+            int_md(1),
+            int_md(u64::from(resource_kind::RAW_BUFFER)),
+            int_md(0),
+            ptr::null_mut(),
+        ]);
+        let typed_extra = cx.md_node(&[int_md(0), int_md(u64::from(component_type::I32))]);
+        let typed_srv_md = cx.md_node(&[
+            int_md(1),
+            ptr::null_mut(),
+            cx.md_string(b"typed_srv"),
+            int_md(0),
+            int_md(1),
+            int_md(1),
+            int_md(u64::from(resource_kind::TYPED_BUFFER)),
+            int_md(0),
+            typed_extra,
+        ]);
+        let raw_uav_md = cx.md_node(&[
+            int_md(0),
+            ptr::null_mut(),
+            cx.md_string(b"raw_uav"),
+            int_md(0),
+            int_md(0),
+            int_md(1),
+            int_md(u64::from(resource_kind::RAW_BUFFER)),
+            bool_md(false),
+            bool_md(false),
+            bool_md(false),
+            ptr::null_mut(),
+        ]);
+        let res = cx.md_node(&[
+            cx.md_node(&[raw_srv_md, typed_srv_md]),
+            cx.md_node(&[raw_uav_md]),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ]);
+        cx.md_node(&[
+            main_fn.val().as_metadata(),
+            cx.md_string(b"vsmain"),
+            ptr::null_mut(),
+            res,
+            ptr::null_mut(),
+        ])
+    });
+
+    assert_eq!(shader.vs_reads_texture_bit, 0);
+    assert_eq!(shader.reflection().writes_uav & 2, 0);
+}
+
+#[test]
+fn pre_raster_texture_ops_set_vs_reads_texture_bit() {
+    use core::ptr;
+
+    use crate::llvm::Builder;
+
+    enum TexOp {
+        SampleLevel,
+        TextureLoad,
+        GetDimensions,
+    }
+
+    for (stage, op_kind) in [
+        (&b"vs"[..], TexOp::SampleLevel),
+        (b"vs", TexOp::TextureLoad),
+        (b"vs", TexOp::GetDimensions),
+        (b"ds", TexOp::TextureLoad),
+    ] {
+        let shader = initialize_synthetic_dxil(stage, |cx, m| {
+            let tcx = cx.tcx();
+            let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+            let handle_ty = tcx.ptr(i8_ty, 0);
+            let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+            let dims_ret = tcx.literal_struct(&[i32_ty, i32_ty, i32_ty, i32_ty], false);
+
+            let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+            let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+            let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+            let f0 = cx.const_real(f32_ty, 0.0);
+            let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+
+            let main_fn = m
+                .add_function(b"main", tcx.function(tcx.void(), &[], false))
+                .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+            let bb = main_fn.append_block(cx, c"entry").unwrap();
+            let b = Builder::new(cx);
+            b.position_at_end(bb);
+
+            let decl = |name: &[u8], ret, params: &[_]| {
+                m.get_or_insert_function(name, tcx.function(ret, params, false), &[])
+                    .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())))
+            };
+            let create_handle = decl(
+                b"dx.op.createHandle",
+                handle_ty,
+                &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty],
+            );
+            let tex = b.call(
+                create_handle,
+                &[
+                    c32(op::CREATE_HANDLE),
+                    c8(u8::try_from(resource_class::SRV).unwrap()),
+                    c32(0),
+                    c32(0),
+                    c1(false),
+                ],
+            );
+            match op_kind {
+                TexOp::SampleLevel => {
+                    let samp = b.call(
+                        create_handle,
+                        &[
+                            c32(op::CREATE_HANDLE),
+                            c8(u8::try_from(resource_class::SAMPLER).unwrap()),
+                            c32(0),
+                            c32(0),
+                            c1(false),
+                        ],
+                    );
+                    let sample_level = decl(
+                        b"dx.op.sampleLevel.f32",
+                        resret_f32,
+                        &[
+                            i32_ty, handle_ty, handle_ty, f32_ty, f32_ty, f32_ty, f32_ty, i32_ty,
+                            i32_ty, i32_ty, f32_ty,
+                        ],
+                    );
+                    let _ = b.call(
+                        sample_level,
+                        &[
+                            c32(op::SAMPLE_LEVEL),
+                            tex,
+                            samp,
+                            f0,
+                            f0,
+                            cx.undef(f32_ty),
+                            cx.undef(f32_ty),
+                            c32(0),
+                            c32(0),
+                            c32(0),
+                            f0,
+                        ],
+                    );
+                }
+                TexOp::TextureLoad => {
+                    let tex_load = decl(
+                        b"dx.op.textureLoad.f32",
+                        resret_f32,
+                        &[
+                            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+                            i32_ty,
+                        ],
+                    );
+                    let _ = b.call(
+                        tex_load,
+                        &[
+                            c32(op::TEXTURE_LOAD),
+                            tex,
+                            c32(0),
+                            c32(0),
+                            c32(0),
+                            cx.undef(i32_ty),
+                            c32(0),
+                            c32(0),
+                            cx.undef(i32_ty),
+                        ],
+                    );
+                }
+                TexOp::GetDimensions => {
+                    let get_dims = decl(
+                        b"dx.op.getDimensions",
+                        dims_ret,
+                        &[i32_ty, handle_ty, i32_ty],
+                    );
+                    let _ = b.call(get_dims, &[c32(op::GET_DIMENSIONS), tex, c32(0)]);
+                }
+            }
+            b.ret_void();
+
+            let tex_extra = cx.md_node(&[int_md(0), int_md(u64::from(component_type::F32))]);
+            let tex_md = cx.md_node(&[
+                int_md(0),
+                ptr::null_mut(),
+                cx.md_string(b"tex"),
+                int_md(0),
+                int_md(0),
+                int_md(1),
+                int_md(u64::from(resource_kind::TEXTURE_2D)),
+                int_md(0),
+                tex_extra,
+            ]);
+            let samp_md = cx.md_node(&[
+                int_md(0),
+                ptr::null_mut(),
+                cx.md_string(b"samp"),
+                int_md(0),
+                int_md(0),
+                int_md(1),
+                int_md(0),
+                ptr::null_mut(),
+            ]);
+            let res = cx.md_node(&[
+                cx.md_node(&[tex_md]),
+                ptr::null_mut(),
+                ptr::null_mut(),
+                cx.md_node(&[samp_md]),
+            ]);
+            let props = if stage == b"ds" {
+                cx.md_node(&[int_md(7), cx.md_node(&[int_md(1), int_md(3)])])
+            } else {
+                ptr::null_mut()
+            };
+            cx.md_node(&[
+                main_fn.val().as_metadata(),
+                cx.md_string(b"main"),
+                ptr::null_mut(),
+                res,
+                props,
+            ])
+        });
+
+        assert_eq!(shader.vs_reads_texture_bit, 2);
+        assert_eq!(shader.reflection().writes_uav & 2, 2);
+    }
+}

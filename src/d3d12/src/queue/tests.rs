@@ -8620,19 +8620,14 @@ fn stage_precise_fallbacks_to_before_stage() {
 }
 
 #[test]
-fn stage_precise_aliasing_waits_at_fragment_for_render_write_and_start_for_blit_compute() {
-    use crate::{
-        abi::barrier::{
-            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-        },
-        encoder::{BarrierEvent, BarrierEventKind},
-    };
+fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
+    use crate::encoder::{BarrierEvent, BarrierEventKind};
 
     let mut order = OrderState::new(false);
     seed_order_handles(&mut order);
     assert!(order.stage_precise);
 
-    // 1. Aliasing followed by non-UAV Render pass writing `after_key` waits at FRAGMENT, not VERTEX.
+    // 1. Specific `before_key`/`after_key` Aliasing sets `pending_full_join` and fences Render at VERTEX.
     let _ = order.order(None, true, false);
     let before_render = core::ptr::without_provenance::<c_void>(0x2010_0001);
     let after_render = core::ptr::without_provenance::<c_void>(0x2010_0002);
@@ -8650,139 +8645,165 @@ fn stage_precise_aliasing_waits_at_fragment_for_render_write_and_start_for_blit_
             after_uav: false,
         },
     });
-    assert!(!order.pending_full_join);
+    assert!(order.pending_full_join);
 
     let mut e1 = make_render_encoder(2, false);
     e1.base.writes[0] = after_render;
     e1.base.write_count = 1;
     let f1 = order.order_precise(&e1.base, &[], false, false, false);
+    assert!(!order.pending_full_join);
     let stages1 = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
     assert!(
         stages1.contains(&(
             WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
             order.fence_handles[usize::from(f0)],
-            WMT_RENDER_STAGE_FRAGMENT
+            WMT_RENDER_STAGE_VERTEX
         )),
-        "Aliasing -> non-UAV Render write on after_key must wait at FRAGMENT; stages={stages1:?}"
+        "Aliasing -> Render must wait on prior writer at VERTEX; stages={stages1:?}"
     );
     assert!(
         !stages1.iter().any(|&(t, fh, st)| {
             t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE
                 && fh == order.fence_handles[usize::from(f0)]
-                && st == WMT_RENDER_STAGE_VERTEX
+                && st == WMT_RENDER_STAGE_FRAGMENT
         }),
-        "Aliasing -> non-UAV Render write on after_key must NOT wait at VERTEX; stages={stages1:?}"
+        "Aliasing -> Render must NOT defer wait to FRAGMENT; stages={stages1:?}"
     );
 
-    // 2. Aliasing followed by Blit reading or writing `after_key` waits at encoder start.
+    // 2. Wildcard `before_key: ptr::null()` Aliasing sets `pending_full_join` and fences Render at VERTEX.
     let _ = order.order(None, true, false);
-    let before_read = core::ptr::without_provenance::<c_void>(0x2010_0003);
-    let after_read = core::ptr::without_provenance::<c_void>(0x2010_0004);
-    let mut e2 = make_render_encoder(3, false);
+    let before_wild = core::ptr::without_provenance::<c_void>(0x2010_0003);
+    let after_wild = core::ptr::without_provenance::<c_void>(0x2010_0004);
+    let mut e_w0 = make_render_encoder(3, false);
+    e_w0.base.writes[0] = before_wild;
+    e_w0.base.write_count = 1;
+    let f_w0 = order.order_precise(&e_w0.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Aliasing {
+            before_key: ptr::null(),
+            after_key: after_wild,
+            after_uav: false,
+        },
+    });
+    assert!(order.pending_full_join);
+    let mut e_w1 = make_render_encoder(4, false);
+    e_w1.base.writes[0] = after_wild;
+    e_w1.base.write_count = 1;
+    let f_w1 = order.order_precise(&e_w1.base, &[], false, false, false);
+    let stages_w1 = capture_render_fence_stages(&mut order, f_w1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages_w1.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_w0)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "Wildcard Aliasing -> Render must wait on prior writer at VERTEX; stages={stages_w1:?}"
+    );
+
+    // 3. Aliasing (specific and wildcard) followed by Blit fences against prior writers.
+    let _ = order.order(None, true, false);
+    let before_read = core::ptr::without_provenance::<c_void>(0x2010_0005);
+    let after_read = core::ptr::without_provenance::<c_void>(0x2010_0006);
+    let mut e2 = make_render_encoder(5, false);
     e2.base.writes[0] = before_read;
     e2.base.write_count = 1;
     let f2 = order.order_precise(&e2.base, &[], false, false, false);
     order.advance_barriers(&BarrierEvent {
-        barrier_id: 2,
+        barrier_id: 3,
         kind: BarrierEventKind::Aliasing {
             before_key: before_read,
             after_key: after_read,
             after_uav: false,
         },
     });
-    let mut b_read = make_blit_encoder(4);
+    assert!(order.pending_full_join);
+    let mut b_read = make_blit_encoder(6);
     b_read.reads[0] = after_read;
     b_read.read_count = 1;
     let _f_br = order.order_precise(&b_read.base, &[], false, false, false);
     assert!(
         order.waits.contains(&f2),
-        "Blit reading after_key after Aliasing must wait on f2 at start; waits={:?}",
+        "Blit reading after_key after Aliasing must wait on f2; waits={:?}",
         order.waits
     );
 
     let _ = order.order(None, true, false);
-    let before_blit = core::ptr::without_provenance::<c_void>(0x2010_0005);
-    let after_blit = core::ptr::without_provenance::<c_void>(0x2010_0006);
-    let mut e3 = make_render_encoder(5, false);
+    let before_blit = core::ptr::without_provenance::<c_void>(0x2010_0007);
+    let after_blit = core::ptr::without_provenance::<c_void>(0x2010_0008);
+    let mut e3 = make_render_encoder(7, false);
     e3.base.writes[0] = before_blit;
     e3.base.write_count = 1;
     let f3 = order.order_precise(&e3.base, &[], false, false, false);
     order.advance_barriers(&BarrierEvent {
-        barrier_id: 3,
+        barrier_id: 4,
         kind: BarrierEventKind::Aliasing {
-            before_key: before_blit,
+            before_key: ptr::null(),
             after_key: after_blit,
             after_uav: false,
         },
     });
-    let mut b_write = make_blit_encoder(6);
+    assert!(order.pending_full_join);
+    let mut b_write = make_blit_encoder(8);
     b_write.base.writes[0] = after_blit;
     b_write.base.write_count = 1;
     let _f_bw = order.order_precise(&b_write.base, &[], false, false, false);
     assert!(
         order.waits.contains(&f3),
-        "Blit writing after_key after Aliasing must wait on f3 at start; waits={:?}",
+        "Blit writing after_key after wildcard Aliasing must wait on f3; waits={:?}",
         order.waits
     );
 
-    // 3. Aliasing (`after_uav: true`, and `after_uav: false` + COMMON->SRV) followed by Compute waits at encoder start.
+    // 4. Aliasing (specific `after_uav: true` and wildcard `before_key: ptr::null()`) followed by Compute fences against prior writers.
     let _ = order.order(None, true, false);
-    let before_uav = core::ptr::without_provenance::<c_void>(0x2010_0007);
-    let after_uav = core::ptr::without_provenance::<c_void>(0x2010_0008);
-    let mut e4 = make_render_encoder(7, false);
+    let before_uav = core::ptr::without_provenance::<c_void>(0x2010_0009);
+    let after_uav = core::ptr::without_provenance::<c_void>(0x2010_000A);
+    let mut e4 = make_render_encoder(9, false);
     e4.base.writes[0] = before_uav;
     e4.base.write_count = 1;
     let f4 = order.order_precise(&e4.base, &[], false, false, false);
     order.advance_barriers(&BarrierEvent {
-        barrier_id: 4,
+        barrier_id: 5,
         kind: BarrierEventKind::Aliasing {
             before_key: before_uav,
             after_key: after_uav,
             after_uav: true,
         },
     });
-    let mut c4 = EncoderData::new(EncoderType::Compute, 8);
-    c4.position = 8;
+    assert!(order.pending_full_join);
+    let mut c4 = EncoderData::new(EncoderType::Compute, 10);
+    c4.position = 10;
     c4.writes_unknown = false;
     let _f_c4 = order.order_precise(&c4, &[], false, false, false);
     assert!(
         order.waits.contains(&f4),
-        "Compute after Aliasing(after_uav=true) must wait on f4 at start; waits={:?}",
+        "Compute after Aliasing(after_uav=true) must wait on f4; waits={:?}",
         order.waits
     );
 
     let _ = order.order(None, true, false);
-    let before_compute = core::ptr::without_provenance::<c_void>(0x2010_0009);
-    let after_compute = core::ptr::without_provenance::<c_void>(0x2010_000A);
-    let mut e5 = make_render_encoder(9, false);
+    let before_compute = core::ptr::without_provenance::<c_void>(0x2010_000B);
+    let after_compute = core::ptr::without_provenance::<c_void>(0x2010_000C);
+    let mut e5 = make_render_encoder(11, false);
     e5.base.writes[0] = before_compute;
     e5.base.write_count = 1;
     let f5 = order.order_precise(&e5.base, &[], false, false, false);
     order.advance_barriers(&BarrierEvent {
-        barrier_id: 5,
+        barrier_id: 6,
         kind: BarrierEventKind::Aliasing {
-            before_key: before_compute,
+            before_key: ptr::null(),
             after_key: after_compute,
             after_uav: false,
         },
     });
-    order.advance_barriers(&BarrierEvent {
-        barrier_id: 6,
-        kind: BarrierEventKind::Transition {
-            key: after_compute,
-            before: D3D12_RESOURCE_STATE_COMMON,
-            after: D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
-            all_subresources: true,
-            is_texture: true,
-        },
-    });
-    let mut c5 = EncoderData::new(EncoderType::Compute, 10);
-    c5.position = 10;
+    assert!(order.pending_full_join);
+    let mut c5 = EncoderData::new(EncoderType::Compute, 12);
+    c5.position = 12;
     c5.writes_unknown = false;
     let _f_c5 = order.order_precise(&c5, &[], false, false, false);
     assert!(
         order.waits.contains(&f5),
-        "Compute after Aliasing + COMMON->NPSR must wait on f5 at start; waits={:?}",
+        "Compute after wildcard Aliasing must wait on f5; waits={:?}",
         order.waits
     );
 }
@@ -8791,7 +8812,7 @@ fn stage_precise_aliasing_waits_at_fragment_for_render_write_and_start_for_blit_
 fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
     use crate::{
         abi::barrier::{
-            D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_GENERIC_READ, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
         },
         encoder::{BarrierEvent, BarrierEventKind},
@@ -8804,6 +8825,8 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
     let _ = order.order(None, true, false);
     let key_tex = core::ptr::without_provenance::<c_void>(0x2020_0001);
     let key_buf = core::ptr::without_provenance::<c_void>(0x2020_0002);
+    let key_tex_gen = core::ptr::without_provenance::<c_void>(0x2020_0003);
+    let key_buf_gen = core::ptr::without_provenance::<c_void>(0x2020_0004);
 
     // 1. Texture (`is_texture: true`) RT -> PIXEL_SRV | NON_PIXEL_SRV routes to `active_raw_tex`:
     //    `vs_reads_texture == false` waits at FRAGMENT, `vs_reads_texture == true` waits at VERTEX.
@@ -8883,5 +8906,84 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
             WMT_RENDER_STAGE_VERTEX
         )),
         "is_texture=false with vs_reads_texture=false must wait at VERTEX (0); stages={stages4:?}"
+    );
+
+    // 3. Texture (`is_texture: true`) RT -> GENERIC_READ routes to `active_raw_tex`:
+    //    `vs_reads_texture == false` waits at FRAGMENT, `vs_reads_texture == true` waits at VERTEX.
+    let _ = order.order(None, true, false);
+    let mut e5 = make_render_encoder(6, false);
+    e5.base.writes[0] = key_tex_gen;
+    e5.base.write_count = 1;
+    let f5 = order.order_precise(&e5.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 3,
+        kind: BarrierEventKind::Transition {
+            key: key_tex_gen,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_GENERIC_READ,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(order.active_raw_tex.contains_key(&key_tex_gen));
+    assert!(!order.active_raw.contains_key(&key_tex_gen));
+
+    let e6 = make_render_encoder(7, false);
+    let f6 = order.order_precise(&e6.base, &[], false, false, false);
+    let stages6 = capture_render_fence_stages(&mut order, f6, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages6.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f5)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "is_texture=true GENERIC_READ with vs_reads_texture=false must wait at FRAGMENT; stages={stages6:?}"
+    );
+
+    let mut e7 = make_render_encoder(8, false);
+    e7.vs_reads_texture = true;
+    let f7 = order.order_precise(&e7.base, &[], false, false, false);
+    assert!(order.wait_stages.contains(&0));
+    let stages7 = capture_render_fence_stages(&mut order, f7, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages7.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f5)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "is_texture=true GENERIC_READ with vs_reads_texture=true must wait at VERTEX (0); stages={stages7:?}"
+    );
+
+    // 4. Buffer (`is_texture: false`) RT -> GENERIC_READ routes to `active_raw`:
+    //    waits at VERTEX even when `vs_reads_texture == false`.
+    let _ = order.order(None, true, false);
+    let mut e8 = make_render_encoder(9, false);
+    e8.base.writes[0] = key_buf_gen;
+    e8.base.write_count = 1;
+    let f8 = order.order_precise(&e8.base, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 4,
+        kind: BarrierEventKind::Transition {
+            key: key_buf_gen,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_GENERIC_READ,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+    assert!(order.active_raw.contains_key(&key_buf_gen));
+    assert!(!order.active_raw_tex.contains_key(&key_buf_gen));
+
+    let e9 = make_render_encoder(10, false);
+    let f9 = order.order_precise(&e9.base, &[], false, false, false);
+    assert!(order.wait_stages.contains(&0));
+    let stages9 = capture_render_fence_stages(&mut order, f9, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages9.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f8)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "is_texture=false GENERIC_READ with vs_reads_texture=false must wait at VERTEX (0); stages={stages9:?}"
     );
 }

@@ -877,3 +877,71 @@ exit:
     assert!(!printed.contains("llvm.unused.hint"), "{printed}");
     let _written = ok(crate::writer::write(&m, &[]));
 }
+
+#[test]
+fn pipeline_wave3_promotes_small_alloca_with_byte_gep_loop_and_dynamic_store() {
+    assert!(wave3_opt_enabled());
+    let printed_pipe = printed_pipeline(PIPELINE_WAVE3);
+    assert!(
+        printed_pipe.contains("air::PromoteSmallAllocaPass"),
+        "{printed_pipe}"
+    );
+
+    let ir = c"
+define float @loop_byte_gep_5_floats(float %a0, float %a1, float %a2, float %a3, float %a4, i64 %n) {
+entry:
+  %a = alloca [5 x float], align 4
+  store float %a0, ptr %a, align 4
+  %p1 = getelementptr [5 x float], ptr %a, i64 0, i64 1
+  store float %a1, ptr %p1, align 4
+  %p2 = getelementptr [5 x float], ptr %a, i64 0, i64 2
+  store float %a2, ptr %p2, align 4
+  %p3 = getelementptr [5 x float], ptr %a, i64 0, i64 3
+  store float %a3, ptr %p3, align 4
+  %p4 = getelementptr [5 x float], ptr %a, i64 0, i64 4
+  store float %a4, ptr %p4, align 4
+  %has = icmp ugt i64 %n, 0
+  br i1 %has, label %loop, label %exit
+
+loop:
+  %idx = phi i64 [ 0, %entry ], [ %next, %loop ]
+  %acc = phi float [ 0.0, %entry ], [ %sum, %loop ]
+  %elem_ptr = getelementptr [4 x i8], ptr %a, i64 %idx
+  %val = load float, ptr %elem_ptr, align 4
+  %sum = fadd float %acc, %val
+  %next = add nuw i64 %idx, 1
+  %cond = icmp ult i64 %next, %n
+  br i1 %cond, label %loop, label %exit
+
+exit:
+  %res = phi float [ 0.0, %entry ], [ %sum, %loop ]
+  ret float %res
+}
+
+define i32 @dyn_store_and_load_4_i32(i32 %a0, i32 %a1, i32 %a2, i32 %a3, i32 %v, i64 %wi, i64 %ri) {
+entry:
+  %arr = alloca [4 x i32], align 4
+  store i32 %a0, ptr %arr, align 4
+  %p1 = getelementptr [4 x i32], ptr %arr, i64 0, i64 1
+  store i32 %a1, ptr %p1, align 4
+  %p2 = getelementptr [4 x i32], ptr %arr, i64 0, i64 2
+  store i32 %a2, ptr %p2, align 4
+  %p3 = getelementptr [4 x i32], ptr %arr, i64 0, i64 3
+  store i32 %a3, ptr %p3, align 4
+  %wp = getelementptr [4 x i32], ptr %arr, i64 0, i64 %wi
+  store i32 %v, ptr %wp, align 4
+  %rp = getelementptr [4 x i32], ptr %arr, i64 0, i64 %ri
+  %out = load i32, ptr %rp, align 4
+  ret i32 %out
+}
+";
+    let cx = Context::new();
+    let m = parse_ir(&cx, ir);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+    let printed = String::from_utf8(m.print()).unwrap();
+    assert!(
+        !printed.contains("alloca"),
+        "expected PromoteSmallAllocaPass + SROA to eliminate all allocas:\n{printed}"
+    );
+}

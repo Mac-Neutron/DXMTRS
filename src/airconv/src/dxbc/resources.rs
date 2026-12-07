@@ -115,6 +115,8 @@ pub struct Resources<'cx> {
     pub vertex_buffer_table: Option<Val<'cx>>,
     /// Per-slot cached `(base_addr, stride)` pairs loaded from `vertex_buffer_table`.
     pub vertex_buffer_entries: [Option<(Val<'cx>, Val<'cx>)>; 32],
+    /// Cached `(entry_index, index, stream_ptr)` base pointers for vertex pulling.
+    pub vertex_stream_ptrs: Vec<(u32, sys::ValueRef, Val<'cx>)>,
 
     // The geometry pipeline's mesh.
     pub mesh: Option<Val<'cx>>,

@@ -277,6 +277,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             vertex_outputs: None,
             uav_fences: None,
             position_slice: None,
+            caches: LowerCaches::default(),
         };
 
         for call in [
@@ -510,6 +511,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
 
     for call in [load0, eval0, eval1, eval2_sample, eval2_snapped] {
@@ -732,6 +734,7 @@ fn eval_ops_reject_invalid_inputs() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
 
     let cases: &[(Val<'_>, &[u8])] = &[
@@ -949,6 +952,7 @@ fn hull_and_domain_opcodes_lower() {
         vertex_outputs: Some(&vs_upstream),
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     for call in [
         c_in,
@@ -1010,6 +1014,7 @@ fn hull_and_domain_opcodes_lower() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     let c_dom_v = b.call(domain_loc, &[c32(op::DOMAIN_LOCATION), c8(1)]);
     let c_dom_bad = b.call(domain_loc, &[c32(op::DOMAIN_LOCATION), c8(3)]);
@@ -1169,6 +1174,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         vertex_outputs: Some(&upstream),
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     // SAFETY: live calls in `function`, lowered once.
     ok(unsafe { lower.lower(load_clip0) });
@@ -1278,6 +1284,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         vertex_outputs: None,
         uav_fences: None,
         position_slice: None,
+        caches: LowerCaches::default(),
     };
     // SAFETY: `eq_call` is live in `function` and is not reused after `lower`.
     ok(unsafe { lowering.lower(eq_call) });
@@ -1400,6 +1407,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             vertex_outputs: None,
             uav_fences: None,
             position_slice: None,
+            caches: LowerCaches::default(),
         };
         // SAFETY: `cos_call` is live in `function` and is not reused after `lower`.
         ok(unsafe { lowering.lower(cos_call) });

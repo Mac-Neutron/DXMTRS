@@ -73,7 +73,7 @@ pub struct DxilShader {
     pub capture_hash: u64,
     /// Whether the shader writes a UAV (D3D12's render passes list only attachments as writes).
     pub writes_uav: bool,
-    /// Bit 1 (`2`) when a vertex shader reads or queries a non-buffer texture, `0` otherwise.
+    /// Bit 1 (`2`) when a pre-raster shader reads or queries a non-buffer texture, `0` otherwise.
     pub vs_reads_texture_bit: u32,
 }
 
@@ -201,29 +201,10 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
     ]
     .iter()
     .any(|o| ops.contains(o));
-    let vs_reads_texture_bit = if entry.kind == shader_kind::VERTEX
-        && [
-            op::SAMPLE,
-            op::SAMPLE_BIAS,
-            op::SAMPLE_LEVEL,
-            op::SAMPLE_GRAD,
-            op::SAMPLE_CMP,
-            op::SAMPLE_CMP_LEVEL_ZERO,
-            op::TEXTURE_LOAD,
-            op::TEXTURE_STORE,
-            op::CHECK_ACCESS_FULLY_MAPPED,
-            op::GET_DIMENSIONS,
-            op::TEXTURE_GATHER,
-            op::TEXTURE_GATHER_CMP,
-            op::TEXTURE_2D_MS_GET_SAMPLE_POSITION,
-            op::ATOMIC_BIN_OP,
-            op::ATOMIC_COMPARE_EXCHANGE,
-            op::CALCULATE_LOD,
-            op::SAMPLE_CMP_GRAD,
-            op::SAMPLE_CMP_BIAS,
-        ]
-        .iter()
-        .any(|o| ops.contains(o))
+    let vs_reads_texture_bit = if matches!(
+        entry.kind,
+        shader_kind::VERTEX | shader_kind::HULL | shader_kind::DOMAIN | shader_kind::GEOMETRY
+    ) && pre_raster_reads_texture(&entry, &m)
     {
         2
     } else {
@@ -727,6 +708,51 @@ fn fill_resource_maps(entry: &EntryInfo, m: &Module<'_>, info: &mut ShaderInfo) 
             _ => {}
         }
     }
+}
+
+/// Whether a pre-raster stage accesses or queries a non-buffer texture resource.
+fn pre_raster_reads_texture(entry: &EntryInfo, m: &Module<'_>) -> bool {
+    for call in dx_op_functions(m).into_iter().flat_map(call_users) {
+        if !matches!(
+            op_code(call),
+            op::SAMPLE
+                | op::SAMPLE_BIAS
+                | op::SAMPLE_LEVEL
+                | op::SAMPLE_GRAD
+                | op::SAMPLE_CMP
+                | op::SAMPLE_CMP_LEVEL_ZERO
+                | op::TEXTURE_LOAD
+                | op::TEXTURE_STORE
+                | op::GET_DIMENSIONS
+                | op::TEXTURE_GATHER
+                | op::TEXTURE_GATHER_CMP
+                | op::TEXTURE_2D_MS_GET_SAMPLE_POSITION
+                | op::ATOMIC_BIN_OP
+                | op::ATOMIC_COMPARE_EXCHANGE
+                | op::CALCULATE_LOD
+                | op::SAMPLE_CMP_GRAD
+                | op::SAMPLE_CMP_BIAS
+        ) {
+            continue;
+        }
+        let Ok(handle) = resolve_handle(entry, arg(call, 1)) else {
+            return true;
+        };
+        let Some(res) = entry.resources.get(handle.resource) else {
+            return true;
+        };
+        if !matches!(
+            res.kind,
+            resource_kind::RAW_BUFFER
+                | resource_kind::STRUCTURED_BUFFER
+                | resource_kind::TYPED_BUFFER
+                | resource_kind::CBUFFER
+                | resource_kind::SAMPLER
+        ) {
+            return true;
+        }
+    }
+    false
 }
 
 /// Whether a `dx.op` function returning i64 is called as op 78 or 79.
