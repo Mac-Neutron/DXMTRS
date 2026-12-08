@@ -6,8 +6,8 @@ use dxmt_core::settings::{Flags, settings};
 use winemetal_sys::wire::{
     WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
     WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
-    WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMTRenderPassInfo,
-    WMTRenderPassSampleBufferInfo,
+    WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_USAGE_SHADER_WRITE,
+    WMTRenderPassInfo, WMTRenderPassSampleBufferInfo,
 };
 
 use super::timestamp::DONT_SAMPLE;
@@ -195,10 +195,21 @@ impl MergePlan {
         for c in &self.crossings {
             let sub = lists[c.list_idx].as_submission();
             for &(call, why) in &sub.barrier_opaque {
-                if call > c.after
-                    && call <= c.until
-                    && (why >= BarrierOpacity::ALWAYS || uav_writes)
-                {
+                if call <= c.after || call > c.until {
+                    continue;
+                }
+                if why == BarrierOpacity::Simultaneous {
+                    if uav_writes
+                        || opaque_writes
+                        || simultaneous_call_blocks(sub, call, |k| {
+                            self.deferred_write(k)
+                                || self.writes_key(&base.base, Some(&next.base), k)
+                                || self.binds_attachment(base, Some(next), k)
+                        })
+                    {
+                        return why as i32;
+                    }
+                } else if why >= BarrierOpacity::ALWAYS || uav_writes {
                     return why as i32;
                 }
             }
@@ -324,10 +335,22 @@ impl MergePlan {
         for c in &self.crossings {
             let sub = lists[c.list_idx].as_submission();
             for &(call, why) in &sub.barrier_opaque {
-                if call > c.after
-                    && call <= c.until
-                    && (why >= BarrierOpacity::ALWAYS || uav_writes)
-                {
+                if call <= c.after || call > c.until {
+                    continue;
+                }
+                if why == BarrierOpacity::Simultaneous {
+                    if uav_writes
+                        || simultaneous_call_blocks(sub, call, |k| {
+                            k == src_key
+                                || k == dst_key
+                                || self.deferred_write(k)
+                                || self.writes_key(&base.base, None, k)
+                                || self.binds_attachment(base, None, k)
+                        })
+                    {
+                        return false;
+                    }
+                } else if why >= BarrierOpacity::ALWAYS || uav_writes {
                     return false;
                 }
             }
@@ -652,11 +675,18 @@ impl MergePlan {
                     .clear_folds
                     .iter()
                     .any(|f| f.list == l && ptr::eq(f.target, cursor));
-            let mut ok = (next_ref.pre_tail.is_null()
-                || matches!(self.order_precise, OrderPrecise::Off))
-                && att_ok
-                && vis_ok
-                && clear_fold_ok;
+            let prior_uav_writes = base_ref.uav_writes
+                || self.merged.iter().any(|&p| {
+                    // SAFETY: `self.merged` holds valid encoder pointers from `lists`.
+                    let enc = unsafe { &*p };
+                    enc.kind == EncoderType::Render
+                        // SAFETY: `enc.kind == EncoderType::Render`.
+                        && unsafe { (*p.cast::<RenderEncoderData>()).uav_writes }
+                });
+            let pre_tail_ok = next_ref.pre_tail.is_null()
+                || matches!(self.order_precise, OrderPrecise::Off)
+                || !prior_uav_writes;
+            let mut ok = pre_tail_ok && att_ok && vis_ok && clear_fold_ok;
             for &fold_ptr in &self.folds {
                 // SAFETY: `fold_ptr` is a valid `EncoderData` pointer.
                 let fold_ref = unsafe { &*fold_ptr };
@@ -680,9 +710,7 @@ impl MergePlan {
                     // SAFETY: `cursor` is a valid encoder pointer.
                     unsafe { refuse_merge(cursor, &MergeRefusal::Barrier(why)) };
                 } else {
-                    let refusal = if !next_ref.pre_tail.is_null()
-                        && matches!(self.order_precise, OrderPrecise::On)
-                    {
+                    let refusal = if !pre_tail_ok {
                         MergeRefusal::Resolver
                     } else if !att_ok {
                         MergeRefusal::Attachments
@@ -1084,6 +1112,32 @@ fn fits_sample_bufs(e: &EncoderData, n: &mut usize, bufs: &mut [u64; 4]) -> bool
     true
 }
 
+fn simultaneous_call_blocks(
+    sub: &Submission,
+    call: u32,
+    key_blocks: impl Fn(*const c_void) -> bool,
+) -> bool {
+    let mut saw_event = false;
+    for ev in &sub.barrier_events {
+        if ev.barrier_id != call {
+            continue;
+        }
+        saw_event = true;
+        match ev.kind {
+            BarrierEventKind::Opaque { opacity } if opacity >= BarrierOpacity::ALWAYS => {
+                return true;
+            }
+            BarrierEventKind::SimultaneousTransition { key, .. }
+                if key.is_null() || key_blocks(key) =>
+            {
+                return true;
+            }
+            _ => {}
+        }
+    }
+    !saw_event
+}
+
 fn blit_crossings_ok<S: AsSubmission>(
     crossings: &[Crossing],
     lists: &[S],
@@ -1099,11 +1153,16 @@ fn blit_crossings_ok<S: AsSubmission>(
     };
     for c in crossings {
         let sub = lists[c.list_idx].as_submission();
-        if sub
-            .barrier_opaque
-            .iter()
-            .any(|&(call, why)| call > c.after && call <= c.until && why >= BarrierOpacity::ALWAYS)
-        {
+        if sub.barrier_opaque.iter().any(|&(call, why)| {
+            if call <= c.after || call > c.until {
+                return false;
+            }
+            if why == BarrierOpacity::Simultaneous {
+                simultaneous_call_blocks(sub, call, any_writes)
+            } else {
+                why >= BarrierOpacity::ALWAYS
+            }
+        }) {
             return false;
         }
         if sub.barrier_aliasing.iter().any(|al| {
@@ -1135,11 +1194,16 @@ fn blit_crossings_ok<S: AsSubmission>(
 fn compute_crossings_ok<S: AsSubmission>(crossings: &[Crossing], lists: &[S]) -> bool {
     for c in crossings {
         let sub = lists[c.list_idx].as_submission();
-        if sub
-            .barrier_opaque
-            .iter()
-            .any(|&(call, why)| call > c.after && call <= c.until && why >= BarrierOpacity::ALWAYS)
-        {
+        if sub.barrier_opaque.iter().any(|&(call, why)| {
+            if call <= c.after || call > c.until {
+                return false;
+            }
+            if why == BarrierOpacity::Simultaneous {
+                simultaneous_call_blocks(sub, call, |_| false)
+            } else {
+                why >= BarrierOpacity::ALWAYS
+            }
+        }) {
             return false;
         }
         if sub
@@ -1389,14 +1453,20 @@ fn superset_key_safe<S: AsSubmission>(
     crossings: &[Crossing],
     lists: &[S],
     key: *const c_void,
+    uav_writes: bool,
 ) -> bool {
     for c in crossings {
         let sub = lists[c.list_idx].as_submission();
-        if sub
-            .barrier_opaque
-            .iter()
-            .any(|&(call, _)| call > c.after && call <= c.until)
-        {
+        if sub.barrier_opaque.iter().any(|&(call, why)| {
+            if call <= c.after || call > c.until {
+                return false;
+            }
+            if why == BarrierOpacity::Simultaneous {
+                uav_writes || simultaneous_call_blocks(sub, call, |k| k == key)
+            } else {
+                why > BarrierOpacity::UavState || uav_writes
+            }
+        }) {
             return false;
         }
         if sub
@@ -1523,7 +1593,12 @@ impl MergePlan {
             }
         }
 
-        if (added_color_count > 0 || omitted_color_count > 0) && union_color_count > 2 {
+        let state_color_count = union_color_count - added_color_count;
+        let next_color_count = union_color_count - omitted_color_count;
+        if (added_color_count > 0 || omitted_color_count > 0)
+            && union_color_count > 2
+            && (state_color_count < 3 || next_color_count < 3)
+        {
             return false;
         }
 
@@ -1620,46 +1695,49 @@ impl MergePlan {
         {
             return false;
         }
-        if added_count > 0 {
-            let prior_uav_or_unknown = base.uav_writes
-                || base.base.writes_unknown
-                || self.merged.iter().any(|&p| {
-                    // SAFETY: `p` is a valid encoder header in `lists`.
-                    let enc = unsafe { &*p };
-                    if enc.writes_unknown {
-                        return true;
-                    }
-                    if enc.kind == EncoderType::Render {
-                        // SAFETY: `enc.kind == EncoderType::Render`.
-                        return unsafe { (*p.cast::<RenderEncoderData>()).uav_writes };
-                    }
-                    false
-                })
-                || self.folds.iter().any(|&p| {
-                    // SAFETY: `p` is a valid encoder header in `lists`.
-                    unsafe { (*p).writes_unknown }
-                });
-            if prior_uav_or_unknown {
-                return false;
-            }
-            for &key in &added[..added_count] {
-                if self.writes_key(&base.base, None, key)
-                    || self.deferred_write(key)
-                    || !superset_key_safe(&self.crossings, lists, key)
-                {
+        if added_count > 0 || omitted_count > 0 {
+            let (uav_writes, _) = self.crossing_flags(&base.base, base.uav_writes, next);
+            if added_count > 0 {
+                let prior_uav_or_unknown = base.uav_writes
+                    || base.base.writes_unknown
+                    || self.merged.iter().any(|&p| {
+                        // SAFETY: `p` is a valid encoder header in `lists`.
+                        let enc = unsafe { &*p };
+                        if enc.writes_unknown {
+                            return true;
+                        }
+                        if enc.kind == EncoderType::Render {
+                            // SAFETY: `enc.kind == EncoderType::Render`.
+                            return unsafe { (*p.cast::<RenderEncoderData>()).uav_writes };
+                        }
+                        false
+                    })
+                    || self.folds.iter().any(|&p| {
+                        // SAFETY: `p` is a valid encoder header in `lists`.
+                        unsafe { (*p).writes_unknown }
+                    });
+                if prior_uav_or_unknown {
                     return false;
                 }
+                for &key in &added[..added_count] {
+                    if self.writes_key(&base.base, None, key)
+                        || self.deferred_write(key)
+                        || !superset_key_safe(&self.crossings, lists, key, uav_writes)
+                    {
+                        return false;
+                    }
+                }
             }
-        }
-        if omitted_count > 0 {
-            if next.uav_writes || next.base.writes_unknown {
-                return false;
-            }
-            for &key in &omitted[..omitted_count] {
-                if encoder_writes(&next.base, key)
-                    || !superset_key_safe(&self.crossings, lists, key)
-                {
+            if omitted_count > 0 {
+                if next.uav_writes || next.base.writes_unknown {
                     return false;
+                }
+                for &key in &omitted[..omitted_count] {
+                    if encoder_writes(&next.base, key)
+                        || !superset_key_safe(&self.crossings, lists, key, uav_writes)
+                    {
+                        return false;
+                    }
                 }
             }
         }
@@ -1812,9 +1890,9 @@ fn barrier_events_block_key(sub: &Submission, after: u32, until: u32, key: *cons
         ev.barrier_id > after
             && ev.barrier_id <= until
             && match ev.kind {
-                BarrierEventKind::Transition { key: k, .. } | BarrierEventKind::Uav { key: k } => {
-                    k.is_null() || k == key
-                }
+                BarrierEventKind::Transition { key: k, .. }
+                | BarrierEventKind::SimultaneousTransition { key: k, .. }
+                | BarrierEventKind::Uav { key: k } => k.is_null() || k == key,
                 BarrierEventKind::Aliasing { .. } => false,
                 BarrierEventKind::Opaque { opacity } => opacity >= BarrierOpacity::ALWAYS,
             }
@@ -2351,7 +2429,9 @@ fn apply_barrier_event(
     active_discards: &mut Vec<DiscardedSubresource>,
 ) {
     match ev.kind {
-        BarrierEventKind::Transition { key, .. } | BarrierEventKind::Uav { key } => {
+        BarrierEventKind::Transition { key, .. }
+        | BarrierEventKind::SimultaneousTransition { key, .. }
+        | BarrierEventKind::Uav { key } => {
             if key.is_null() {
                 active_discards.clear();
             } else {
@@ -2841,6 +2921,45 @@ fn encoder_key_conflict(
     }
 }
 
+fn attachment_may_uav_or_sim(att: &TextureViewRef, sim: bool) -> bool {
+    sim || (att.descriptor.info().usage() & WMT_TEXTURE_USAGE_SHADER_WRITE) != 0
+}
+
+fn deactivate_uav_or_sim_attachments(
+    render_a: &RenderEncoderData,
+    color_active: &mut [bool; 8],
+    depth_active: &mut bool,
+    stencil_active: &mut bool,
+) {
+    for (s, active) in color_active.iter_mut().enumerate() {
+        if *active
+            && render_a.colors[s].attachment.as_ref().is_some_and(|a| {
+                attachment_may_uav_or_sim(a, (render_a.simultaneous_color_mask & (1_u8 << s)) != 0)
+            })
+        {
+            *active = false;
+        }
+    }
+    if *depth_active
+        && render_a
+            .depth
+            .attachment
+            .as_ref()
+            .is_some_and(|a| attachment_may_uav_or_sim(a, render_a.simultaneous_dsv))
+    {
+        *depth_active = false;
+    }
+    if *stencil_active
+        && render_a
+            .stencil
+            .attachment
+            .as_ref()
+            .is_some_and(|a| attachment_may_uav_or_sim(a, render_a.simultaneous_dsv))
+    {
+        *stencil_active = false;
+    }
+}
+
 fn deactivate_on_encoder_uses(
     cur_ref: &EncoderData,
     scan_cur: *mut EncoderData,
@@ -2850,7 +2969,10 @@ fn deactivate_on_encoder_uses(
     stencil_active: &mut bool,
 ) -> bool {
     match cur_ref.kind {
-        EncoderType::Compute => return false,
+        EncoderType::Compute => {
+            deactivate_uav_or_sim_attachments(render_a, color_active, depth_active, stencil_active);
+            return true;
+        }
         EncoderType::Blit => {
             // SAFETY: `cur_ref.kind == EncoderType::Blit` guarantees `BlitEncoderData`.
             let blit = unsafe { &*scan_cur.cast::<BlitEncoderData>() };
@@ -3002,11 +3124,11 @@ fn elide_by_render(
     depth_active: &mut bool,
     stencil_active: &mut bool,
 ) -> bool {
-    if next_render.suspending_or_resuming
-        || next_render.uav_writes
-        || next_render.base.writes_unknown
-    {
+    if next_render.suspending_or_resuming || next_render.base.writes_unknown {
         return false;
+    }
+    if next_render.uav_writes {
+        deactivate_uav_or_sim_attachments(render_a, color_active, depth_active, stencil_active);
     }
     let arr_ok =
         next_render.render_target_array_length.max(1) >= render_a.render_target_array_length.max(1);

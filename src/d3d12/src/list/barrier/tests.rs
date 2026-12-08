@@ -918,6 +918,7 @@ fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subre
     let ptr_sim = (&raw mut *res_sim).cast::<c_void>();
     let ptr_unbacked = (&raw mut *res_unbacked).cast::<c_void>();
     let key_normal = Arc::as_ptr(res_normal.buffer.as_ref().expect("backed")).cast::<c_void>();
+    let key_sim = Arc::as_ptr(res_sim.buffer.as_ref().expect("backed")).cast::<c_void>();
 
     let mut list = List::new_closed(ptr::null_mut());
 
@@ -970,8 +971,12 @@ fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subre
     );
     assert_eq!(
         list.submission.barrier_events[1].kind,
-        BarrierEventKind::Opaque {
-            opacity: BarrierOpacity::Simultaneous,
+        BarrierEventKind::SimultaneousTransition {
+            key: key_sim,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: false,
         }
     );
     assert_eq!(
@@ -1141,4 +1146,38 @@ fn read_only_transition_records_submission_barriers_and_clears_discarded_render(
     let _ = unsafe { (*alloc).end_record() };
     // SAFETY: `alloc` has refcount 1.
     unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn leading_uav_to_srv_transition_sets_boundary_hazard_only_for_textures() {
+    let dev = test_device();
+    let mut buf = backed_resource(&dev, 0);
+    let mut tex = backed_texture_resource(&dev, 0);
+
+    let mut buf_list = List::new_closed(ptr::null_mut());
+    let b_buf = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        (&raw mut *buf).cast::<c_void>(),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `buf_list` and `b_buf` are valid.
+    unsafe { resource_barrier((&raw mut *buf_list).cast(), 1, (&raw const b_buf).cast()) };
+    assert!(!buf_list.submission.had_boundary_hazard_barrier);
+    assert_eq!(buf_list.submission.leading_hazard_before_first_pass, None);
+
+    let mut tex_list = List::new_closed(ptr::null_mut());
+    let b_tex = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        (&raw mut *tex).cast::<c_void>(),
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `tex_list` and `b_tex` are valid.
+    unsafe { resource_barrier((&raw mut *tex_list).cast(), 1, (&raw const b_tex).cast()) };
+    assert!(tex_list.submission.had_boundary_hazard_barrier);
+    assert_eq!(
+        tex_list.submission.leading_hazard_before_first_pass,
+        Some(1)
+    );
 }

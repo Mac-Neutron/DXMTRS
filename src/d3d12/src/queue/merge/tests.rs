@@ -25,8 +25,8 @@ use crate::{
             D3D12_RESOURCE_STATE_DEPTH_WRITE, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             D3D12_RESOURCE_STATE_PRESENT, D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
-            ResourceAliasingBarrier, ResourceBarrier, ResourceBarrierBody,
-            ResourceTransitionBarrier,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS, ResourceAliasingBarrier, ResourceBarrier,
+            ResourceBarrierBody, ResourceTransitionBarrier,
         },
         pipeline::SampleDesc,
         resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
@@ -1682,8 +1682,8 @@ fn intermediate_compute_without_barrier_preserves_prior_render_store() {
     };
     apply_execute_discards(&[&sub_ro]);
     assert_eq!(
-        pass_ro.colors[0].store_action, WMT_STORE_ACTION_STORE,
-        "intervening Compute must preserve STORE on ALL prior RT/DS attachments"
+        pass_ro.colors[0].store_action, WMT_STORE_ACTION_DONT_CARE,
+        "non-UAV, non-simultaneous RT must elide STORE -> DONT_CARE across intervening Compute"
     );
 }
 
@@ -3475,4 +3475,438 @@ fn exact_extended_merge_rejects_all_superset_expansions_by_default() {
         plan.plan_merge(&raw mut exact_a, 0, &[&sub5], &mut info5, false, false);
     }
     assert_eq!(plan.merged.len(), 1);
+}
+
+#[test]
+fn merge_plan_pre_tail_under_order_precise_merges_without_prior_uav_and_refuses_with_prior_uav() {
+    use winemetal_wire::{MemPtr, WmtcmdBase, WmtcmdComputeNop};
+
+    use super::OrderPrecise;
+
+    let rt = make_test_view(80);
+    let mut dummy_pre = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+
+    let mut r0 = List::empty_render_pass();
+    init_color_pass(&mut r0, &rt, WMT_LOAD_ACTION_CLEAR, WMT_STORE_ACTION_STORE);
+    let mut r1 = List::empty_render_pass();
+    init_color_pass(&mut r1, &rt, WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_STORE);
+    r1.pre_tail = (&raw mut dummy_pre).cast::<WmtcmdBase>();
+    r0.base.next = &raw mut r1.base;
+
+    let sub = Submission {
+        entry: &raw mut r0.base,
+        encoder_count: 2,
+        ..Submission::default()
+    };
+    let mut plan = MergePlan::new(true, true, true);
+    plan.order_precise = OrderPrecise::On;
+
+    // 1. `!prior_uav_writes`: `pre_tail` pass merges under `OrderPrecise::On`.
+    let mut info = crate::queue::init_render_pass_info();
+    // SAFETY: `r0` and `r1` are valid `RenderEncoderData` nodes in `sub`.
+    unsafe { plan.plan_merge(&raw mut r0, 0, &[&sub], &mut info, false, false) };
+    assert_eq!(plan.merged, vec![&raw mut r1.base]);
+
+    // 2. `r0.uav_writes == true`: `pre_tail` merge is refused cleanly.
+    r0.uav_writes = true;
+    let mut info2 = crate::queue::init_render_pass_info();
+    // SAFETY: `r0` and `r1` are valid `RenderEncoderData` nodes in `sub`.
+    unsafe { plan.plan_merge(&raw mut r0, 0, &[&sub], &mut info2, false, false) };
+    assert_eq!(plan.merged.len(), 0);
+}
+
+#[test]
+fn merge_plan_simultaneous_transition_allows_disjoint_render_and_compute_and_blocks_target() {
+    use winemetal_wire::{MemPtr, WmtcmdBase, WmtcmdComputeNop};
+
+    use crate::encoder::{BarrierEvent, BarrierEventKind, BarrierOpacity, ComputeEncoderData};
+
+    let rt = make_test_view(80);
+    let sim_tex = make_test_view(80);
+    let sim_key = sim_tex.descriptor_ptr();
+
+    // 1. Disjoint `SimultaneousTransition` between Render0 and Render1 merges across barrier.
+    let mut r0 = List::empty_render_pass();
+    init_color_pass(&mut r0, &rt, WMT_LOAD_ACTION_CLEAR, WMT_STORE_ACTION_STORE);
+    r0.base.writes_unknown = false;
+    r0.base.barriers_last = 0;
+
+    let mut r1 = List::empty_render_pass();
+    init_color_pass(&mut r1, &rt, WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_STORE);
+    r1.base.writes_unknown = false;
+    r1.base.barriers_last = 1;
+    r0.base.next = &raw mut r1.base;
+
+    let mut sub = Submission {
+        entry: &raw mut r0.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        ..Submission::default()
+    };
+    sub.barrier_opaque.push((1, BarrierOpacity::Simultaneous));
+    sub.barrier_names.push((1, sim_key));
+    sub.barrier_transitions.push((
+        1,
+        sim_key,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    ));
+    sub.barrier_events.push(BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::SimultaneousTransition {
+            key: sim_key,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+
+    let mut plan = MergePlan::new(true, true, true);
+    let mut info = crate::queue::init_render_pass_info();
+    // SAFETY: `r0` and `r1` are valid `RenderEncoderData` nodes in `sub`.
+    unsafe { plan.plan_merge(&raw mut r0, 0, &[&sub], &mut info, false, false) };
+    assert_eq!(plan.merged, vec![&raw mut r1.base]);
+
+    // 2. Binding `sim_tex` in `base` or `next` blocks `crossable` on that `SimultaneousTransition`.
+    let mut r1_bound = List::empty_render_pass();
+    init_color_pass(
+        &mut r1_bound,
+        &sim_tex,
+        WMT_LOAD_ACTION_LOAD,
+        WMT_STORE_ACTION_STORE,
+    );
+    r1_bound.base.writes_unknown = false;
+    r1_bound.base.barriers_last = 1;
+    let mut r0_bound = List::empty_render_pass();
+    init_color_pass(
+        &mut r0_bound,
+        &sim_tex,
+        WMT_LOAD_ACTION_CLEAR,
+        WMT_STORE_ACTION_STORE,
+    );
+    r0_bound.base.writes_unknown = false;
+    r0_bound.base.next = &raw mut r1_bound.base;
+    let sub_bound = Submission {
+        entry: &raw mut r0_bound.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        barrier_opaque: sub.barrier_opaque.clone(),
+        barrier_names: sub.barrier_names.clone(),
+        barrier_transitions: sub.barrier_transitions.clone(),
+        barrier_events: sub.barrier_events.clone(),
+        ..Submission::default()
+    };
+    let mut info_bound = crate::queue::init_render_pass_info();
+    // SAFETY: `r0_bound` and `r1_bound` are valid `RenderEncoderData` nodes in `sub_bound`.
+    unsafe {
+        plan.plan_merge(
+            &raw mut r0_bound,
+            0,
+            &[&sub_bound],
+            &mut info_bound,
+            false,
+            false,
+        );
+    }
+    assert_eq!(plan.merged.len(), 0);
+
+    // 3. `compute_crossings_ok`: `SimultaneousTransition` allows compute merge with barrier step.
+    let mut c_cmd = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut comp0 = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 0),
+        // SAFETY: POD wire struct.
+        cmd_head: unsafe { core::mem::zeroed() },
+        cmd_tail: (&raw mut c_cmd).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    comp0.base.writes_unknown = false;
+    comp0.base.writes[0] = rt.descriptor_ptr();
+    comp0.base.write_count = 1;
+    let mut comp1 = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 1),
+        // SAFETY: POD wire struct.
+        cmd_head: unsafe { core::mem::zeroed() },
+        cmd_tail: (&raw mut c_cmd).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    comp1.base.writes_unknown = false;
+    comp1.base.writes[0] = sim_key;
+    comp1.base.write_count = 1;
+    comp1.base.barriers_last = 1;
+    comp0.base.next = &raw mut comp1.base;
+    let c_sub = Submission {
+        entry: &raw mut comp0.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        barrier_opaque: sub.barrier_opaque,
+        barrier_names: sub.barrier_names,
+        barrier_transitions: sub.barrier_transitions,
+        barrier_events: sub.barrier_events,
+        ..Submission::default()
+    };
+    // SAFETY: encoders and submission are valid for `plan_compute_merge`.
+    unsafe { plan.plan_compute_merge(&raw mut comp0, 0, &[&c_sub], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp1.base]);
+    assert_eq!(plan.merge_step_barriers, vec![true]);
+}
+
+#[test]
+fn superset_merge_allows_wide_gbuffer_4_to_5_and_5_to_4_and_unblocks_uav_state() {
+    use crate::encoder::{BarrierEvent, BarrierEventKind, BarrierOpacity};
+
+    let rt0 = make_test_view(70);
+    let rt1 = make_test_view(71);
+    let rt2 = make_test_view(80);
+    let rt3 = make_test_view(87);
+    let rt4 = make_test_view(115);
+    let uav_key = core::ptr::without_provenance::<c_void>(0xABCD_1234);
+
+    let make_mrt = |count: usize, load: u32| {
+        let rts = [&rt0, &rt1, &rt2, &rt3, &rt4];
+        let mut p = List::empty_render_pass();
+        p.render_target_count = u8::try_from(count).expect("<= 8");
+        p.base.writes_unknown = false;
+        for (i, rt) in rts[..count].iter().enumerate() {
+            p.colors[i].attachment = Some((*rt).clone());
+            p.colors[i].load_action = load;
+            p.colors[i].store_action = WMT_STORE_ACTION_STORE;
+        }
+        p
+    };
+    let make_info_mrt = |p: &RenderEncoderData| {
+        let mut info = empty_render_pass_info();
+        for (i, c) in p.colors.iter().enumerate() {
+            if let Some(att) = &c.attachment {
+                info.colors[i].texture = att.texture();
+                info.colors[i].load_action = c.load_action;
+                info.colors[i].store_action = c.store_action;
+            }
+        }
+        info
+    };
+
+    let mut plan = MergePlan::new(true, true, true).with_superset(true);
+
+    // 1. 4-RTV -> 5-RTV across an unrelated `UavState` transition merges.
+    let mut p4 = make_mrt(4, WMT_LOAD_ACTION_CLEAR);
+    p4.base.barriers_last = 0;
+    let mut p5 = make_mrt(5, WMT_LOAD_ACTION_LOAD);
+    p5.colors[4].load_action = WMT_LOAD_ACTION_CLEAR;
+    p5.base.barriers_last = 1;
+    p4.base.next = &raw mut p5.base;
+    let mut sub45 = Submission {
+        entry: &raw mut p4.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        ..Submission::default()
+    };
+    sub45.barrier_opaque.push((1, BarrierOpacity::UavState));
+    sub45.barrier_names.push((1, uav_key));
+    sub45.barrier_transitions.push((
+        1,
+        uav_key,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    ));
+    sub45.barrier_events.push(BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: uav_key,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+    let mut info45 = make_info_mrt(&p4);
+    // SAFETY: `p4` and `p5` are valid nodes in `sub45`.
+    unsafe { plan.plan_merge(&raw mut p4, 0, &[&sub45], &mut info45, false, false) };
+    assert_eq!(plan.merged, vec![&raw mut p5.base]);
+
+    // 2. 5-RTV -> 4-RTV across an unrelated `UavState` transition also merges.
+    let mut q5 = make_mrt(5, WMT_LOAD_ACTION_CLEAR);
+    let mut q4 = make_mrt(4, WMT_LOAD_ACTION_LOAD);
+    q4.base.barriers_last = 1;
+    q5.base.next = &raw mut q4.base;
+    let sub54 = Submission {
+        entry: &raw mut q5.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        barrier_opaque: sub45.barrier_opaque,
+        barrier_names: sub45.barrier_names,
+        barrier_transitions: sub45.barrier_transitions,
+        barrier_events: sub45.barrier_events,
+        ..Submission::default()
+    };
+    let mut info54 = make_info_mrt(&q5);
+    // SAFETY: `q5` and `q4` are valid nodes in `sub54`.
+    unsafe { plan.plan_merge(&raw mut q5, 0, &[&sub54], &mut info54, false, false) };
+    assert_eq!(plan.merged, vec![&raw mut q4.base]);
+
+    // 3. 1-RTV -> 4-RTV and 4-RTV -> 1-RTV remain rejected (`min < 3`).
+    let mut p1 = make_mrt(1, WMT_LOAD_ACTION_CLEAR);
+    let mut p4_add = make_mrt(4, WMT_LOAD_ACTION_LOAD);
+    p4_add.colors[1].load_action = WMT_LOAD_ACTION_CLEAR;
+    p4_add.colors[2].load_action = WMT_LOAD_ACTION_CLEAR;
+    p4_add.colors[3].load_action = WMT_LOAD_ACTION_CLEAR;
+    p1.base.next = &raw mut p4_add.base;
+    let sub14 = Submission {
+        entry: &raw mut p1.base,
+        encoder_count: 2,
+        ..Submission::default()
+    };
+    let mut info14 = make_info_mrt(&p1);
+    // SAFETY: `p1` and `p4_add` are valid nodes in `sub14`.
+    unsafe { plan.plan_merge(&raw mut p1, 0, &[&sub14], &mut info14, false, false) };
+    assert_eq!(plan.merged.len(), 0);
+
+    let mut p4_base = make_mrt(4, WMT_LOAD_ACTION_CLEAR);
+    let mut p1_omit = make_mrt(1, WMT_LOAD_ACTION_LOAD);
+    p4_base.base.next = &raw mut p1_omit.base;
+    let sub41 = Submission {
+        entry: &raw mut p4_base.base,
+        encoder_count: 2,
+        ..Submission::default()
+    };
+    let mut info41 = make_info_mrt(&p4_base);
+    // SAFETY: `p4_base` and `p1_omit` are valid nodes in `sub41`.
+    unsafe { plan.plan_merge(&raw mut p4_base, 0, &[&sub41], &mut info41, false, false) };
+    assert_eq!(plan.merged.len(), 0);
+}
+
+#[test]
+fn apply_intra_batch_store_elision_elides_non_uav_non_sim_across_compute_and_preserves_uav_or_sim()
+{
+    use winemetal_sys::wire::WMT_TEXTURE_USAGE_SHADER_WRITE;
+
+    use super::apply_execute_discards;
+    use crate::encoder::ComputeEncoderData;
+
+    let make_uav_view = |pixel_format: u32| {
+        let info = WMTTextureInfo {
+            pixel_format,
+            width: 64,
+            height: 64,
+            depth: 1,
+            array_length: 1,
+            bits: (WMT_TEXTURE_TYPE2D & 0xff)
+                | (1 << 8)
+                | (1 << 16)
+                | (WMT_TEXTURE_USAGE_SHADER_WRITE << 24),
+            options: 0,
+            flags: 0,
+            mach_port: 0,
+            gpu_resource_id: 0,
+        };
+        // SAFETY: `crate::tests` stubs retain/release for test `Obj` handles.
+        let obj = unsafe { Obj::adopt(1) }.expect("non-zero fake handle");
+        let tex = Arc::new(Texture::new(info, &obj));
+        let allocation = tex.allocate(TextureAllocationFlags::SHARED);
+        let key = TextureViewDescriptor {
+            format: pixel_format,
+            texture_type: WMT_TEXTURE_TYPE2D,
+            first_mip: 0,
+            mip_count: 1,
+            first_slice: 0,
+            array_size: 1,
+        }
+        .key();
+        TextureViewRef {
+            descriptor: tex,
+            allocation,
+            key,
+            texture: u64::from(pixel_format),
+            gpu_resource_id: u64::from(pixel_format),
+        }
+    };
+    let make_clear = |pos: u32, att: &TextureViewRef, dsv: u32| {
+        let mut c = ClearEncoderData {
+            base: EncoderData::new(EncoderType::Clear, u64::from(pos)),
+            color: WMTClearColor {
+                r: 0.0,
+                g: 0.0,
+                b: 0.0,
+                a: 0.0,
+            },
+            depth_stencil: (1.0, 0),
+            attachment: Some(att.clone()),
+            clear_dsv: dsv,
+            array_length: 1,
+            width: 64,
+            height: 64,
+            depth_plane: 0,
+            placed_heap: ptr::null(),
+            placed_offset: 0,
+            placed_size: 0,
+        };
+        c.base.position = pos;
+        c
+    };
+
+    let rt_ro = make_test_view(80);
+    let rt_sim = make_test_view(80);
+    let rt_uav = make_uav_view(80);
+    let dsv_ro = make_test_view(260);
+
+    let mut pass = List::empty_render_pass();
+    init_color_pass(
+        &mut pass,
+        &rt_ro,
+        WMT_LOAD_ACTION_CLEAR,
+        WMT_STORE_ACTION_STORE,
+    );
+    pass.colors[1].attachment = Some(rt_sim.clone());
+    pass.colors[1].load_action = WMT_LOAD_ACTION_CLEAR;
+    pass.colors[1].store_action = WMT_STORE_ACTION_STORE;
+    pass.colors[2].attachment = Some(rt_uav.clone());
+    pass.colors[2].load_action = WMT_LOAD_ACTION_CLEAR;
+    pass.colors[2].store_action = WMT_STORE_ACTION_STORE;
+    pass.simultaneous_color_mask = 1_u8 << 1;
+    pass.depth.attachment = Some(dsv_ro.clone());
+    pass.depth.load_action = WMT_LOAD_ACTION_CLEAR;
+    pass.depth.store_action = WMT_STORE_ACTION_STORE;
+    pass.base.position = 0;
+
+    let mut comp = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 1),
+        // SAFETY: `WmtcmdComputeNop` is POD wire struct valid when zeroed.
+        cmd_head: unsafe { core::mem::zeroed() },
+        cmd_tail: ptr::null_mut(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    comp.base.position = 1;
+
+    let mut c_ro = make_clear(2, &rt_ro, 0);
+    let mut c_sim = make_clear(3, &rt_sim, 0);
+    let mut c_uav = make_clear(4, &rt_uav, 0);
+    let mut c_dsv = make_clear(5, &dsv_ro, 1);
+
+    pass.base.next = (&raw mut comp.base).cast();
+    comp.base.next = (&raw mut c_ro.base).cast();
+    c_ro.base.next = (&raw mut c_sim.base).cast();
+    c_sim.base.next = (&raw mut c_uav.base).cast();
+    c_uav.base.next = (&raw mut c_dsv.base).cast();
+
+    let sub = Submission {
+        entry: (&raw mut pass.base).cast(),
+        encoder_count: 6,
+        ..Submission::default()
+    };
+    apply_execute_discards(&[&sub]);
+    assert_eq!(pass.colors[0].store_action, WMT_STORE_ACTION_DONT_CARE);
+    assert_eq!(pass.depth.store_action, WMT_STORE_ACTION_DONT_CARE);
+    assert_eq!(pass.colors[1].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(pass.colors[2].store_action, WMT_STORE_ACTION_STORE);
 }

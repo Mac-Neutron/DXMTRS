@@ -368,10 +368,11 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 };
                 list.submission.barrier_names.push((call, key));
                 if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) == 0 {
-                    if tr.state_after == D3D12_RESOURCE_STATE_COMMON
-                        || (tr.state_after
-                            & (READ_ONLY_STATES | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
-                            != 0
+                    if (key.is_null() || is_texture)
+                        && (tr.state_after == D3D12_RESOURCE_STATE_COMMON
+                            || (tr.state_after
+                                & (READ_ONLY_STATES | D3D12_RESOURCE_STATE_UNORDERED_ACCESS))
+                                != 0)
                     {
                         clear_discardable_render = true;
                     }
@@ -391,8 +392,13 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                             opacity: BarrierOpacity::Unknown,
                         }
                     } else if simultaneous {
-                        BarrierEventKind::Opaque {
-                            opacity: BarrierOpacity::Simultaneous,
+                        BarrierEventKind::SimultaneousTransition {
+                            key,
+                            before: tr.state_before,
+                            after: tr.state_after,
+                            all_subresources: tr.subresource
+                                == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            is_texture,
                         }
                     } else {
                         BarrierEventKind::Transition {

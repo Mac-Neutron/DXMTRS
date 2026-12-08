@@ -1931,6 +1931,7 @@ fn same_queue_rolling_query_heap_resolve_does_not_deadlock() {
 #[test]
 fn alloc_pre_fence_wrap_around_updates_group_wait_and_list_join() {
     let mut order = OrderState::new(false);
+    order.order_precise = false;
     let mut e_join = make_blit_encoder(0);
     e_join.base.join = true;
     e_join.base.position = 0;
@@ -9077,4 +9078,301 @@ fn order_precise_upscale_passthrough_reuses_single_frontier_and_rejects_multi_fr
     assert_ne!(f_indep, f_read);
     assert_eq!(order.frontier_dag.len(), 2);
     assert_eq!(order.try_order_precise_upscale_passthrough(&up.base), None);
+}
+
+#[test]
+fn execute_splices_pre_tail_under_order_precise() {
+    use winemetal_wire::{WMT_COMPUTE_COMMAND_SET_PSO, WmtcmdComputeSetpso};
+
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev = Box::into_raw(dev);
+    let queue = Queue::new_for_test(dev);
+    seed_test_fences(&queue);
+    let (order_precise, merge_precise_on) = {
+        let commit = queue.commit.lock().expect("commit");
+        (
+            commit.order.order_precise,
+            matches!(commit.merge.order_precise, super::merge::OrderPrecise::On),
+        )
+    };
+    assert!(order_precise);
+    assert!(merge_precise_on);
+
+    let rt0 = make_test_rt_view(70, 0xF100);
+    let mut r0 = make_render_encoder(0, false);
+    init_test_render_rt(&mut r0, &rt0);
+    let mut r1 = make_render_encoder(1, false);
+    init_test_render_rt(&mut r1, &rt0);
+
+    let mut pre1 = WmtcmdComputeSetpso {
+        r#type: WMT_COMPUTE_COMMAND_SET_PSO,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+        pso: 0xC0DE,
+        threadgroup_size: winemetal_wire::WMTSize {
+            width: 4,
+            height: 1,
+            depth: 1,
+        },
+    };
+    r1.pre_head.next = MemPtr::from_ptr((&raw mut pre1).cast::<u8>());
+    r1.pre_tail = (&raw mut pre1).cast::<WmtcmdBase>();
+    r0.base.next = &raw mut r1.base;
+
+    let mut list = List::new_closed(ptr::null_mut());
+    list.submission.entry = &raw mut r0.base;
+    list.submission.encoder_count = 2;
+
+    RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    queue.execute(&[&list]);
+    RECORD_FENCES.with(|c| c.set(false));
+
+    assert_eq!(
+        RENDER_FENCE_OPS.with(|v| v.borrow().len()),
+        1,
+        "order_precise must merge Render0 + Render1(pre_tail) into 1 render encoder"
+    );
+    assert_eq!(
+        pre1.next.ptr, 0,
+        "spliced pre_tail.next must be restored to NULL"
+    );
+
+    drop(queue);
+    // SAFETY: `dev` was allocated by `Box::into_raw(Device::new_dummy())`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn order_precise_alloc_pre_fence_skips_wrap_drain_when_slot_retired_and_drains_when_live() {
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.order_precise);
+    let _ = order.order(None, true, false);
+
+    let key_live = core::ptr::without_provenance::<c_void>(0xF201);
+    let key_render = core::ptr::without_provenance::<c_void>(0xF202);
+
+    // 1. Seed a live frontier on `f0` and a second render frontier `render_fence`, then advance
+    //    `next_fence` across 512 slots back to a retired slot (`slot_seq <= last_join_seq`).
+    let mut b0 = make_blit_encoder(1);
+    b0.base.writes[0] = key_live;
+    b0.base.write_count = 1;
+    let f0 = order.order_precise(&b0.base, &[], false, false, false);
+
+    let mut r0 = make_render_encoder(2, false);
+    r0.base.writes[0] = key_render;
+    r0.base.write_count = 1;
+    let render_fence = order.order_precise(&r0.base, &[], false, false, false);
+    assert_eq!(order.frontier_dag.len(), 2);
+
+    // Pick a retired fence slot (`slot_seq <= last_join_seq`) even though
+    // `fence_group + 1 >= group`.
+    let retired_slot = usize::from(render_fence) + 1;
+    order.next_fence = u16::try_from(retired_slot).expect("slot fits u16");
+    order.slot_seq[retired_slot] = order.last_join_seq;
+    order.fence_group[retired_slot] = order.group;
+    order.waits.clear();
+
+    let _pre_retired = order.alloc_pre_fence(render_fence, 2);
+    assert_eq!(
+        order.waits,
+        [] as [u16; 0],
+        "retired slot under order_precise must NOT trigger spurious full-frontier drain"
+    );
+    assert_eq!(order.frontier_dag.len(), 2);
+    assert!(order.frontier_dag.iter().any(|fe| fe.fence == f0));
+
+    // 2. When `slot_seq[next_fence] > last_join_seq`, `alloc_pre_fence` drains `frontier_dag`.
+    let live_slot = retired_slot + 1;
+    order.next_fence = u16::try_from(live_slot).expect("slot fits u16");
+    order.slot_seq[live_slot] = order.last_join_seq + 1;
+    let _pre_live = order.alloc_pre_fence(render_fence, 3);
+    assert!(
+        order.waits.contains(&f0),
+        "live slot collision under order_precise must drain unrelated frontier f0 into waits"
+    );
+}
+
+#[test]
+fn order_precise_simultaneous_transition_stage_splits_without_full_join() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.order_precise);
+    assert!(order.stage_precise);
+    let _ = order.order(None, true, false);
+
+    let key_sim = core::ptr::without_provenance::<c_void>(0xF301);
+
+    let mut r0 = make_render_encoder(1, false);
+    r0.base.writes[0] = key_sim;
+    r0.base.write_count = 1;
+    let f0 = order.order_precise(&r0.base, &[], false, false, false);
+
+    // 1. RENDER_TARGET -> PIXEL_SHADER_RESOURCE via `SimultaneousTransition`:
+    //    must NOT set `pending_full_join`, and subsequent render pass waits at FRAGMENT.
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::SimultaneousTransition {
+            key: key_sim,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(!order.pending_full_join);
+
+    let r1 = make_render_encoder(1, false);
+    let f1 = order.order_precise(&r1.base, &[], false, false, false);
+    let stages = capture_render_fence_stages(&mut order, f1, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f0)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "SimultaneousTransition RT->PSR must wait at FRAGMENT; stages={stages:?}"
+    );
+
+    // 2. Also ensure a Compute frontier wait is fenced on `PIXEL_SHADER_RESOURCE -> RENDER_TARGET`
+    //    via `SimultaneousTransition` without setting `pending_full_join`.
+    let mut comp = EncoderData::new(EncoderType::Compute, 2);
+    comp.writes_unknown = false;
+    let f_comp = order.order_precise(&comp, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::SimultaneousTransition {
+            key: key_sim,
+            before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(!order.pending_full_join);
+
+    let mut r2 = make_render_encoder(3, false);
+    r2.base.writes[0] = key_sim;
+    r2.base.write_count = 1;
+    let _f2 = order.order_precise(&r2.base, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f_comp),
+        "SimultaneousTransition PSR->RT must fence prior Compute frontier reader"
+    );
+}
+
+#[test]
+fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    // 1. `EncoderType::Compute` does NOT wait on `active_raw_frag` or `active_uav_raw_frag`.
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    let _ = order.order(None, true, false);
+    let key_rt = core::ptr::without_provenance::<c_void>(0xF401);
+    let key_uav = core::ptr::without_provenance::<c_void>(0xF402);
+
+    let mut r_rt = make_render_encoder(1, false);
+    r_rt.base.writes[0] = key_rt;
+    r_rt.base.write_count = 1;
+    let f_rt = order.order_precise(&r_rt.base, &[], false, false, false);
+
+    let mut r_uav = make_render_encoder(2, false);
+    r_uav.uav_writes = true;
+    let f_uav = order.order_precise(&r_uav.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_rt,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_uav,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(!order.active_raw_frag.is_empty());
+    assert!(order.active_uav_raw_frag.iter().any(|r| r.fence == f_uav));
+
+    let mut comp = EncoderData::new(EncoderType::Compute, 2);
+    comp.writes_unknown = false;
+    let _f_comp = order.order_precise(&comp, &[], false, false, false);
+    assert!(
+        !order.waits.contains(&f_rt),
+        "Compute must NOT wait on active_raw_frag"
+    );
+    assert!(
+        !order.waits.contains(&f_uav),
+        "Compute must NOT wait on active_uav_raw_frag"
+    );
+
+    // 2. `UAV -> PIXEL_SHADER_RESOURCE -> UAV` with zero readers still fences `Compute2`
+    //    behind `Compute1` via `active_uav_war`.
+    let mut order2 = OrderState::new(false);
+    seed_order_handles(&mut order2);
+    let _ = order2.order(None, true, false);
+    let key_buf = core::ptr::without_provenance::<c_void>(0xF403);
+
+    let mut comp1 = EncoderData::new(EncoderType::Compute, 1);
+    comp1.writes_unknown = false;
+    let f_c1 = order2.order_precise(&comp1, &[], false, false, false);
+
+    order2.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_buf,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+    order2.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_buf,
+            before: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+    assert!(
+        order2.active_uav_war.iter().any(|r| r.fence == f_c1),
+        "UAV->PSR->UAV with zero readers must populate active_uav_war with Compute1"
+    );
+
+    let mut comp2 = EncoderData::new(EncoderType::Compute, 1);
+    comp2.writes_unknown = false;
+    let _f_c2 = order2.order_precise(&comp2, &[], false, false, false);
+    assert!(
+        order2.waits.contains(&f_c1),
+        "Compute2 after UAV->PSR->UAV must wait on Compute1"
+    );
 }

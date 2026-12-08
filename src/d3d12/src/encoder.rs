@@ -645,6 +645,13 @@ pub enum BarrierEventKind {
         all_subresources: bool,
         is_texture: bool,
     },
+    SimultaneousTransition {
+        key: *const c_void,
+        before: u32,
+        after: u32,
+        all_subresources: bool,
+        is_texture: bool,
+    },
     Uav {
         key: *const c_void,
     },
