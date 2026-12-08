@@ -400,6 +400,7 @@ fn vertex_pulling_caches_slot_entry_and_marks_invariant_load() {
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     ));
     let io_handles = Handles::default();

@@ -76,6 +76,7 @@ const PIPELINE_WAVE3: &str = concat!(
     "no-switch-to-arithmetic;no-switch-to-lookup;keep-loops;no-hoist-common-insts;",
     "no-hoist-loads-stores-with-cond-faulting;no-sink-common-insts;speculate-blocks;",
     "simplify-cond-branch;no-speculate-unpredictables>,",
+    "adce,",
     "air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
     ")"
 );

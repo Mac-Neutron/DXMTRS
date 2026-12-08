@@ -88,6 +88,7 @@ pub fn convert(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: rasterization_disabled,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     for out in &shader.output.rasterized().parameters {

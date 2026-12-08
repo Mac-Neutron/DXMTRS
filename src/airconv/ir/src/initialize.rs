@@ -185,6 +185,7 @@ impl DxbcShader {
             program_type::PIXEL => StageReflection::Pixel {
                 valid_render_targets: self.io.pso_valid_output_reg_mask,
                 has_coverage_output: self.io.ps_has_coverage_output,
+                used_input_mask: u32::MAX,
             },
             _ => StageReflection::None,
         };

@@ -134,6 +134,7 @@ pub fn convert_hull<'cx>(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: true,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let hull_replay = hull.record(
@@ -143,6 +144,7 @@ pub fn convert_hull<'cx>(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
 
@@ -773,6 +775,7 @@ pub fn convert_domain<'cx>(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
 

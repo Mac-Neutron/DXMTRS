@@ -293,6 +293,7 @@ pub fn convert_geometry<'cx>(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let binding = geometry.bindings(&mut desc, m, &mut handles, args)?;
@@ -565,6 +566,7 @@ pub fn convert_vertex<'cx>(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: true,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let binding = vertex.bindings(&mut desc, m, &mut handles, args)?;

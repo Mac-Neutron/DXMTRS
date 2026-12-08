@@ -316,6 +316,7 @@ impl DxilShader {
             shader_kind::PIXEL => StageReflection::Pixel {
                 valid_render_targets: self.io.pso_valid_output_reg_mask,
                 has_coverage_output: self.io.ps_has_coverage_output,
+                used_input_mask: self.io.ps_used_input_mask,
             },
             shader_kind::HULL => StageReflection::Hull {
                 threads_per_patch: self.decls.hull_maximum_threads_per_patch,

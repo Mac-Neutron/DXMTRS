@@ -114,6 +114,7 @@ pub struct Options<'a> {
     pub pixel: Option<&'a Sm50ShaderPsoPixelShaderData>,
     pub pull_mode_reg_mask: u32,
     pub skip_vertex_output: bool,
+    pub live_vertex_outputs: [u32; 4],
 }
 
 /// The steps the handlers left, in their order.

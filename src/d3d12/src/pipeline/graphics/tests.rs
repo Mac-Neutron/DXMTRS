@@ -18,9 +18,10 @@ use winemetal_wire::{
 
 use super::{
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, Graphics, GraphicsIcbRecipe,
-    PsoCommonTarget, compute_color_writes_mask, compute_max_tess_factor, compute_patch_per_group,
-    depth_stencil_access, embedded_root_signature, geometry_object_tgsize_is_multiple_of_sgwidth,
-    has_bytecode, initialize_pso_fields, validate_shader_stages,
+    PsoCommonTarget, compute_color_writes_mask, compute_live_vs_outputs, compute_max_tess_factor,
+    compute_patch_per_group, depth_stencil_access, embedded_root_signature,
+    geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode, initialize_pso_fields,
+    validate_shader_stages,
 };
 use crate::{
     abi::pipeline::{
@@ -596,4 +597,68 @@ fn depth_stencil_access_prunes_noop_depth_stencil_and_culled_faces() {
         depth_stencil_access(TOPO_LINE, CULL_MODE_BACK, &ds_back_test),
         (false, false, true, false)
     );
+}
+
+fn build_v4_sig_blob(entries: &[(&[u8], u32, u32, u32, u8)]) -> Vec<u8> {
+    let count = u32::try_from(entries.len()).expect("count fits u32");
+    let records_start = 8usize;
+    let names_start = records_start + entries.len() * 24;
+    let mut blob = vec![0u8; names_start];
+    blob[0..4].copy_from_slice(&count.to_le_bytes());
+    blob[4..8].copy_from_slice(&(8u32).to_le_bytes());
+    for (idx, &(name, sem_idx, sys_val, reg, mask)) in entries.iter().enumerate() {
+        let name_off = u32::try_from(blob.len()).expect("offset fits u32");
+        blob.extend_from_slice(name);
+        blob.push(0);
+        let rec = records_start + idx * 24;
+        blob[rec..rec + 4].copy_from_slice(&name_off.to_le_bytes());
+        blob[rec + 4..rec + 8].copy_from_slice(&sem_idx.to_le_bytes());
+        blob[rec + 8..rec + 12].copy_from_slice(&sys_val.to_le_bytes());
+        blob[rec + 12..rec + 16].copy_from_slice(&3u32.to_le_bytes()); // float32
+        blob[rec + 16..rec + 20].copy_from_slice(&reg.to_le_bytes());
+        blob[rec + 20] = mask;
+        blob[rec + 21] = mask;
+    }
+    blob
+}
+
+#[test]
+fn compute_live_vs_outputs_prunes_unconsumed_and_handles_no_ps_and_case() {
+    let vs_sig = build_v4_sig_blob(&[
+        (b"SV_Position", 0, 1, 0, 0b1111), // sys_val != 0 -> register 0, bits 0..3
+        (b"TEXCOORD", 0, 0, 1, 0b0011),    // reg 1 xy -> bits 4..5
+        (b"NORMAL", 0, 0, 2, 0b0111),      // reg 2 xyz -> bits 8..10 (unused in PS)
+        (b"COLOR", 1, 0, 3, 0b1111),       // reg 3 xyzw -> bits 12..15 (case match)
+    ]);
+    let vs_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::OSGN, &vs_sig)])
+        .expect("vs dxil container");
+    let vs_dxbc = container::build(&[(fourcc::SHDR, b"shdr"), (fourcc::OSGN, &vs_sig)])
+        .expect("vs dxbc container");
+
+    // 1. Non-DXIL falls back to all-live sentinel.
+    assert_eq!(
+        compute_live_vs_outputs(&vs_dxbc, false, &[], 0),
+        [u32::MAX; 4]
+    );
+
+    // 2. Depth-only (`has_ps == false`) on DXIL prunes all varyings -> `[0; 4]`.
+    assert_eq!(compute_live_vs_outputs(&vs_dxil, false, &[], 0), [0; 4]);
+
+    // 3. Paired PS consumes `tExCoOrD0` (reg 0, used bit 0) and `cOlOr1` (reg 2, used bit 2),
+    //    while `NORMAL0` (reg 1) is masked out by `ps_used_input_mask` (`!(1 << 1)`).
+    let ps_sig = build_v4_sig_blob(&[
+        (b"tExCoOrD", 0, 0, 0, 0b0011),
+        (b"NORMAL", 0, 0, 1, 0b0111),
+        (b"cOlOr", 1, 0, 2, 0b1111),
+    ]);
+    let ps_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::ISGN, &ps_sig)])
+        .expect("ps dxil container");
+
+    let live = compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, (1 << 0) | (1 << 2));
+    // Expected bits:
+    // - SV_Position (reg 0, mask 0b1111): bits 0..=3 -> 0x000f
+    // - TEXCOORD0 (reg 1, mask 0b0011): bits 4..=5 -> 0x0030
+    // - NORMAL0 (reg 2): pruned
+    // - COLOR1 (reg 3, mask 0b1111): bits 12..=15 -> 0xf000
+    assert_eq!(live, [0xf03f, 0, 0, 0]);
 }

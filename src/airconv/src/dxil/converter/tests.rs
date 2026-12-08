@@ -2132,3 +2132,356 @@ fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
         "{ir}"
     );
 }
+
+#[test]
+fn dxil_vs_prunes_dead_arbitrary_outputs_and_dead_branches() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{
+        Declarations, ResourceRange, ResourceType, ShaderInfo, ShaderResourceViewInfo,
+    };
+
+    use crate::{
+        abi::{
+            SM50_SHADER_PSO_VERTEX_SHADER, SM50_SHADER_ROOT_SIGNATURE,
+            Sm50ShaderPsoVertexShaderData, Sm50ShaderRootSignatureData,
+        },
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{
+                EntryInfo, Resource, ResourceFlags, SignatureElement, component_type,
+                resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"vs_prune");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let vs_fn = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = vs_fn.append_block(&cx, c"entry").unwrap();
+    let then_bb = vs_fn.append_block(&cx, c"then").unwrap();
+    let merge_bb = vs_fn.append_block(&cx, c"merge").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let create_handle = ok(m.get_or_insert_function(
+        b"dx.op.createHandle",
+        tcx.function(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty], false),
+        &[],
+    ));
+    let raw_load = ok(m.get_or_insert_function(
+        b"dx.op.rawBufferLoad.f32",
+        tcx.function(
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+            false,
+        ),
+        &[],
+    ));
+
+    let pos_x = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let uv_x = b.call(load_in, &[c32(4), c32(1), c32(0), c8(0), cx.undef(i32_ty)]);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), pos_x]);
+    let _ = b.call(store_out, &[c32(5), c32(1), c32(0), c8(0), uv_x]);
+
+    let cmp = b.fcmp(sys::REAL_OGT, pos_x, cx.const_real(f32_ty, 0.0));
+    b.cond_br(cmp, then_bb, merge_bb);
+
+    b.position_at_end(then_bb);
+    let srv = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let loaded = b.call(
+        raw_load,
+        &[c32(139), srv, c32(16), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let loaded_x = b.extract_value(loaded, 0);
+    b.br(merge_bb);
+
+    b.position_at_end(merge_bb);
+    let tex1 = b.phi(f32_ty);
+    b.add_incoming(tex1, cx.const_real(f32_ty, 0.0), entry_bb);
+    b.add_incoming(tex1, loaded_x, then_bb);
+    let _ = b.call(store_out, &[c32(5), c32(2), c32(0), c8(0), tex1]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let vs_bc = metallib::parse(&ml).unwrap().0;
+
+    let sig_el = |id, name: &[u8], idx: u32, kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![idx],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let mut info = ShaderInfo::default();
+    info.srv_map.insert(
+        0,
+        ShaderResourceViewInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            resource_type: ResourceType::NonApplicable,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Float,
+            read: true,
+            sampled: false,
+            compared: false,
+            structure_stride: 0,
+            arg_index: 0,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"vsmain".to_vec(),
+        inputs: vec![
+            sig_el(0, b"POSITION", 0, semantic_kind::ARBITRARY, 0),
+            sig_el(1, b"TEXCOORD", 0, semantic_kind::ARBITRARY, 1),
+        ],
+        outputs: vec![
+            sig_el(0, b"SV_Position", 0, semantic_kind::POSITION, 0),
+            sig_el(1, b"TEXCOORD", 0, semantic_kind::ARBITRARY, 1),
+            sig_el(2, b"TEXCOORD", 1, semantic_kind::ARBITRARY, 2),
+        ],
+        resources: vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::RAW_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }],
+        ..EntryInfo::default()
+    };
+    let mut io = Io::default();
+    let ops = [4, 5, 57, 139].into_iter().collect();
+    ok(io.add_signature_handlers_with_used_inputs(
+        &entry,
+        &ops,
+        &BTreeSet::new(),
+        None,
+        false,
+        false,
+    ));
+    let shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: vs_bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+    };
+
+    // RTS0 1.0: 1 descriptor table with SRV(t0 @ offset 0).
+    let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let container = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+
+    let compile_with_mask = |mask: Option<[u32; 4]>| -> String {
+        let mut vertex_node = mask.map(|live_output_scalars| Sm50ShaderPsoVertexShaderData {
+            next: core::ptr::null_mut(),
+            r#type: SM50_SHADER_PSO_VERTEX_SHADER,
+            live_output_scalars,
+        });
+        let root = Sm50ShaderRootSignatureData {
+            next: vertex_node
+                .as_mut()
+                .map_or(core::ptr::null_mut(), |v| (&raw mut *v).cast()),
+            r#type: SM50_SHADER_ROOT_SIGNATURE,
+            bytecode: container.as_ptr().cast(),
+            bytecode_length: container.len(),
+        };
+        // SAFETY: valid chain whose nodes outlive `args`.
+        let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+        let compiled = ok(convert(&shader, b"vsmain", &cx, &args));
+        ok(module::optimize(&compiled));
+        String::from_utf8(compiled.print()).unwrap()
+    };
+
+    let full_ir = compile_with_mask(None);
+    assert!(full_ir.contains("user(TEXCOORD0)"), "{full_ir}");
+    assert!(full_ir.contains("user(TEXCOORD1)"), "{full_ir}");
+    assert!(full_ir.contains("air.position"), "{full_ir}");
+    assert!(full_ir.contains("air.invariant"), "{full_ir}");
+    assert!(full_ir.contains("addrspace(1)"), "{full_ir}");
+
+    let masked_ir = compile_with_mask(Some([0xf << 4, 0, 0, 0]));
+    assert!(masked_ir.contains("user(TEXCOORD0)"), "{masked_ir}");
+    assert!(!masked_ir.contains("user(TEXCOORD1)"), "{masked_ir}");
+    assert!(masked_ir.contains("air.position"), "{masked_ir}");
+    assert!(masked_ir.contains("air.invariant"), "{masked_ir}");
+    if module::wave3_opt_enabled() {
+        assert!(!masked_ir.contains("br i1"), "{masked_ir}");
+        assert!(!masked_ir.contains("addrspace(1)"), "{masked_ir}");
+    }
+
+    let pos_only_ir = compile_with_mask(Some([0; 4]));
+    assert!(!pos_only_ir.contains("air.vertex_output"), "{pos_only_ir}");
+    assert!(!pos_only_ir.contains("user(TEXCOORD0)"), "{pos_only_ir}");
+    assert!(!pos_only_ir.contains("user(TEXCOORD1)"), "{pos_only_ir}");
+    assert!(
+        pos_only_ir.contains("define <{ <4 x float> }> @vsmain"),
+        "{pos_only_ir}"
+    );
+    assert!(pos_only_ir.contains("air.position"), "{pos_only_ir}");
+    assert!(pos_only_ir.contains("air.invariant"), "{pos_only_ir}");
+}
+
+#[test]
+fn dxil_ps_used_input_mask_reflects_live_arbitrary_inputs() {
+    use core::{mem::MaybeUninit, ptr};
+
+    use crate::abi::MtlShaderReflection;
+
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"ps_used_mask");
+    let tcx = cx.tcx();
+    let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+    let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+    let add_md = |name: &core::ffi::CStr, node: sys::MetadataRef| {
+        // SAFETY: `m`'s context is live and `node` belongs to it.
+        let val = unsafe { sys::metadata_as_value(cx.raw(), node) };
+        // SAFETY: `m` is live, `name` is NUL-terminated, `val` wraps a metadata node.
+        unsafe { sys::add_named_metadata_operand(m.raw(), name.as_ptr(), val) };
+    };
+
+    let ps_fn = ok(m.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let bb = ps_fn.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let uv0 = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), uv0]);
+    b.ret_void();
+
+    let sig_el = |id: u64, name: &[u8], idx: u64, kind: u64, row: u64| {
+        cx.md_node(&[
+            int_md(id),
+            cx.md_string(name),
+            int_md(9),
+            int_md(kind),
+            cx.md_node(&[int_md(idx)]),
+            int_md(2),
+            int_md(1),
+            int_md(4),
+            int_md(row),
+            int_md(0),
+            ptr::null_mut(),
+        ])
+    };
+    let inputs = cx.md_node(&[
+        sig_el(0, b"TEXCOORD", 0, 0, 0),
+        sig_el(1, b"TEXCOORD", 1, 0, 1),
+    ]);
+    let outputs = cx.md_node(&[sig_el(0, b"SV_Target", 0, 16, 0)]);
+    let sigs = cx.md_node(&[inputs, outputs, ptr::null_mut()]);
+    let point = cx.md_node(&[
+        ps_fn.val().as_metadata(),
+        cx.md_string(b"psmain"),
+        sigs,
+        ptr::null_mut(),
+        ptr::null_mut(),
+    ]);
+    add_md(
+        c"dx.shaderModel",
+        cx.md_node(&[cx.md_string(b"ps"), int_md(6), int_md(0)]),
+    );
+    add_md(c"dx.entryPoints", point);
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+    let mut part = Vec::with_capacity(24 + bc.len());
+    part.extend_from_slice(&0u32.to_le_bytes());
+    part.extend_from_slice(&0u32.to_le_bytes());
+    part.extend_from_slice(b"DXIL");
+    part.extend_from_slice(&0x0100u32.to_le_bytes());
+    part.extend_from_slice(&16u32.to_le_bytes());
+    part.extend_from_slice(&u32::try_from(bc.len()).unwrap().to_le_bytes());
+    part.extend_from_slice(&bc);
+    let dxbc_bytes = container::build(&[(fourcc::DXIL, &part)]).unwrap();
+
+    let mut shader_handle = ptr::null_mut();
+    let mut refl = MaybeUninit::<MtlShaderReflection>::zeroed();
+    let mut err_handle = ptr::null_mut();
+    // SAFETY: `dxbc_bytes` is live; output pointers are valid and writable.
+    let rc = unsafe {
+        crate::sm50_initialize(
+            dxbc_bytes.as_ptr().cast(),
+            dxbc_bytes.len(),
+            &raw mut shader_handle,
+            refl.as_mut_ptr(),
+            &raw mut err_handle,
+        )
+    };
+    if !err_handle.is_null() {
+        let mut buf = [0u8; 256];
+        // SAFETY: `err_handle` was allocated by `sm50_initialize` and `buf` is writable.
+        let n = unsafe {
+            crate::sm50_get_error_message(err_handle, buf.as_mut_ptr().cast(), buf.len())
+        };
+        // SAFETY: `err_handle` is live and freed once.
+        unsafe { crate::sm50_free_error(err_handle) };
+        let text = String::from_utf8_lossy(&buf[..n.min(buf.len())]).into_owned();
+        panic!("sm50_initialize failed: {text}");
+    }
+    assert_eq!(rc, 0);
+    // SAFETY: `shader_handle` was initialized by `sm50_initialize`.
+    unsafe { crate::sm50_destroy(shader_handle) };
+    // SAFETY: `sm50_initialize` wrote all reflection fields for the pixel shader.
+    let refl = unsafe { refl.assume_init() };
+    // SAFETY: `pixel_shader` is the active union variant for a pixel shader.
+    let used_mask = unsafe { refl.u.pixel_shader.used_input_mask };
+    assert_eq!(used_mask, 0b1);
+}

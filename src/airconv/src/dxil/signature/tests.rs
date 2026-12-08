@@ -82,21 +82,26 @@ fn vertex_elements_record_their_handlers() {
             name: second,
             ..
         },
-        SignatureHandler::PopPosition {
-            reg: 0,
-            mask: 0xf,
-            index: 0,
-        },
+        SignatureHandler::PopPosition { reg: 0, mask: 0xf },
         SignatureHandler::PopShifted {
             reg: 2,
             col: 2,
             cols: 2,
-            index: 1,
+            user,
+            ty,
         },
     ] = &io.signature_handlers[..]
     else {
         panic!("handlers");
     };
+    assert_eq!(user, "COLOR5");
+    assert_eq!(
+        *ty,
+        MslValue::Vector(MslVector {
+            dimension: 2,
+            scalar: MslScalar::Float,
+        })
+    );
     assert_eq!(
         (first.as_str(), second.as_str()),
         ("TEXCOORD5", "TEXCOORD6")
@@ -221,6 +226,7 @@ fn pixel_dual_source_blending_uses_first_format_with_fallback() {
             pixel: Some(&pixel),
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     ));
     assert_eq!(
@@ -248,6 +254,7 @@ fn pixel_dual_source_blending_uses_first_format_with_fallback() {
             pixel: Some(&pixel),
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     ));
     assert_eq!(
@@ -401,6 +408,7 @@ fn pixel_pull_mode_prologue_populates_interpolant_map_and_registers() {
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     ));
 

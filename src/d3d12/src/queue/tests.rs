@@ -7915,7 +7915,7 @@ fn signal_and_wait_flush_deferred_present_copy_before_fence_ordering() {
 }
 
 #[test]
-fn deferred_present_copy_executes_inline_when_signal_timeline_disabled() {
+fn deferred_present_copy_defers_when_signal_timeline_disabled() {
     use std::sync::Arc;
 
     let mut dev_box = Device::new_dummy();
@@ -7987,25 +7987,40 @@ fn deferred_present_copy_executes_inline_when_signal_timeline_disabled() {
     copy_list.submission.entry = &raw mut blit.base;
     copy_list.submission.encoder_count = 1;
     q_def.execute(&[&copy_list]);
-    let (execute_calls, last_committed_seq, dpc_none) = {
+    let (execute_calls, last_committed_seq, dpc_some) = {
         let c = q_def.commit.lock().expect("commit");
         (
             c.execute_calls,
             c.last_committed_seq,
-            c.deferred_present_copy.is_none(),
+            c.deferred_present_copy.is_some(),
         )
     };
     assert_eq!(
-        execute_calls, 1,
-        "deferred_present_copy must execute inline when signal_timeline=false"
+        execute_calls, 0,
+        "standalone deferred_present_copy must skip open_cmdbuf even when signal_timeline=false"
     );
     assert_eq!(
-        last_committed_seq, 1,
-        "inline execution with signal_timeline=false must commit 1 MTLCommandBuffer"
+        last_committed_seq, 0,
+        "standalone deferred_present_copy must not commit a command buffer yet"
     );
     assert!(
-        dpc_none,
-        "deferred_present_copy must not remain deferred when signal_timeline=false"
+        dpc_some,
+        "deferred_present_copy must remain deferred until signal or present"
+    );
+
+    let fence = make_test_fence_object();
+    assert_eq!(q_def.signal(&fence, 1), crate::com::S_OK);
+    let (after_sig_seq, after_sig_dpc_none) = {
+        let c = q_def.commit.lock().expect("commit");
+        (c.last_committed_seq, c.deferred_present_copy.is_none())
+    };
+    assert_eq!(
+        after_sig_seq, 1,
+        "subsequent signal must flush deferred_present_copy and commit 1 command buffer"
+    );
+    assert!(
+        after_sig_dpc_none,
+        "subsequent signal must clear deferred_present_copy"
     );
 
     drop(copy_list);
@@ -9375,4 +9390,228 @@ fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
         order2.waits.contains(&f_c1),
         "Compute2 after UAV->PSR->UAV must wait on Compute1"
     );
+}
+
+#[test]
+fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    // 1. `OrderState::order_precise` keeps `use_stage_split` active on `pre_tail` render passes
+    //    and splits `INDIRECT_ARGUMENT` (`wait_stage = 0`) vs `PIXEL_SHADER_RESOURCE` (`FRAGMENT`).
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.order_precise);
+    assert!(order.stage_precise);
+
+    let mut init_blit = make_blit_encoder(0);
+    init_blit.base.join = true;
+    let _f_init = order.order_precise(&init_blit.base, &[], false, false, false);
+
+    let key_srv = core::ptr::without_provenance::<c_void>(0xF501);
+    let key_icb = core::ptr::without_provenance::<c_void>(0xF502);
+
+    let mut prod_srv = make_render_encoder(1, false);
+    prod_srv.base.writes[0] = key_srv;
+    prod_srv.base.write_count = 1;
+    let f_srv = order.order_precise(&prod_srv.base, &[], false, false, false);
+
+    let mut prod_icb = EncoderData::new(EncoderType::Compute, 2);
+    prod_icb.writes_unknown = false;
+    prod_icb.writes[0] = key_icb;
+    prod_icb.write_count = 1;
+    let f_icb = order.order_precise(&prod_icb, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_srv,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_icb,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+
+    let mut pre_cmd = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut r_pre = make_render_encoder(3, false);
+    r_pre.pre_tail = (&raw mut pre_cmd).cast::<WmtcmdBase>();
+    let f_render = order.order_precise(&r_pre.base, &[], false, false, false);
+    assert_eq!(order.waits.len(), order.wait_stages.len());
+    let idx_icb = order
+        .waits
+        .iter()
+        .position(|&f| f == f_icb)
+        .expect("f_icb in waits");
+    let idx_srv = order
+        .waits
+        .iter()
+        .position(|&f| f == f_srv)
+        .expect("f_srv in waits");
+    assert_eq!(order.wait_stages[idx_icb], 0);
+    assert_eq!(order.wait_stages[idx_srv], WMT_RENDER_STAGE_FRAGMENT);
+    let _ = f_render;
+
+    // 2. End-to-end `Queue::execute`: ICB resolver compute pass waits only on `f_icb` (NOT
+    //    `f_srv`), and the render encoder waits on `pre_fence` at VERTEX and `f_srv` at FRAGMENT.
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev = Box::into_raw(dev);
+    let queue = Queue::new_for_test(dev);
+    seed_test_fences(&queue);
+
+    let rt_srv = make_test_rt_view(70, 0xF510);
+    let rt_final = make_test_rt_view(70, 0xF511);
+    let key_rt_srv = rt_srv.descriptor_ptr();
+    let key_icb_exec = core::ptr::without_provenance::<c_void>(0xF512);
+
+    let mut e_init = make_blit_encoder(0);
+    e_init.base.join = true;
+
+    let mut e_srv = make_render_encoder(1, false);
+    init_test_render_rt(&mut e_srv, &rt_srv);
+    e_srv.base.writes[0] = key_rt_srv;
+    e_srv.base.write_count = 1;
+
+    let mut icb_cmd = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut e_icb = crate::encoder::ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 2),
+        cmd_head: winemetal_wire::WmtcmdComputeNop {
+            r#type: 0,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr((&raw mut icb_cmd).cast::<u8>()),
+        },
+        cmd_tail: (&raw mut icb_cmd).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    e_icb.base.writes_unknown = false;
+    e_icb.base.writes[0] = key_icb_exec;
+    e_icb.base.write_count = 1;
+
+    let mut pre_exec = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut e_draw = make_render_encoder(3, false);
+    init_test_render_rt(&mut e_draw, &rt_final);
+    e_draw.base.barriers = 1;
+    e_draw.base.barriers_last = 2;
+    e_draw.pre_head.next = MemPtr::from_ptr((&raw mut pre_exec).cast::<u8>());
+    e_draw.pre_tail = (&raw mut pre_exec).cast::<WmtcmdBase>();
+
+    e_init.base.next = &raw mut e_srv.base;
+    e_srv.base.next = &raw mut e_icb.base;
+    e_icb.base.next = &raw mut e_draw.base;
+
+    let mut list = List::new_closed(ptr::null_mut());
+    list.submission.entry = &raw mut e_init.base;
+    list.submission.encoder_count = 4;
+    list.submission.barrier_count = 2;
+    list.submission.barrier_events.push(BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_rt_srv,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    list.submission.barrier_events.push(BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_icb_exec,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+
+    RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
+    COMPUTE_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    queue.execute(&[&list]);
+    RECORD_FENCES.with(|c| c.set(false));
+
+    let r_stages = RENDER_FENCE_STAGES.with(|v| v.borrow().clone());
+    let c_ops = COMPUTE_FENCE_OPS.with(|v| v.borrow().clone());
+    assert_eq!(r_stages.len(), 2);
+    assert_eq!(c_ops.len(), 2);
+
+    let f_srv_handle = r_stages[0]
+        .iter()
+        .find(|&&(t, _, _)| t == WMT_RENDER_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh, _)| fh)
+        .expect("producer SRV render update fence");
+    let f_icb_handle = c_ops[0]
+        .iter()
+        .find(|&&(t, _)| t == WMT_COMPUTE_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh)| fh)
+        .expect("producer ICB compute update fence");
+    let pre_fence_handle = c_ops[1]
+        .iter()
+        .find(|&&(t, _)| t == WMT_COMPUTE_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh)| fh)
+        .expect("resolver pre_fence update");
+
+    assert!(
+        c_ops[1].contains(&(WMT_COMPUTE_COMMAND_WAIT_FOR_FENCE, f_icb_handle)),
+        "ICB resolver compute pass must wait on f_icb; c_ops={:?}",
+        c_ops[1]
+    );
+    assert!(
+        !c_ops[1].contains(&(WMT_COMPUTE_COMMAND_WAIT_FOR_FENCE, f_srv_handle)),
+        "ICB resolver compute pass must NOT wait on f_srv; c_ops={:?}",
+        c_ops[1]
+    );
+    assert!(
+        r_stages[1].contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            pre_fence_handle,
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "Render encoder must wait on pre_fence at VERTEX; stages={:?}",
+        r_stages[1]
+    );
+    assert!(
+        r_stages[1].contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            f_srv_handle,
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "Render encoder must wait on f_srv at FRAGMENT; stages={:?}",
+        r_stages[1]
+    );
+
+    drop(list);
+    drop(queue);
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
 }

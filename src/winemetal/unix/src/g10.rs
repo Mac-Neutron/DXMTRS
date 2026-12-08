@@ -19,10 +19,11 @@ use airconv::abi::{
 use airconv::abi::{
     SM50_SHADER_COMMON, SM50_SHADER_D3D9, SM50_SHADER_EMULATE_VERTEX_STREAM_OUTPUT,
     SM50_SHADER_GS_PASS_THROUGH, SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_PSO_GEOMETRY_SHADER,
-    SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_ROOT_SIGNATURE,
-    SM50_SHADER_ROOT_SIGNATURE2, Sm50ShaderCommonData, Sm50ShaderEmulateVertexStreamOutputData,
-    Sm50ShaderGsPassThroughData, Sm50ShaderGsPassThroughDataUnion, Sm50ShaderIaInputLayoutData,
-    Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData, Sm50ShaderPsoTessellatorData,
+    SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_VERTEX_SHADER,
+    SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2, Sm50ShaderCommonData,
+    Sm50ShaderEmulateVertexStreamOutputData, Sm50ShaderGsPassThroughData,
+    Sm50ShaderGsPassThroughDataUnion, Sm50ShaderIaInputLayoutData, Sm50ShaderPsoGeometryShaderData,
+    Sm50ShaderPsoPixelShaderData, Sm50ShaderPsoTessellatorData, Sm50ShaderPsoVertexShaderData,
     Sm50ShaderRootSignatureData,
 };
 use winemetal_wire::{
@@ -416,6 +417,14 @@ struct Sm50ShaderRootSignatureData32 {
 }
 
 #[cfg(not(feature = "native"))]
+#[repr(C)]
+struct Sm50ShaderPsoVertexShaderData32 {
+    next: u32,
+    r#type: u32,
+    live_output_scalars: [u32; 4],
+}
+
+#[cfg(not(feature = "native"))]
 const _: () = {
     assert!(size_of::<MtlShaderBitcode32>() == 8);
     assert!(size_of::<Sm50ShaderCompilationArgumentData32>() == 8);
@@ -427,6 +436,7 @@ const _: () = {
     assert!(size_of::<Sm50ShaderPsoGeometryShaderData32>() == 12);
     assert!(size_of::<Sm50ShaderPsoTessellatorData32>() == 12);
     assert!(size_of::<Sm50ShaderRootSignatureData32>() == 16);
+    assert!(size_of::<Sm50ShaderPsoVertexShaderData32>() == 24);
 };
 
 #[cfg(not(feature = "native"))]
@@ -440,6 +450,7 @@ enum ChainNode {
     Geometry(Box<Sm50ShaderPsoGeometryShaderData>),
     Tessellator(Box<Sm50ShaderPsoTessellatorData>),
     RootSignature(Box<Sm50ShaderRootSignatureData>),
+    Vertex(Box<Sm50ShaderPsoVertexShaderData>),
 }
 
 #[cfg(not(feature = "native"))]
@@ -457,6 +468,7 @@ impl ChainNode {
             Self::Geometry(b) => ptr::from_mut::<Sm50ShaderPsoGeometryShaderData>(&mut **b).cast(),
             Self::Tessellator(b) => ptr::from_mut::<Sm50ShaderPsoTessellatorData>(&mut **b).cast(),
             Self::RootSignature(b) => ptr::from_mut::<Sm50ShaderRootSignatureData>(&mut **b).cast(),
+            Self::Vertex(b) => ptr::from_mut::<Sm50ShaderPsoVertexShaderData>(&mut **b).cast(),
         }
     }
 }
@@ -581,6 +593,16 @@ unsafe fn walk_chain(
                     r#type: d.r#type,
                     bytecode: ptr32::<c_void>(d.bytecode).cast_const(),
                     bytecode_length: d.bytecode_length as usize,
+                }))
+            }
+            SM50_SHADER_PSO_VERTEX_SHADER => {
+                let d_ptr = ptr32::<Sm50ShaderPsoVertexShaderData32>(cur32).cast_const();
+                // SAFETY: `hdr.type` identifies a valid `SM50_SHADER_PSO_VERTEX_SHADER_DATA_32`.
+                let d = unsafe { &*d_ptr };
+                ChainNode::Vertex(Box::new(Sm50ShaderPsoVertexShaderData {
+                    next: ptr::null_mut(),
+                    r#type: d.r#type,
+                    live_output_scalars: d.live_output_scalars,
                 }))
             }
             _ => ChainNode::Header(Box::new(Sm50ShaderCompilationArgumentData {

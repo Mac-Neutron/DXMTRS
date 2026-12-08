@@ -22,10 +22,10 @@ use winemetal_sys::{
     sm50::{
         AIRCONV_VERSION, MtlShaderReflection, SM50_SHADER_COMMON, SM50_SHADER_IA_INPUT_LAYOUT,
         SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR,
-        SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2, Sm50IaInputElement,
-        Sm50ShaderCommonData, Sm50ShaderCompilationArgumentData, Sm50ShaderIaInputLayoutData,
-        Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
-        Sm50ShaderPsoTessellatorData, Sm50ShaderRootSignatureData,
+        SM50_SHADER_PSO_VERTEX_SHADER, SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2,
+        Sm50IaInputElement, Sm50ShaderCommonData, Sm50ShaderCompilationArgumentData,
+        Sm50ShaderIaInputLayoutData, Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
+        Sm50ShaderPsoTessellatorData, Sm50ShaderPsoVertexShaderData, Sm50ShaderRootSignatureData,
     },
 };
 
@@ -87,7 +87,7 @@ pub fn sha1(bytes: &[u8]) -> Sha1Digest {
 /// Computes the 40-byte reflection cache key (`d3d12_shader_cache.cpp:97`).
 #[must_use]
 pub fn reflection_key(digest: &Sha1Digest) -> [u8; 40] {
-    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 5"));
+    static TAG: LazyLock<Sha1Digest> = LazyLock::new(|| sha1(b"d3d12-reflection 6"));
     let mut key = [0_u8; 40];
     key[..20].copy_from_slice(digest);
     key[20..].copy_from_slice(&*TAG);
@@ -329,6 +329,13 @@ pub unsafe fn hash_compile_args(
                 // SAFETY: `node.type` identifies a `Sm50ShaderPsoTessellatorData` node.
                 let d = unsafe { &*cur.cast::<Sm50ShaderPsoTessellatorData>() };
                 h.update(&d.max_potential_tess_factor.to_le_bytes());
+            }
+            SM50_SHADER_PSO_VERTEX_SHADER => {
+                // SAFETY: `node.type` identifies a `Sm50ShaderPsoVertexShaderData` node.
+                let d = unsafe { &*cur.cast::<Sm50ShaderPsoVertexShaderData>() };
+                for word in d.live_output_scalars {
+                    h.update(&word.to_le_bytes());
+                }
             }
             _ => return None,
         }

@@ -342,10 +342,12 @@ unsafe fn write_reflection(refl: *mut MtlShaderReflection, r: &Reflection) {
         StageReflection::Pixel {
             valid_render_targets,
             has_coverage_output,
+            used_input_mask,
         } => {
             let pixel = MtlPixelShaderReflection {
                 valid_render_targets,
                 has_coverage_output,
+                used_input_mask,
             };
             out.put(union, pixel);
         }

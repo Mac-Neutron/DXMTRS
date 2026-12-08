@@ -102,6 +102,8 @@ pub fn convert<'cx>(
     let vertex = entry.kind == shader_kind::VERTEX;
     let pixel = entry.kind == shader_kind::PIXEL;
 
+    let live_vertex_outputs = args.vertex.map_or([u32::MAX; 4], |v| v.live_output_scalars);
+
     let replay = shader.io.record(
         &mut desc,
         &Options {
@@ -109,6 +111,7 @@ pub fn convert<'cx>(
             pixel: args.pixel,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs,
         },
     )?;
     // As the DXBC pixel shader's compile.
@@ -176,7 +179,15 @@ pub fn convert<'cx>(
         metal_version,
         geometry: None,
     };
-    let body = lower_body(shader, &conv, &m, dxil_main, epilogue_bb, None, true)?;
+    let body = lower_body(
+        shader,
+        &conv,
+        &m,
+        dxil_main,
+        epilogue_bb,
+        None,
+        Some(live_vertex_outputs),
+    )?;
     b.br(body);
 
     b.position_at_end(epilogue_bb);
@@ -234,7 +245,7 @@ pub fn convert_geometry_pipeline<'cx>(
     let (m, dxil_main) = load(stage, cx)?;
     let vertex_outputs = (!object).then_some(&vs.entry);
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(stage, conv, &m, dxil_main, epilogue, vertex_outputs, false)
+        lower_body(stage, conv, &m, dxil_main, epilogue, vertex_outputs, None)
     };
     if object {
         gs::convert_vertex(Stage::Dxil(vs), Stage::Dxil(gs), name, &m, args, body)?;
@@ -314,7 +325,7 @@ pub fn convert_tessellation_hull<'cx>(
     }
 
     let vertex_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(vs, conv, &m, vs_entry, epilogue, None, false)
+        lower_body(vs, conv, &m, vs_entry, epilogue, None, None)
     };
     let hull_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_hull_body(vs, hs, conv, &m, (hs_cp_entry, hs_pcf_entry), epilogue)
@@ -362,7 +373,7 @@ pub fn convert_tessellation_domain<'cx>(
     check_heap_flags(&ds.entry, args.root_signature)?;
     let (m, dxil_main) = load(ds, cx)?;
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(ds, conv, &m, dxil_main, epilogue, Some(&hs.entry), false)
+        lower_body(ds, conv, &m, dxil_main, epilogue, Some(&hs.entry), None)
     };
     ts::convert_domain(Stage::Dxil(ds), Stage::Dxil(hs), name, &m, args, body)?;
     finish(&m, &[dxil_main])?;
@@ -394,7 +405,7 @@ fn lower_hull_body<'cx>(
         .function
         .append_block(cx, c"hs_pcf_end")
         .ok_or_else(no_block)?;
-    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), false)?;
+    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), None)?;
 
     let cp_start = conv
         .function
@@ -405,7 +416,7 @@ fn lower_hull_body<'cx>(
         .append_block(cx, c"hs_cp_end")
         .ok_or_else(no_block)?;
     let cp_entry = if let Some(cp_fn) = cp_fn {
-        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), false)?
+        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), None)?
     } else {
         let cp_copy = conv
             .function
@@ -763,8 +774,10 @@ fn lower_body<'cx>(
     dxil_main: sys::ValueRef,
     epilogue: Block<'cx>,
     vertex_outputs: Option<&EntryInfo>,
-    standalone_vertex: bool,
+    standalone_live_outputs: Option<[u32; 4]>,
 ) -> Result<Block<'cx>, Error> {
+    let standalone_vertex = standalone_live_outputs.is_some();
+    let live_vertex_outputs = standalone_live_outputs.unwrap_or([u32::MAX; 4]);
     let cx = m.cx();
     probe::apply(dxil, cx, dxil_main)?;
     let ip = conv
@@ -848,6 +861,7 @@ fn lower_body<'cx>(
         vertex_outputs,
         uav_fences,
         position_slice,
+        live_vertex_outputs,
         caches: super::lower::LowerCaches::default(),
     };
     for &call in &calls {

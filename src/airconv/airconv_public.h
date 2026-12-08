@@ -5,7 +5,7 @@
 #ifndef __AIRCONV_H
 #define __AIRCONV_H
 
-#define AIRCONV_VERSION 27
+#define AIRCONV_VERSION 28
 
 #ifdef __cplusplus
 #include <string>
@@ -103,6 +103,7 @@ struct MTL_POST_TESSELLATOR_REFLECTION {
 struct MTL_PIXEL_SHADER_REFLECTION {
   uint32_t ValidRenderTargets;
   uint32_t HasCoverageOutput;
+  uint32_t UsedInputMask;
 };
 
 struct MTL_SHADER_REFLECTION {
@@ -216,6 +217,7 @@ enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE {
   SM50_SHADER_ROOT_SIGNATURE = 8,
   SM50_SHADER_ROOT_SIGNATURE2 = 9,
   SM50_SHADER_D3D9 = 10,
+  SM50_SHADER_PSO_VERTEX_SHADER = 11,
   SM50_SHADER_ARGUMENT_TYPE_MAX = 0xffffffff,
 };
 
@@ -334,6 +336,12 @@ struct SM50_SHADER_ROOT_SIGNATURE_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   const void* bytecode;
   size_t bytecode_length;
+};
+
+struct SM50_SHADER_PSO_VERTEX_SHADER_DATA {
+  void *next;
+  enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
+  uint32_t live_output_scalars[4];
 };
 
 AIRCONV_API int SM50Initialize(

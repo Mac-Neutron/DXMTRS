@@ -58,6 +58,7 @@ pub const SM50_SHADER_PSO_TESSELLATOR: u32 = 7;
 pub const SM50_SHADER_ROOT_SIGNATURE: u32 = 8;
 pub const SM50_SHADER_ROOT_SIGNATURE2: u32 = 9;
 pub const SM50_SHADER_D3D9: u32 = 10;
+pub const SM50_SHADER_PSO_VERTEX_SHADER: u32 = 11;
 pub const SM50_SHADER_ARGUMENT_TYPE_MAX: u32 = 0xffff_ffff;
 
 // SM50_SHADER_METAL_VERSION
@@ -154,6 +155,7 @@ pub struct MtlPostTessellatorReflection {
 pub struct MtlPixelShaderReflection {
     pub valid_render_targets: u32,
     pub has_coverage_output: u32,
+    pub used_input_mask: u32,
 }
 
 /// The stage's part of [`MtlShaderReflection`].
@@ -240,6 +242,13 @@ pub struct Sm50ShaderPsoPixelShaderData {
     pub unorm_output_reg_mask: u32,
     /// `MTLPixelFormat`s.
     pub pixel_formats: [u32; 8],
+}
+
+#[repr(C)]
+pub struct Sm50ShaderPsoVertexShaderData {
+    pub next: *mut c_void,
+    pub r#type: u32,
+    pub live_output_scalars: [u32; 4],
 }
 
 #[repr(C)]
@@ -377,6 +386,7 @@ pub struct ArgChain<'a> {
     pub root_signature: Option<&'a Sm50ShaderRootSignatureData>,
     pub root_signature2: Option<&'a Sm50ShaderRootSignatureData>,
     pub d3d9: Option<&'a Sm50ShaderD3d9Data>,
+    pub vertex: Option<&'a Sm50ShaderPsoVertexShaderData>,
 }
 
 impl Sm50IaInputElement {
@@ -422,6 +432,7 @@ impl ArgChain<'_> {
             root_signature: None,
             root_signature2: None,
             d3d9: None,
+            vertex: None,
         };
         while !node.is_null() {
             // SAFETY: a non-null node is a live header (the caller's contract).
@@ -467,6 +478,10 @@ impl ArgChain<'_> {
                 SM50_SHADER_D3D9 => {
                     // SAFETY: as above.
                     unsafe { keep_first(&mut chain.d3d9, node) };
+                }
+                SM50_SHADER_PSO_VERTEX_SHADER => {
+                    // SAFETY: as above.
+                    unsafe { keep_first(&mut chain.vertex, node) };
                 }
                 _ => {}
             }

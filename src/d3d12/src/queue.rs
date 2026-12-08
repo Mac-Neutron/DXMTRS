@@ -2762,6 +2762,22 @@ impl Queue {
                         }
                         if has_any_pre_tail && !dumping {
                             let pre_fence = commit.order.alloc_pre_fence(fence, cur_ref.position);
+                            let split_active = !commit.order.wait_stages.is_empty()
+                                && commit.order.wait_stages.len() == commit.order.waits.len();
+                            let mut frag_waits: Vec<u16> = Vec::new();
+                            if split_active {
+                                let mut vtx_waits: Vec<u16> = Vec::new();
+                                let waits = core::mem::take(&mut commit.order.waits);
+                                let stages = core::mem::take(&mut commit.order.wait_stages);
+                                for (w, ws) in waits.into_iter().zip(stages) {
+                                    if ws == 0 {
+                                        vtx_waits.push(w);
+                                    } else {
+                                        frag_waits.push(w);
+                                    }
+                                }
+                                commit.order.waits = vtx_waits;
+                            }
                             let mut pre_owners: Vec<*mut RenderEncoderData> = Vec::new();
                             if !data.pre_tail.is_null() {
                                 pre_owners.push(current.cast::<RenderEncoderData>());
@@ -2808,6 +2824,13 @@ impl Queue {
                             commit.order.waits.clear();
                             commit.order.waits.push(pre_fence);
                             commit.order.wait_stages.clear();
+                            if split_active && !frag_waits.is_empty() {
+                                commit.order.wait_stages.push(0);
+                                for fw in frag_waits {
+                                    commit.order.waits.push(fw);
+                                    commit.order.wait_stages.push(WMT_RENDER_STAGE_FRAGMENT);
+                                }
+                            }
                         }
                         let mut trailing = [WMTRenderPassSampleBufferInfo {
                             sample_buffer: 0,
@@ -3091,8 +3114,6 @@ impl Queue {
                         let data = unsafe { &*data };
                         if let Some(ref dpc) = data.deferred_present_copy
                             && !dumping
-                            && self.signal_timeline
-                            && self.timeline.is_some()
                             && dpc.queue_pool_id == self.pool.pool_id()
                             && commit.timestamps.pending_samples.is_empty()
                             && cur_ref.num_samples == 0
@@ -4904,11 +4925,7 @@ impl Queue {
             Some(ZeroCbBatch::DeferredPresentCopy(dpc)) => Some(dpc),
             None => return false,
         };
-        if found_dpc.is_some()
-            && (!self.signal_timeline
-                || self.timeline.is_none()
-                || dump::is_dumping()
-                || !commit_guard.pending_cpu_waits.is_empty())
+        if found_dpc.is_some() && (dump::is_dumping() || !commit_guard.pending_cpu_waits.is_empty())
         {
             return false;
         }

@@ -30,10 +30,10 @@ fn words(hex: &str) -> Vec<u8> {
 
 #[test]
 fn reflection_writes_only_stage_fields() {
-    // A pixel shader's part is 8 of the union's 12 bytes: `ThreadgroupSize[2]` and the hull's
-    // `ThreadsPerPatch` keep the fill.
+    // A pixel shader's part fills the union's 12 bytes (`ValidRenderTargets`, `HasCoverageOutput`,
+    // `UsedInputMask`); the hull's `ThreadsPerPatch` keeps the fill.
     let (_, pixel) = initialize_over_a5(include_bytes!("../../../ir/tests/data/render.ps.dxbc"));
-    let cxx = "ffffffff ffffffff 00000000 00000000 03000000 00000000 a5a5a5a5 00000000 00000000 \
+    let cxx = "ffffffff ffffffff 00000000 00000000 03000000 00000000 ffffffff 00000000 00000000 \
                00000000 00000000 00000000 00000000 00000000 02000000 a5a5a5a5 00000000 00000000";
     assert_eq!(pixel.as_slice(), words(cxx));
     let (shader, compute) = initialize_over_a5(include_bytes!("../../../ir/tests/data/sync.dxbc"));

@@ -63,6 +63,7 @@ pub fn convert(
             pixel: args.pixel,
             pull_mode_reg_mask: info.pull_mode_reg_mask,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let sample_mask_out =

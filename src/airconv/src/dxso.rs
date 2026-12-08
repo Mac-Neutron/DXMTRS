@@ -112,6 +112,7 @@ fn vertex(program: &DxsoProgram, spec: VsSpec, name: &CStr, m: &Module<'_>) -> R
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let clip = &lowered.io.clip_distance_scalars;
@@ -204,6 +205,7 @@ fn pixel(
             pixel: None,
             pull_mode_reg_mask: 0,
             skip_vertex_output: false,
+            live_vertex_outputs: [u32::MAX; 4],
         },
     )?;
     let binding = bindings::pixel(&lower::ps_bindings(program, key), &mut desc);

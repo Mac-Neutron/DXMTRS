@@ -76,6 +76,7 @@ pub struct Lowering<'a, 'cx> {
     pub vertex_outputs: Option<&'a EntryInfo>,
     pub uav_fences: Option<FxHashSet<sys::ValueRef>>,
     pub position_slice: Option<FxHashSet<sys::ValueRef>>,
+    pub live_vertex_outputs: [u32; 4],
     pub caches: LowerCaches<'cx>,
 }
 
@@ -1059,6 +1060,35 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                     .iter()
                     .find(|e| e.id == id)
                     .ok_or_else(|| Error::new(b"DXIL: storeOutput names an undeclared output"))?;
+                if self.entry.kind == shader_kind::VERTEX
+                    && e.kind == semantic_kind::ARBITRARY
+                    && e.start_row >= 0
+                    && e.start_col >= 0
+                {
+                    let col = e
+                        .start_col
+                        .cast_unsigned()
+                        .wrapping_add(const_arg(call, 3, 0));
+                    let row_val = const_u32(metadata::arg(call.raw(), 2), u32::MAX);
+                    let live = if row_val < e.rows {
+                        super::signature::live_scalar(
+                            &self.live_vertex_outputs,
+                            e.start_row.cast_unsigned().wrapping_add(row_val),
+                            col,
+                        )
+                    } else {
+                        (0..e.rows).any(|r| {
+                            super::signature::live_scalar(
+                                &self.live_vertex_outputs,
+                                e.start_row.cast_unsigned().wrapping_add(r),
+                                col,
+                            )
+                        })
+                    };
+                    if !live {
+                        return Ok(None);
+                    }
+                }
                 let value = arg(4)?;
                 match e.kind {
                     semantic_kind::DEPTH

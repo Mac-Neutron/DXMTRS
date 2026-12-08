@@ -1086,7 +1086,6 @@ impl OrderState {
         let mut has_uav = false;
         let mut has_pre_raster = false;
         let mut has_vs_tex_reads = false;
-        let mut has_pre_tail = false;
         let mut has_shader_reads = false;
         let mut writes_unknown = e.writes_unknown;
         let mut reads_unknown = false;
@@ -1110,7 +1109,6 @@ impl OrderState {
                 has_uav |= r.uav_writes;
                 has_pre_raster |= r.use_geometry || r.use_tessellation;
                 has_vs_tex_reads |= r.vs_reads_texture;
-                has_pre_tail |= !r.pre_tail.is_null();
                 Self::push_read_key(r.dsv_read, &mut reads);
                 for &m in merged {
                     // SAFETY: `m` points to a valid `EncoderData` in the submission.
@@ -1126,7 +1124,6 @@ impl OrderState {
                         has_uav |= mr.uav_writes;
                         has_pre_raster |= mr.use_geometry || mr.use_tessellation;
                         has_vs_tex_reads |= mr.vs_reads_texture;
-                        has_pre_tail |= !mr.pre_tail.is_null();
                         Self::push_read_key(mr.dsv_read, &mut reads);
                     } else if m_ref.kind == EncoderType::Resolve {
                         // SAFETY: `m_ref.kind == EncoderType::Resolve`.
@@ -1181,8 +1178,7 @@ impl OrderState {
             && !full_join
             && e.kind == EncoderType::Render
             && !has_uav
-            && !has_pre_raster
-            && !has_pre_tail;
+            && !has_pre_raster;
 
         let mut waits = core::mem::take(&mut self.precise_waits);
         waits.clear();
@@ -1864,6 +1860,7 @@ impl OrderState {
                 cov: render_cov,
             });
             self.prev_encoder_ref = Some(render_ref);
+            self.wait_stages.clear();
         }
         self.fence_group[usize::from(fence)] = self.group;
         self.fence_seq += 1;

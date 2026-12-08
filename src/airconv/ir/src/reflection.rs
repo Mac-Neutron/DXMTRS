@@ -67,6 +67,7 @@ pub enum StageReflection {
     Pixel {
         valid_render_targets: u32,
         has_coverage_output: u32,
+        used_input_mask: u32,
     },
 }
 

@@ -63,16 +63,21 @@ pub enum SignatureHandler {
         component_type: u32,
         name: String,
     },
-    /// The position output `reg` into element `index`, sanitized, unless vertex output is skipped.
-    PopPosition { reg: u32, mask: u32, index: u32 },
-    /// Output `reg` into element `index`, unless vertex output is skipped.
-    PopOutput { reg: u32, mask: u32, index: u32 },
-    /// A varying row: components `[col, col + cols)` of output `reg` into element `index`.
+    /// The position output `reg`, sanitized, unless vertex output is skipped.
+    PopPosition { reg: u32, mask: u32 },
+    /// Output `reg` (render target or viewport array index), unless vertex output is skipped.
+    PopOutput {
+        reg: u32,
+        mask: u32,
+        render_target_array_index: bool,
+    },
+    /// A varying row: components `[col, col + cols)` of output `reg`.
     PopShifted {
         reg: u32,
         col: u32,
         cols: u32,
-        index: u32,
+        user: String,
+        ty: MslValue,
     },
     /// Input `reg` from argument `index`; `fix_w` for the position.
     InitInput {
@@ -160,6 +165,7 @@ pub struct Io {
     pub cull_distance_scalars: Vec<ScalarInfo>,
     pub pso_valid_output_reg_mask: u32,
     pub ps_has_coverage_output: u32,
+    pub ps_used_input_mask: u32,
     pub num_mesh_vertex_data: u32,
     /// Input elements that are in no register (unpacked system values).
     ///
@@ -369,39 +375,28 @@ impl Io {
         }
         for e in &entry.outputs {
             let (reg, mask) = (e.start_row.cast_unsigned(), mask(e));
-            let fs = &mut self.func_signature;
             match e.kind {
                 semantic_kind::POSITION => {
-                    let index = fs.define_output(FunctionOutput::Position {
-                        ty: MslValue::FLOAT4,
-                    });
-                    self.signature_handlers.push(SignatureHandler::PopPosition {
-                        reg,
-                        mask,
-                        index,
-                    });
+                    self.signature_handlers
+                        .push(SignatureHandler::PopPosition { reg, mask });
                 }
                 semantic_kind::RENDER_TARGET_ARRAY_INDEX | semantic_kind::VIEWPORT_ARRAY_INDEX => {
-                    let index =
-                        fs.define_output(if e.kind == semantic_kind::RENDER_TARGET_ARRAY_INDEX {
-                            FunctionOutput::RenderTargetArrayIndex
-                        } else {
-                            FunctionOutput::ViewportArrayIndex
-                        });
-                    self.signature_handlers
-                        .push(SignatureHandler::PopOutput { reg, mask, index });
+                    self.signature_handlers.push(SignatureHandler::PopOutput {
+                        reg,
+                        mask,
+                        render_target_array_index: e.kind
+                            == semantic_kind::RENDER_TARGET_ARRAY_INDEX,
+                    });
                 }
                 semantic_kind::ARBITRARY => {
                     for r in 0..e.rows {
                         let (user, ty) = varying(e, r)?;
-                        let index = self
-                            .func_signature
-                            .define_output(FunctionOutput::Vertex { user, ty });
                         self.signature_handlers.push(SignatureHandler::PopShifted {
                             reg: reg.wrapping_add(r),
                             col: e.start_col.cast_unsigned(),
                             cols: e.cols,
-                            index,
+                            user,
+                            ty,
                         });
                     }
                 }
@@ -418,6 +413,7 @@ impl Io {
         pull_mode_elements: &BTreeSet<u32>,
         used_inputs: Option<&BTreeSet<u32>>,
     ) -> Result<(), Error> {
+        self.ps_used_input_mask = if used_inputs.is_none() { u32::MAX } else { 0 };
         let has_depth_output = entry.outputs.iter().any(|e| {
             matches!(
                 e.kind,
@@ -474,6 +470,18 @@ impl Io {
                 semantic_kind::ARBITRARY => {
                     if used_inputs.is_some_and(|used| !used.contains(&e.id)) {
                         continue;
+                    }
+                    if e.start_row < 0 {
+                        self.ps_used_input_mask = u32::MAX;
+                    } else {
+                        for r in 0..e.rows {
+                            let row = e.start_row.cast_unsigned().wrapping_add(r);
+                            if row < 32 {
+                                self.ps_used_input_mask |= 1u32 << row;
+                            } else {
+                                self.ps_used_input_mask = u32::MAX;
+                            }
+                        }
                     }
                     let interp = air_interpolation(e.interpolation);
                     let pull_mode = pull_mode_elements.contains(&e.id)
@@ -869,19 +877,44 @@ impl Io {
                     },
                     desc,
                 )?,
-                SignatureHandler::PopPosition { reg, mask, index } => {
-                    dxbc(DxbcHandler::PopPosition { reg, mask, index }, desc)?;
+                SignatureHandler::PopPosition { reg, mask } => {
+                    if !skip {
+                        let index = desc.define_output(FunctionOutput::Position {
+                            ty: MslValue::FLOAT4,
+                        });
+                        dxbc(DxbcHandler::PopPosition { reg, mask, index }, desc)?;
+                    }
                 }
-                SignatureHandler::PopOutput { reg, mask, index } => {
-                    dxbc(DxbcHandler::PopOutput { reg, mask, index }, desc)?;
+                SignatureHandler::PopOutput {
+                    reg,
+                    mask,
+                    render_target_array_index,
+                } => {
+                    if !skip {
+                        let index = desc.define_output(if render_target_array_index {
+                            FunctionOutput::RenderTargetArrayIndex
+                        } else {
+                            FunctionOutput::ViewportArrayIndex
+                        });
+                        dxbc(DxbcHandler::PopOutput { reg, mask, index }, desc)?;
+                    }
                 }
                 SignatureHandler::PopShifted {
                     reg,
                     col,
                     cols,
-                    index,
+                    ref user,
+                    ty,
                 } => {
-                    if !skip {
+                    if !skip
+                        && (0..cols).any(|c| {
+                            live_scalar(&options.live_vertex_outputs, reg, col.wrapping_add(c))
+                        })
+                    {
+                        let index = desc.define_output(FunctionOutput::Vertex {
+                            user: user.clone(),
+                            ty,
+                        });
                         steps.push(Step::PopShifted {
                             reg,
                             col,
@@ -986,6 +1019,23 @@ impl Io {
         }
         Ok(Replay { steps })
     }
+}
+
+/// Whether output scalar `(reg, col)` is marked live in `mask`.
+#[must_use]
+pub const fn live_scalar(mask: &[u32; 4], reg: u32, col: u32) -> bool {
+    if reg >= 32 || col >= 4 {
+        return true;
+    }
+    let &[w0, w1, w2, w3] = mask;
+    let bit = reg * 4 + col;
+    let word = match bit / 32 {
+        0 => w0,
+        1 => w1,
+        2 => w2,
+        _ => w3,
+    };
+    (word & (1u32 << (bit % 32))) != 0
 }
 
 /// `Varying`: a vertex output row's name and type, at its signature's width.

@@ -31,7 +31,8 @@ const _: () = {
     assert!(size_of::<crate::abi::MtlPostTessellatorReflection>() == 4);
     assert!(offset_of!(crate::abi::MtlPixelShaderReflection, valid_render_targets) == 0);
     assert!(offset_of!(crate::abi::MtlPixelShaderReflection, has_coverage_output) == 4);
-    assert!(size_of::<crate::abi::MtlPixelShaderReflection>() == 8);
+    assert!(offset_of!(crate::abi::MtlPixelShaderReflection, used_input_mask) == 8);
+    assert!(size_of::<crate::abi::MtlPixelShaderReflection>() == 12);
     assert!(offset_of!(crate::abi::MtlShaderReflectionUnion, threadgroup_size) == 0);
     assert!(offset_of!(crate::abi::MtlShaderReflectionUnion, tessellator) == 0);
     assert!(offset_of!(crate::abi::MtlShaderReflectionUnion, geometry_shader) == 0);
@@ -128,6 +129,10 @@ const _: () = {
     assert!(offset_of!(crate::abi::Sm50ShaderRootSignatureData, bytecode) == 16);
     assert!(offset_of!(crate::abi::Sm50ShaderRootSignatureData, bytecode_length) == 24);
     assert!(size_of::<crate::abi::Sm50ShaderRootSignatureData>() == 32);
+    assert!(offset_of!(crate::abi::Sm50ShaderPsoVertexShaderData, next) == 0);
+    assert!(offset_of!(crate::abi::Sm50ShaderPsoVertexShaderData, r#type) == 8);
+    assert!(offset_of!(crate::abi::Sm50ShaderPsoVertexShaderData, live_output_scalars) == 12);
+    assert!(size_of::<crate::abi::Sm50ShaderPsoVertexShaderData>() == 32);
     assert!(offset_of!(crate::abi::DxilEntryElement, kind) == 0);
     assert!(offset_of!(crate::abi::DxilEntryElement, rows) == 4);
     assert!(offset_of!(crate::abi::DxilEntryElement, start_row) == 8);
@@ -213,6 +218,7 @@ const _: () = {
     assert!(crate::abi::SM50_SHADER_PSO_GEOMETRY_SHADER == 6);
     assert!(crate::abi::SM50_SHADER_PSO_PIXEL_SHADER == 3);
     assert!(crate::abi::SM50_SHADER_PSO_TESSELLATOR == 7);
+    assert!(crate::abi::SM50_SHADER_PSO_VERTEX_SHADER == 11);
     assert!(crate::abi::SM50_SHADER_ROOT_SIGNATURE == 8);
     assert!(crate::abi::SM50_SHADER_ROOT_SIGNATURE2 == 9);
 };

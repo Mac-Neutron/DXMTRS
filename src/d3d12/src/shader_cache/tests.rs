@@ -13,11 +13,11 @@ use winemetal_sys::{
         SM50_SHADER_ARGUMENT_TYPE_MAX, SM50_SHADER_COMMON, SM50_SHADER_FLAG_DEFUSE_FMA,
         SM50_SHADER_FLAG_SAMPLE_NAN_TO_ZERO, SM50_SHADER_IA_INPUT_LAYOUT, SM50_SHADER_METAL_310,
         SM50_SHADER_METAL_320, SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_PIXEL_SHADER,
-        SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2,
-        Sm50CompiledBitcode, Sm50IaInputElement, Sm50ShaderCommonData,
+        SM50_SHADER_PSO_TESSELLATOR, SM50_SHADER_PSO_VERTEX_SHADER, SM50_SHADER_ROOT_SIGNATURE,
+        SM50_SHADER_ROOT_SIGNATURE2, Sm50CompiledBitcode, Sm50IaInputElement, Sm50ShaderCommonData,
         Sm50ShaderCompilationArgumentData, Sm50ShaderIaInputLayoutData,
         Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
-        Sm50ShaderPsoTessellatorData, Sm50ShaderRootSignatureData,
+        Sm50ShaderPsoTessellatorData, Sm50ShaderPsoVertexShaderData, Sm50ShaderRootSignatureData,
     },
 };
 
@@ -271,11 +271,11 @@ const GOLDEN_FUNCTION_KEY_PAIR_BOUNDS: [u8; 40] = [
     0x17, 0x1d, 0xa0, 0xf7, 0xf1, 0x0a, 0x51, 0xf6,
 ];
 
-/// Recorded from `d3d12_shader_cache.cpp::CachedShader::Reflection` (`d3d12-reflection 5`).
+/// Recorded from `CachedShader::reflection` (`d3d12-reflection 6`).
 const GOLDEN_REFLECTION_KEY: [u8; 40] = [
     0xd2, 0xb8, 0x15, 0xbe, 0xa3, 0x39, 0x04, 0x99, 0x70, 0x20, 0x1e, 0x34, 0x2b, 0x42, 0x4c, 0x17,
-    0x03, 0xf1, 0x05, 0x00, 0x0f, 0x5d, 0x43, 0x0a, 0xfa, 0x84, 0xbd, 0xcd, 0x14, 0x88, 0x64, 0x5a,
-    0x3b, 0x2d, 0x8c, 0x72, 0xfe, 0x22, 0x9e, 0x2e,
+    0x03, 0xf1, 0x05, 0x00, 0x7b, 0x4b, 0xa6, 0x95, 0x12, 0x0f, 0x0b, 0x85, 0xb8, 0x01, 0xc5, 0x9f,
+    0x60, 0x62, 0x9c, 0x66, 0x4b, 0x5b, 0x59, 0xbc,
 ];
 
 /// Recorded 72-byte `MTL_SHADER_REFLECTION` record from C++.
@@ -751,4 +751,25 @@ fn store_separates_metal_310_and_320_caches() {
     let h320 = unsafe { hash_compile_args((&raw const c320).cast()) };
     assert!(h310.is_some());
     assert_ne!(h310, h320);
+}
+
+#[test]
+fn hash_compile_args_differentiates_pso_vertex_live_output_masks() {
+    let vs_a = Sm50ShaderPsoVertexShaderData {
+        next: ptr::null_mut(),
+        r#type: SM50_SHADER_PSO_VERTEX_SHADER,
+        live_output_scalars: [0x0000_000f, 0, 0, 0],
+    };
+    let vs_b = Sm50ShaderPsoVertexShaderData {
+        next: ptr::null_mut(),
+        r#type: SM50_SHADER_PSO_VERTEX_SHADER,
+        live_output_scalars: [0x0000_00ff, 0, 0, 0],
+    };
+    // SAFETY: both structs are valid 1-node argument chains.
+    let ha = unsafe { hash_compile_args((&raw const vs_a).cast()) };
+    // SAFETY: both structs are valid 1-node argument chains.
+    let hb = unsafe { hash_compile_args((&raw const vs_b).cast()) };
+    assert!(ha.is_some());
+    assert!(hb.is_some());
+    assert_ne!(ha, hb);
 }

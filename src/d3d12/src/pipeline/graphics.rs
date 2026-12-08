@@ -33,10 +33,10 @@ use winemetal_sys::{
         SM50_BINDING_INDEX_STATIC_SAMPLERS, SM50_BINDING_INDEX_VERTEX_BUFFER,
         SM50_INDEX_BUFFER_FORMAT_NONE, SM50_SHADER_COMMON, SM50_SHADER_IA_INPUT_LAYOUT,
         SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR,
-        SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2, Sm50IaInputElement,
-        Sm50ShaderCommonData, Sm50ShaderCompilationArgumentData, Sm50ShaderIaInputLayoutData,
-        Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
-        Sm50ShaderPsoTessellatorData, Sm50ShaderRootSignatureData,
+        SM50_SHADER_PSO_VERTEX_SHADER, SM50_SHADER_ROOT_SIGNATURE, SM50_SHADER_ROOT_SIGNATURE2,
+        Sm50IaInputElement, Sm50ShaderCommonData, Sm50ShaderCompilationArgumentData,
+        Sm50ShaderIaInputLayoutData, Sm50ShaderPsoGeometryShaderData, Sm50ShaderPsoPixelShaderData,
+        Sm50ShaderPsoTessellatorData, Sm50ShaderPsoVertexShaderData, Sm50ShaderRootSignatureData,
     },
 };
 use winemetal_wire::{
@@ -2173,7 +2173,28 @@ unsafe fn build_vertex_pso(
         bytecode: rs_ptr,
         bytecode_length: rs_len,
     };
-    // SAFETY: `rootsig` is a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA` chain.
+    let (mut pixel_shader_opt, pixel_refl) =
+        reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
+    // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
+    let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
+    let live_vs_outputs = compute_live_vs_outputs(
+        vertex_bytes,
+        has_bytecode(&d.ps),
+        pixel_bytes,
+        ps_refl.used_input_mask,
+    );
+    let mut vs_pso = Sm50ShaderPsoVertexShaderData {
+        next: (&raw mut rootsig).cast(),
+        r#type: SM50_SHADER_PSO_VERTEX_SHADER,
+        live_output_scalars: live_vs_outputs,
+    };
+    let vs_args: *mut Sm50ShaderCompilationArgumentData = if live_vs_outputs == [u32::MAX; 4] {
+        (&raw mut rootsig).cast()
+    } else {
+        (&raw mut vs_pso).cast()
+    };
+    // SAFETY: `vs_args` heads a valid null-terminated `SM50_SHADER_COMPILATION_ARGUMENT_DATA`
+    // chain.
     let (vs_obj, vs_func) = unsafe {
         compile_recipe_function(
             metal,
@@ -2181,7 +2202,7 @@ unsafe fn build_vertex_pso(
             FunctionKind::Shader,
             vs_mut,
             None,
-            (&raw mut rootsig).cast(),
+            vs_args,
             &CompileTarget {
                 name: "vs_main",
                 stage: "vs",
@@ -2191,12 +2212,8 @@ unsafe fn build_vertex_pso(
     }?;
     let vertex_digest = *vs_mut.digest();
 
-    let (mut pixel_shader_opt, pixel_refl) =
-        reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
     let writes_uav = ((vertex_refl.writes_uav | pixel_refl.writes_uav) & REFL_WRITES_UAV) != 0;
     let vs_reads_texture = (vertex_refl.writes_uav & REFL_VS_READS_TEXTURE) != 0;
-    // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
-    let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
         ps_refl.has_coverage_output != 0,
         ps_refl.valid_render_targets,
@@ -2615,6 +2632,62 @@ pub const fn depth_stencil_access(
             || (front_active && stencil_face_tests(&ds.front_face, ds.stencil_read_mask))
             || (back_active && stencil_face_tests(&ds.back_face, ds.stencil_read_mask)));
     (depth_reads, depth_writes, stencil_reads, stencil_writes)
+}
+
+/// Computes the 128-bit scalar mask of VS outputs consumed by the paired PS.
+#[must_use]
+pub(super) fn compute_live_vs_outputs(
+    vs_bytes: &[u8],
+    has_ps: bool,
+    ps_bytes: &[u8],
+    ps_used_input_mask: u32,
+) -> [u32; 4] {
+    let Ok(vs_container) = Container::parse(vs_bytes) else {
+        return [u32::MAX; 4];
+    };
+    if vs_container.find(fourcc::DXIL).is_none() {
+        return [u32::MAX; 4];
+    }
+    if !has_ps {
+        return [0; 4];
+    }
+    let Ok(ps_container) = Container::parse(ps_bytes) else {
+        return [u32::MAX; 4];
+    };
+    if ps_container.find(fourcc::DXIL).is_none() {
+        return [u32::MAX; 4];
+    }
+    let (Ok(vs_out), Ok(ps_in)) = (
+        signature::output_v4(&vs_container),
+        signature::input(&ps_container),
+    ) else {
+        return [u32::MAX; 4];
+    };
+    if vs_out
+        .parameters
+        .iter()
+        .any(|q| q.system_value == 0 && q.register >= 32)
+    {
+        return [u32::MAX; 4];
+    }
+    let mut live = [0u32; 4];
+    for q in &vs_out.parameters {
+        let matched = q.system_value != 0
+            || ps_in.parameters.iter().any(|p| {
+                (p.register >= 32 || (ps_used_input_mask & (1u32 << p.register)) != 0)
+                    && p.semantic_index == q.semantic_index
+                    && p.semantic_name.eq_ignore_ascii_case(&q.semantic_name)
+            });
+        if matched && q.register < 32 {
+            for col in 0..4u32 {
+                if (q.mask & (1u8 << col)) != 0 {
+                    let bit = q.register * 4 + col;
+                    live[(bit / 32) as usize] |= 1u32 << (bit % 32);
+                }
+            }
+        }
+    }
+    live
 }
 
 #[cfg(test)]

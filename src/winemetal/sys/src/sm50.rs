@@ -16,7 +16,7 @@ use core::{
 mod abi;
 
 /// Cache-key translator format version (`AIRCONV_VERSION` in `airconv_public.h`).
-pub const AIRCONV_VERSION: u32 = 27;
+pub const AIRCONV_VERSION: u32 = 28;
 
 /// Buffer length for the emulated 64-bit atomic lock array (`ATOMIC64_LOCKS`).
 pub const ATOMIC64_LOCKS: u32 = 1 << 16;
@@ -67,6 +67,7 @@ pub const SM50_SHADER_PSO_GEOMETRY_SHADER: u32 = 6;
 pub const SM50_SHADER_PSO_TESSELLATOR: u32 = 7;
 pub const SM50_SHADER_ROOT_SIGNATURE: u32 = 8;
 pub const SM50_SHADER_ROOT_SIGNATURE2: u32 = 9;
+pub const SM50_SHADER_PSO_VERTEX_SHADER: u32 = 11;
 pub const SM50_SHADER_ARGUMENT_TYPE_MAX: u32 = 0xffff_ffff;
 
 // SM50_SHADER_METAL_VERSION
@@ -143,6 +144,7 @@ pub struct MtlPostTessellatorReflection {
 pub struct MtlPixelShaderReflection {
     pub valid_render_targets: u32,
     pub has_coverage_output: u32,
+    pub used_input_mask: u32,
 }
 
 /// The stage's part of [`MtlShaderReflection`]; `Copy` so [`MtlShaderReflection`] is.
@@ -303,6 +305,14 @@ pub struct Sm50ShaderRootSignatureData {
     pub r#type: u32,
     pub bytecode: *const c_void,
     pub bytecode_length: usize,
+}
+
+/// Vertex-shader PSO chain node (`SM50_SHADER_PSO_VERTEX_SHADER_DATA`).
+#[repr(C)]
+pub struct Sm50ShaderPsoVertexShaderData {
+    pub next: *mut c_void,
+    pub r#type: u32,
+    pub live_output_scalars: [u32; 4],
 }
 
 impl MtlSm50ShaderArgument {
@@ -545,7 +555,8 @@ const _: () = {
 
     assert!(offset_of!(MtlPixelShaderReflection, valid_render_targets) == 0);
     assert!(offset_of!(MtlPixelShaderReflection, has_coverage_output) == 4);
-    assert!(size_of::<MtlPixelShaderReflection>() == 8);
+    assert!(offset_of!(MtlPixelShaderReflection, used_input_mask) == 8);
+    assert!(size_of::<MtlPixelShaderReflection>() == 12);
     assert!(align_of::<MtlPixelShaderReflection>() == 4);
 
     assert!(offset_of!(MtlShaderReflectionUnion, threadgroup_size) == 0);
@@ -667,6 +678,12 @@ const _: () = {
     assert!(offset_of!(Sm50ShaderRootSignatureData, bytecode_length) == 24);
     assert!(size_of::<Sm50ShaderRootSignatureData>() == 32);
     assert!(align_of::<Sm50ShaderRootSignatureData>() == 8);
+
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, next) == 0);
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, r#type) == 8);
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, live_output_scalars) == 12);
+    assert!(size_of::<Sm50ShaderPsoVertexShaderData>() == 32);
+    assert!(align_of::<Sm50ShaderPsoVertexShaderData>() == 8);
 };
 
 #[cfg(target_pointer_width = "32")]
@@ -736,6 +753,12 @@ const _: () = {
     assert!(offset_of!(Sm50ShaderRootSignatureData, bytecode_length) == 12);
     assert!(size_of::<Sm50ShaderRootSignatureData>() == 16);
     assert!(align_of::<Sm50ShaderRootSignatureData>() == 4);
+
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, next) == 0);
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, r#type) == 4);
+    assert!(offset_of!(Sm50ShaderPsoVertexShaderData, live_output_scalars) == 8);
+    assert!(size_of::<Sm50ShaderPsoVertexShaderData>() == 24);
+    assert!(align_of::<Sm50ShaderPsoVertexShaderData>() == 4);
 };
 
 #[cfg(test)]
