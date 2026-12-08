@@ -153,6 +153,7 @@ fn new_test_allocator(list_type: u32) -> *mut Allocator {
         kept_textures: Vec::new(),
         kept_psos: Vec::with_capacity(64),
         last_kept_pso: 0,
+        kept_pso_filter: [0; 64],
         clear_uav: None,
         clear_rtv: None,
         copy_temp_allocator: None,
@@ -1539,6 +1540,146 @@ fn draw_without_ps_skips_fragment_buffers_and_rebinds_on_ps_switch() {
     );
 
     list.root_sig_graphics = ptr::null_mut();
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+}
+
+#[test]
+fn root_argument_cached_ping_pong_reuses_offsets_and_invalidates_on_root_sig_change() {
+    use crate::{
+        abi::vtbl::ID3D12RootSignatureVtbl,
+        list::draw::encode_root_argument_cached,
+        root_signature::{QwordOffsets, object::RootSignature},
+    };
+
+    let alloc = new_test_allocator(D3D12_COMMAND_LIST_TYPE_DIRECT);
+    // SAFETY: placeholder vtable larger than `ID3D12RootSignatureVtbl`.
+    let rs_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12RootSignatureVtbl>() };
+    let make_rs = || {
+        Box::new(RootSignature {
+            vtbl: rs_vtbl,
+            com: ComObject::with_initial_ref(),
+            private_data: PrivateData::default(),
+            device: ptr::null_mut(),
+            blob: Box::new([]),
+            qword_offsets: QwordOffsets {
+                parameters: vec![0, 1],
+                total: 4,
+                heaps: u32::MAX,
+                lock: 3,
+            },
+            static_samplers: Box::new([]),
+            flags: 0,
+            sha1: [0; 20],
+        })
+    };
+    let mut root_sig_a = make_rs();
+    let mut root_sig_b = make_rs();
+
+    let mut raw_list: *mut c_void = ptr::null_mut();
+    let iid = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    // SAFETY: creating a recording command list over `alloc`.
+    let hr = unsafe {
+        create_command_list(
+            ptr::null_mut(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            ptr::null_mut(),
+            (&raw const iid).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `raw_list` and `alloc` are uniquely held in this test.
+    let list = unsafe { &mut *raw_list.cast::<List>() };
+    // SAFETY: `alloc` is valid.
+    let alloc_ref = unsafe { &mut *alloc };
+
+    // A -> B -> A -> B ping-pong via `encode_root_argument_cached`.
+    let mut staging_a = [0_u64; 64];
+    staging_a[..4].copy_from_slice(&[0x11, 0x22, 0x33, 0x44]);
+    let mut staging_b = [0_u64; 64];
+    staging_b[..4].copy_from_slice(&[0xAA, 0xBB, 0xCC, 0xDD]);
+
+    let first_a = encode_root_argument_cached(
+        &mut list.gpu_graphics_root_cache,
+        &mut list.gpu_graphics_root_cache_next,
+        alloc_ref,
+        &root_sig_a,
+        &staging_a,
+    );
+    let heap_after_a = alloc_ref.gpu_heap_offset;
+    assert_eq!(first_a, 0);
+    assert_eq!(heap_after_a, 32);
+
+    let first_b = encode_root_argument_cached(
+        &mut list.gpu_graphics_root_cache,
+        &mut list.gpu_graphics_root_cache_next,
+        alloc_ref,
+        &root_sig_b,
+        &staging_b,
+    );
+    let heap_after_b = alloc_ref.gpu_heap_offset;
+    assert_eq!(first_b, 64);
+    assert_eq!(heap_after_b, 96);
+
+    // Ping-pong back to A and B: must hit cached slots without advancing `gpu_heap_offset`.
+    let second_a = encode_root_argument_cached(
+        &mut list.gpu_graphics_root_cache,
+        &mut list.gpu_graphics_root_cache_next,
+        alloc_ref,
+        &root_sig_a,
+        &staging_a,
+    );
+    assert_eq!(second_a, first_a);
+    assert_eq!(alloc_ref.gpu_heap_offset, heap_after_b);
+
+    let second_b = encode_root_argument_cached(
+        &mut list.gpu_graphics_root_cache,
+        &mut list.gpu_graphics_root_cache_next,
+        alloc_ref,
+        &root_sig_b,
+        &staging_b,
+    );
+    assert_eq!(second_b, first_b);
+    assert_eq!(alloc_ref.gpu_heap_offset, heap_after_b);
+
+    // `SetGraphicsRootSignature` invalidates `gpu_graphics_root_cache`.
+    // SAFETY: `raw_list` and `root_sig_a` are valid pointers.
+    unsafe {
+        crate::list::state::set_graphics_root_signature(raw_list, (&raw mut *root_sig_a).cast());
+    }
+    assert_eq!(list.gpu_graphics_root_cache_next, 0);
+    assert!(
+        list.gpu_graphics_root_cache
+            .iter()
+            .all(|&(rs, off, qw)| rs.is_null() && off == 0 && qw == 0)
+    );
+    // Changing to `root_sig_b` keeps cache cleared prior to encoding.
+    // SAFETY: `raw_list` and `root_sig_b` are valid pointers.
+    unsafe {
+        crate::list::state::set_graphics_root_signature(raw_list, (&raw mut *root_sig_b).cast());
+    }
+    let post_reset_b = encode_root_argument_cached(
+        &mut list.gpu_graphics_root_cache,
+        &mut list.gpu_graphics_root_cache_next,
+        alloc_ref,
+        &root_sig_b,
+        &staging_b,
+    );
+    assert!(post_reset_b > first_b);
+    assert!(alloc_ref.gpu_heap_offset > heap_after_b);
+
+    // Release the private COM ref held by `list.root_sig_graphics` before dropping `root_sig_b`.
+    // SAFETY: `raw_list` is valid.
+    unsafe {
+        crate::list::state::set_graphics_root_signature(raw_list, ptr::null_mut());
+    }
     // SAFETY: `raw_list` is recording on `alloc`.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
     // SAFETY: `raw_list` is a valid `List` COM pointer.

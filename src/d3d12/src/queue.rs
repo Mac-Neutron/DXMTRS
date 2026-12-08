@@ -275,6 +275,7 @@ struct InflightCommandBuffer {
     sample_values: Vec<(u32, u32, u32)>,
     pending_scatter: Vec<PendingScatter>,
     retained_objs: Vec<Obj>,
+    retained_obj_filter: [u64; 32],
     retained_host_bufs: Vec<RetainedHostBuffer>,
 }
 
@@ -306,6 +307,7 @@ impl InflightCommandBuffer {
             sample_values: Vec::new(),
             pending_scatter: Vec::new(),
             retained_objs: Vec::new(),
+            retained_obj_filter: [0; 32],
             retained_host_bufs: Vec::new(),
         }
     }
@@ -336,7 +338,28 @@ impl InflightCommandBuffer {
         self.sample_values.clear();
         self.pending_scatter.clear();
         self.retained_objs.clear();
+        self.retained_obj_filter = [0; 32];
         self.retained_host_bufs.clear();
+    }
+
+    /// Retains `handle` once per in-flight command buffer via `retained_obj_filter`.
+    ///
+    /// # Safety
+    ///
+    /// `handle` is 0 or a live Metal object handle valid for this command buffer's lifetime.
+    unsafe fn retain_handle(&mut self, handle: u64) {
+        if handle == 0 {
+            return;
+        }
+        let slot = usize::try_from(((handle >> 4) ^ (handle >> 12)) & 31).unwrap_or(0);
+        if self.retained_obj_filter[slot] == handle {
+            return;
+        }
+        // SAFETY: caller contract guarantees `handle` is a live Metal object handle.
+        if let Some(obj) = unsafe { Obj::retain(handle) } {
+            self.retained_obj_filter[slot] = handle;
+            self.retained_objs.push(obj);
+        }
     }
 
     const fn ring_sampling(
@@ -1404,12 +1427,12 @@ impl Queue {
                 let h = item.results_obj.handle();
                 if h != 0 {
                     unique_handles.push(h);
-                    // SAFETY: `item.results_obj` is a live `MTLBuffer`.
-                    if let Some(cloned) = unsafe { Obj::retain(h) } {
-                        inflight.retained_objs.push(cloned);
-                    }
                 }
             }
+        }
+        for &h in &unique_handles {
+            // SAFETY: each handle came from a live `item.results_obj` `MTLBuffer`.
+            unsafe { inflight.retain_handle(h) };
         }
         let scatter_fence =
             commit
@@ -1768,13 +1791,9 @@ impl Queue {
         }
         // SAFETY: `pc.src_handle` and `pc.dst_handle` are live `MTLTexture` handles kept alive by
         // `pc.src_tex` and `pc.dst_tex`.
-        if let Some(src_obj) = unsafe { Obj::retain(pc.src_handle) } {
-            inflight.retained_objs.push(src_obj);
-        }
+        unsafe { inflight.retain_handle(pc.src_handle) };
         // SAFETY: see above.
-        if let Some(dst_obj) = unsafe { Obj::retain(pc.dst_handle) } {
-            inflight.retained_objs.push(dst_obj);
-        }
+        unsafe { inflight.retain_handle(pc.dst_handle) };
         // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer`.
         let encoder = unsafe { MTLCommandBuffer_blitCommandEncoder(cmdbuf_handle) };
         if encoder == 0 {
@@ -3016,9 +3035,7 @@ impl Queue {
                             let blit_ref = unsafe { &*blit };
                             for obj in &blit_ref.retained_objs {
                                 // SAFETY: `obj` is a live `MTLBuffer`.
-                                if let Some(cloned) = unsafe { Obj::retain(obj.handle()) } {
-                                    inflight.retained_objs.push(cloned);
-                                }
+                                unsafe { inflight.retain_handle(obj.handle()) };
                             }
                             // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer`.
                             let deferred_enc =
@@ -3115,9 +3132,7 @@ impl Queue {
                         }
                         for obj in &data.retained_objs {
                             // SAFETY: `obj` is a live `MTLBuffer`.
-                            if let Some(cloned) = unsafe { Obj::retain(obj.handle()) } {
-                                inflight.retained_objs.push(cloned);
-                            }
+                            unsafe { inflight.retain_handle(obj.handle()) };
                         }
                         for &m in &commit.merge.merged {
                             // SAFETY: `m` is a valid encoder header in `lists`.
@@ -3127,9 +3142,7 @@ impl Queue {
                                 let m_blit = unsafe { &*m.cast::<BlitEncoderData>() };
                                 for obj in &m_blit.retained_objs {
                                     // SAFETY: `obj` is a live `MTLBuffer`.
-                                    if let Some(cloned) = unsafe { Obj::retain(obj.handle()) } {
-                                        inflight.retained_objs.push(cloned);
-                                    }
+                                    unsafe { inflight.retain_handle(obj.handle()) };
                                 }
                             }
                         }
@@ -4583,9 +4596,7 @@ impl Queue {
                         .is_some_and(|t| Arc::ptr_eq(t, &pc.dst_tex))
                 {
                     // SAFETY: `pc.src_handle` is kept alive by `pc.src_tex`.
-                    if let Some(obj) = unsafe { Obj::retain(pc.src_handle) } {
-                        inflight.retained_objs.push(obj);
-                    }
+                    unsafe { inflight.retain_handle(pc.src_handle) };
                     forwarded_src = Some(pc.src_tex);
                     crate::count!("#deferred present copies elided", 1);
                 } else {

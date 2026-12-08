@@ -1,8 +1,15 @@
 //! Slot 38: a PE render command list on a render command encoder.
 
+#[cfg(target_arch = "aarch64")]
+use core::cell::Cell;
 use core::{ffi::c_void, mem::MaybeUninit};
 
-use objc2::{extern_methods, runtime::ProtocolObject};
+#[cfg(target_arch = "aarch64")]
+use objc2::runtime::{AnyClass, Sel};
+use objc2::{
+    extern_methods,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBarrierScope, MTLBuffer, MTLCullMode, MTLDepthClipMode, MTLFence, MTLIndexType,
@@ -55,7 +62,12 @@ use winemetal_wire::{
     WmtcmdRenderSetviewports, WmtcmdRenderSetvisibilitymode, WmtcmdRenderUseresource,
 };
 
-use super::{BufferAction, BufferCache, body, range, raw, size};
+#[cfg(target_arch = "aarch64")]
+use super::imp::{ClassImpCache, res_imp};
+use super::{
+    BufferAction, BufferCache, SamplerCache, TextureCache, UseResourceCache, body, imp::raw_obj,
+    range, raw, size,
+};
 use crate::{
     ffi::{AbortOnPanic, STATUS_SUCCESS, mem_ref, params},
     float_cast::u64_to_usize,
@@ -99,6 +111,11 @@ struct RenderState {
     fragment_buffers: BufferCache,
     mesh_buffers: BufferCache,
     object_buffers: BufferCache,
+    use_resources: UseResourceCache,
+    vertex_textures: TextureCache,
+    fragment_textures: TextureCache,
+    vertex_samplers: SamplerCache,
+    fragment_samplers: SamplerCache,
     pso: u64,
     dss: u64,
     stencil_ref: u32,
@@ -126,6 +143,11 @@ impl RenderState {
             fragment_buffers: BufferCache::new(),
             mesh_buffers: BufferCache::new(),
             object_buffers: BufferCache::new(),
+            use_resources: UseResourceCache::new(),
+            vertex_textures: TextureCache::new(),
+            fragment_textures: TextureCache::new(),
+            vertex_samplers: SamplerCache::new(),
+            fragment_samplers: SamplerCache::new(),
             pso: u64::MAX,
             dss: u64::MAX,
             stencil_ref: u32::MAX,
@@ -241,13 +263,22 @@ pub unsafe extern "C-unwind" fn encode_commands(args: *mut c_void) -> i32 {
     let mut counted = histogram::list(Kind::Render);
     // SAFETY: the caller's contract.
     unsafe { histogram::dump(&Kind::Render, p.cmd_head) };
-    // SAFETY: the caller's contract.
-    unsafe {
-        encode_slice(encoder, p.cmd_head, |ty| {
-            if let Some(list) = counted.as_mut() {
-                list.record(ty);
-            }
-        });
+    let mut on_cmd = |ty| {
+        if let Some(list) = counted.as_mut() {
+            list.record(ty);
+        }
+    };
+    if let Some(imps) = RenderImps::for_encoder(encoder) {
+        let direct = DirectRender {
+            raw: core::ptr::from_ref(encoder).cast::<AnyObject>().cast_mut(),
+            fallback: encoder,
+            imps,
+        };
+        // SAFETY: `direct` wraps the live `encoder` and the caller guarantees `p.cmd_head`.
+        unsafe { encode_slice(&direct, p.cmd_head, &mut on_cmd) };
+    } else {
+        // SAFETY: the caller's contract.
+        unsafe { encode_slice(encoder, p.cmd_head, &mut on_cmd) };
     }
     histogram::finish(counted);
     STATUS_SUCCESS
@@ -797,6 +828,512 @@ impl RenderSink for Encoder {
     }
 }
 
+type ImpObjUsizeUsize = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, usize, usize);
+type ImpUsizeUsize = unsafe extern "C" fn(*mut AnyObject, Sel, usize, usize);
+type ImpBytes = unsafe extern "C" fn(*mut AnyObject, Sel, *const c_void, usize, usize);
+type ImpObjUsize = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, usize);
+type ImpUsize = unsafe extern "C" fn(*mut AnyObject, Sel, usize);
+type ImpF32x3 = unsafe extern "C" fn(*mut AnyObject, Sel, f32, f32, f32);
+type ImpViewports = unsafe extern "C" fn(*mut AnyObject, Sel, *const MTLViewport, usize);
+type ImpViewport = unsafe extern "C" fn(*mut AnyObject, Sel, MTLViewport);
+type ImpScissors = unsafe extern "C" fn(*mut AnyObject, Sel, *const MTLScissorRect, usize);
+type ImpScissor = unsafe extern "C" fn(*mut AnyObject, Sel, MTLScissorRect);
+type ImpObj = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+type ImpU32 = unsafe extern "C" fn(*mut AnyObject, Sel, u32);
+type ImpF32x4 = unsafe extern "C" fn(*mut AnyObject, Sel, f32, f32, f32, f32);
+type ImpDraw = unsafe extern "C" fn(*mut AnyObject, Sel, usize, usize, usize, usize, usize);
+type ImpDrawIndexed = unsafe extern "C" fn(
+    *mut AnyObject,
+    Sel,
+    usize,
+    usize,
+    usize,
+    *mut AnyObject,
+    usize,
+    usize,
+    isize,
+    usize,
+);
+type ImpDrawIndirect = unsafe extern "C" fn(*mut AnyObject, Sel, usize, *mut AnyObject, usize);
+type ImpDrawIndexedIndirect = unsafe extern "C" fn(
+    *mut AnyObject,
+    Sel,
+    usize,
+    usize,
+    *mut AnyObject,
+    usize,
+    *mut AnyObject,
+    usize,
+);
+type ImpBarrier = unsafe extern "C" fn(*mut AnyObject, Sel, usize, usize, usize);
+
+/// Resolved Objective-C `(Sel, IMP)` pairs for hot `MTLRenderCommandEncoder` selectors.
+struct RenderImps {
+    use_resource: (Sel, ImpObjUsizeUsize),
+    set_vertex_buffer: (Sel, ImpObjUsizeUsize),
+    set_fragment_buffer: (Sel, ImpObjUsizeUsize),
+    set_vertex_buffer_offset: (Sel, ImpUsizeUsize),
+    set_fragment_buffer_offset: (Sel, ImpUsizeUsize),
+    set_vertex_bytes: (Sel, ImpBytes),
+    set_fragment_bytes: (Sel, ImpBytes),
+    set_vertex_texture: (Sel, ImpObjUsize),
+    set_fragment_texture: (Sel, ImpObjUsize),
+    set_vertex_sampler: (Sel, ImpObjUsize),
+    set_fragment_sampler: (Sel, ImpObjUsize),
+    set_triangle_fill_mode: (Sel, ImpUsize),
+    set_cull_mode: (Sel, ImpUsize),
+    set_depth_clip_mode: (Sel, ImpUsize),
+    set_depth_bias: (Sel, ImpF32x3),
+    set_front_facing_winding: (Sel, ImpUsize),
+    set_viewports: (Sel, ImpViewports),
+    set_viewport: (Sel, ImpViewport),
+    set_scissor_rects: (Sel, ImpScissors),
+    set_scissor_rect: (Sel, ImpScissor),
+    set_pso: (Sel, ImpObj),
+    set_dss: (Sel, ImpObj),
+    set_stencil_ref: (Sel, ImpU32),
+    set_blend_color: (Sel, ImpF32x4),
+    set_visibility_mode: (Sel, ImpUsizeUsize),
+    draw_primitives: (Sel, ImpDraw),
+    draw_indexed_primitives: (Sel, ImpDrawIndexed),
+    draw_indirect_primitives: (Sel, ImpDrawIndirect),
+    draw_indexed_indirect_primitives: (Sel, ImpDrawIndexedIndirect),
+    memory_barrier: (Sel, ImpBarrier),
+    wait_for_fence: (Sel, ImpObjUsize),
+    update_fence: (Sel, ImpObjUsize),
+    set_mesh_buffer: Option<(Sel, ImpObjUsizeUsize)>,
+    set_object_buffer: Option<(Sel, ImpObjUsizeUsize)>,
+    set_mesh_buffer_offset: Option<(Sel, ImpUsizeUsize)>,
+    set_object_buffer_offset: Option<(Sel, ImpUsizeUsize)>,
+}
+
+#[cfg(target_arch = "aarch64")]
+static RENDER_IMPS_CACHE: ClassImpCache<RenderImps> = ClassImpCache::new();
+
+#[cfg(target_arch = "aarch64")]
+type RenderTlsSlot = Cell<(usize, Option<&'static RenderImps>)>;
+
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static RENDER_IMPS_TLS: RenderTlsSlot = const { Cell::new((0, None)) };
+}
+
+impl RenderImps {
+    fn for_encoder(encoder: &Encoder) -> Option<&'static Self> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            RENDER_IMPS_CACHE.get(&RENDER_IMPS_TLS, encoder, Self::resolve)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = encoder;
+            None
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn resolve(cls: &AnyClass) -> Option<Self> {
+        Some(Self {
+            use_resource: res_imp!(cls, c"useResource:usage:stages:")?,
+            set_vertex_buffer: res_imp!(cls, c"setVertexBuffer:offset:atIndex:")?,
+            set_fragment_buffer: res_imp!(cls, c"setFragmentBuffer:offset:atIndex:")?,
+            set_vertex_buffer_offset: res_imp!(cls, c"setVertexBufferOffset:atIndex:")?,
+            set_fragment_buffer_offset: res_imp!(cls, c"setFragmentBufferOffset:atIndex:")?,
+            set_vertex_bytes: res_imp!(cls, c"setVertexBytes:length:atIndex:")?,
+            set_fragment_bytes: res_imp!(cls, c"setFragmentBytes:length:atIndex:")?,
+            set_vertex_texture: res_imp!(cls, c"setVertexTexture:atIndex:")?,
+            set_fragment_texture: res_imp!(cls, c"setFragmentTexture:atIndex:")?,
+            set_vertex_sampler: res_imp!(cls, c"setVertexSamplerState:atIndex:")?,
+            set_fragment_sampler: res_imp!(cls, c"setFragmentSamplerState:atIndex:")?,
+            set_triangle_fill_mode: res_imp!(cls, c"setTriangleFillMode:")?,
+            set_cull_mode: res_imp!(cls, c"setCullMode:")?,
+            set_depth_clip_mode: res_imp!(cls, c"setDepthClipMode:")?,
+            set_depth_bias: res_imp!(cls, c"setDepthBias:slopeScale:clamp:")?,
+            set_front_facing_winding: res_imp!(cls, c"setFrontFacingWinding:")?,
+            set_viewports: res_imp!(cls, c"setViewports:count:")?,
+            set_viewport: res_imp!(cls, c"setViewport:")?,
+            set_scissor_rects: res_imp!(cls, c"setScissorRects:count:")?,
+            set_scissor_rect: res_imp!(cls, c"setScissorRect:")?,
+            set_pso: res_imp!(cls, c"setRenderPipelineState:")?,
+            set_dss: res_imp!(cls, c"setDepthStencilState:")?,
+            set_stencil_ref: res_imp!(cls, c"setStencilReferenceValue:")?,
+            set_blend_color: res_imp!(cls, c"setBlendColorRed:green:blue:alpha:")?,
+            set_visibility_mode: res_imp!(cls, c"setVisibilityResultMode:offset:")?,
+            draw_primitives: res_imp!(
+                cls,
+                c"drawPrimitives:vertexStart:vertexCount:instanceCount:baseInstance:"
+            )?,
+            draw_indexed_primitives: res_imp!(
+                cls,
+                c"drawIndexedPrimitives:indexCount:indexType:indexBuffer:indexBufferOffset:instanceCount:baseVertex:baseInstance:"
+            )?,
+            draw_indirect_primitives: res_imp!(
+                cls,
+                c"drawPrimitives:indirectBuffer:indirectBufferOffset:"
+            )?,
+            draw_indexed_indirect_primitives: res_imp!(
+                cls,
+                c"drawIndexedPrimitives:indexType:indexBuffer:indexBufferOffset:indirectBuffer:indirectBufferOffset:"
+            )?,
+            memory_barrier: res_imp!(
+                cls,
+                c"memoryBarrierWithScope:afterStages:beforeStages:"
+            )?,
+            wait_for_fence: res_imp!(cls, c"waitForFence:beforeStages:")?,
+            update_fence: res_imp!(cls, c"updateFence:afterStages:")?,
+            set_mesh_buffer: res_imp!(cls, c"setMeshBuffer:offset:atIndex:"),
+            set_object_buffer: res_imp!(cls, c"setObjectBuffer:offset:atIndex:"),
+            set_mesh_buffer_offset: res_imp!(cls, c"setMeshBufferOffset:atIndex:"),
+            set_object_buffer_offset: res_imp!(cls, c"setObjectBufferOffset:atIndex:"),
+        })
+    }
+}
+
+/// Render encoder sink dispatching hot methods directly through cached `(Sel, IMP)` pairs.
+struct DirectRender<'a> {
+    raw: *mut AnyObject,
+    fallback: &'a Encoder,
+    imps: &'a RenderImps,
+}
+
+impl RenderSink for DirectRender<'_> {
+    unsafe fn use_resource(&self, resource: u64, usage: MTLResourceUsage, stages: MTLRenderStages) {
+        let (sel, imp) = self.imps.use_resource;
+        // SAFETY: `self.raw` is a live encoder of the cached class and `resource` is 0 or live.
+        unsafe { imp(self.raw, sel, raw_obj(resource), usage.0, stages.0) };
+    }
+
+    unsafe fn set_stage_buffer(
+        &self,
+        stage: BufferStage,
+        buffer: u64,
+        offset: usize,
+        index: usize,
+    ) {
+        match stage {
+            BufferStage::Vertex => {
+                let (sel, imp) = self.imps.set_vertex_buffer;
+                // SAFETY: caller contract guarantees live encoder, buffer, offset, and index.
+                unsafe { imp(self.raw, sel, raw_obj(buffer), offset, index) };
+            }
+            BufferStage::Fragment => {
+                let (sel, imp) = self.imps.set_fragment_buffer;
+                // SAFETY: caller contract guarantees live encoder, buffer, offset, and index.
+                unsafe { imp(self.raw, sel, raw_obj(buffer), offset, index) };
+            }
+            BufferStage::Mesh => {
+                if let Some((sel, imp)) = self.imps.set_mesh_buffer {
+                    // SAFETY: caller contract guarantees live encoder, buffer, offset, and index.
+                    unsafe { imp(self.raw, sel, raw_obj(buffer), offset, index) };
+                } else {
+                    // SAFETY: fallback to typed `objc_msgSend` when mesh selector is absent.
+                    unsafe { self.fallback.set_stage_buffer(stage, buffer, offset, index) };
+                }
+            }
+            BufferStage::Object => {
+                if let Some((sel, imp)) = self.imps.set_object_buffer {
+                    // SAFETY: caller contract guarantees live encoder, buffer, offset, and index.
+                    unsafe { imp(self.raw, sel, raw_obj(buffer), offset, index) };
+                } else {
+                    // SAFETY: fallback to typed `objc_msgSend` when object selector is absent.
+                    unsafe { self.fallback.set_stage_buffer(stage, buffer, offset, index) };
+                }
+            }
+        }
+    }
+
+    unsafe fn set_stage_buffer_offset(&self, stage: BufferStage, offset: usize, index: usize) {
+        match stage {
+            BufferStage::Vertex => {
+                let (sel, imp) = self.imps.set_vertex_buffer_offset;
+                // SAFETY: caller contract guarantees live encoder, offset, and index.
+                unsafe { imp(self.raw, sel, offset, index) };
+            }
+            BufferStage::Fragment => {
+                let (sel, imp) = self.imps.set_fragment_buffer_offset;
+                // SAFETY: caller contract guarantees live encoder, offset, and index.
+                unsafe { imp(self.raw, sel, offset, index) };
+            }
+            BufferStage::Mesh => {
+                if let Some((sel, imp)) = self.imps.set_mesh_buffer_offset {
+                    // SAFETY: caller contract guarantees live encoder, offset, and index.
+                    unsafe { imp(self.raw, sel, offset, index) };
+                } else {
+                    // SAFETY: fallback to typed `objc_msgSend`.
+                    unsafe { self.fallback.set_stage_buffer_offset(stage, offset, index) };
+                }
+            }
+            BufferStage::Object => {
+                if let Some((sel, imp)) = self.imps.set_object_buffer_offset {
+                    // SAFETY: caller contract guarantees live encoder, offset, and index.
+                    unsafe { imp(self.raw, sel, offset, index) };
+                } else {
+                    // SAFETY: fallback to typed `objc_msgSend`.
+                    unsafe { self.fallback.set_stage_buffer_offset(stage, offset, index) };
+                }
+            }
+        }
+    }
+
+    unsafe fn set_stage_bytes(
+        &self,
+        stage: BufferStage,
+        bytes: *const c_void,
+        length: usize,
+        index: usize,
+    ) {
+        match stage {
+            BufferStage::Vertex => {
+                let (sel, imp) = self.imps.set_vertex_bytes;
+                // SAFETY: caller guarantees `bytes` is readable for `length` and valid `index`.
+                unsafe { imp(self.raw, sel, bytes, length, index) };
+            }
+            BufferStage::Fragment => {
+                let (sel, imp) = self.imps.set_fragment_bytes;
+                // SAFETY: caller guarantees `bytes` is readable for `length` and valid `index`.
+                unsafe { imp(self.raw, sel, bytes, length, index) };
+            }
+            BufferStage::Mesh | BufferStage::Object => {}
+        }
+    }
+
+    unsafe fn set_vertex_texture(&self, texture: u64, index: usize) {
+        let (sel, imp) = self.imps.set_vertex_texture;
+        // SAFETY: caller guarantees live encoder, texture handle (or 0), and index.
+        unsafe { imp(self.raw, sel, raw_obj(texture), index) };
+    }
+
+    unsafe fn set_vertex_sampler(&self, sampler: u64, index: usize) {
+        let (sel, imp) = self.imps.set_vertex_sampler;
+        // SAFETY: caller guarantees live encoder, sampler handle (or 0), and index.
+        unsafe { imp(self.raw, sel, raw_obj(sampler), index) };
+    }
+
+    unsafe fn set_fragment_texture(&self, texture: u64, index: usize) {
+        let (sel, imp) = self.imps.set_fragment_texture;
+        // SAFETY: caller guarantees live encoder, texture handle (or 0), and index.
+        unsafe { imp(self.raw, sel, raw_obj(texture), index) };
+    }
+
+    unsafe fn set_fragment_sampler(&self, sampler: u64, index: usize) {
+        let (sel, imp) = self.imps.set_fragment_sampler;
+        // SAFETY: caller guarantees live encoder, sampler handle (or 0), and index.
+        unsafe { imp(self.raw, sel, raw_obj(sampler), index) };
+    }
+
+    fn set_triangle_fill_mode(&self, mode: MTLTriangleFillMode) {
+        let (sel, imp) = self.imps.set_triangle_fill_mode;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, mode.0) };
+    }
+
+    fn set_cull_mode(&self, mode: MTLCullMode) {
+        let (sel, imp) = self.imps.set_cull_mode;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, mode.0) };
+    }
+
+    fn set_depth_clip_mode(&self, mode: MTLDepthClipMode) {
+        let (sel, imp) = self.imps.set_depth_clip_mode;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, mode.0) };
+    }
+
+    fn set_depth_bias(&self, depth_bias: f32, slope_scale: f32, clamp: f32) {
+        let (sel, imp) = self.imps.set_depth_bias;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, depth_bias, slope_scale, clamp) };
+    }
+
+    fn set_front_facing_winding(&self, winding: MTLWinding) {
+        let (sel, imp) = self.imps.set_front_facing_winding;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, winding.0) };
+    }
+
+    unsafe fn set_viewports(&self, viewports: *const MTLViewport, count: usize) {
+        let (sel, imp) = self.imps.set_viewports;
+        // SAFETY: caller guarantees `viewports` points to `count` `MTLViewport` entries.
+        unsafe { imp(self.raw, sel, viewports, count) };
+    }
+
+    fn set_viewport(&self, viewport: MTLViewport) {
+        let (sel, imp) = self.imps.set_viewport;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, viewport) };
+    }
+
+    unsafe fn set_scissor_rects(&self, rects: *const MTLScissorRect, count: usize) {
+        let (sel, imp) = self.imps.set_scissor_rects;
+        // SAFETY: caller guarantees `rects` points to `count` `MTLScissorRect` entries.
+        unsafe { imp(self.raw, sel, rects, count) };
+    }
+
+    fn set_scissor_rect(&self, rect: MTLScissorRect) {
+        let (sel, imp) = self.imps.set_scissor_rect;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, rect) };
+    }
+
+    unsafe fn set_pso(&self, pso: u64) {
+        let (sel, imp) = self.imps.set_pso;
+        // SAFETY: caller guarantees `pso` is 0 or a live `MTLRenderPipelineState`.
+        unsafe { imp(self.raw, sel, raw_obj(pso)) };
+    }
+
+    unsafe fn set_dss(&self, dss: u64) {
+        let (sel, imp) = self.imps.set_dss;
+        // SAFETY: caller guarantees `dss` is 0 or a live `MTLDepthStencilState`.
+        unsafe { imp(self.raw, sel, raw_obj(dss)) };
+    }
+
+    fn set_stencil_ref(&self, sref: u32) {
+        let (sel, imp) = self.imps.set_stencil_ref;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, sref) };
+    }
+
+    fn set_blend_color(&self, red: f32, green: f32, blue: f32, alpha: f32) {
+        let (sel, imp) = self.imps.set_blend_color;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, red, green, blue, alpha) };
+    }
+
+    fn set_visibility_mode(&self, mode: MTLVisibilityResultMode, offset: usize) {
+        let (sel, imp) = self.imps.set_visibility_mode;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe { imp(self.raw, sel, mode.0, offset) };
+    }
+
+    unsafe fn draw_primitives(&self, c: &WmtcmdRenderDraw) {
+        let (sel, imp) = self.imps.draw_primitives;
+        // SAFETY: caller guarantees valid draw arguments matching the C call.
+        unsafe {
+            imp(
+                self.raw,
+                sel,
+                usize::from(c.primitive_type),
+                u64_to_usize(c.vertex_start),
+                u64_to_usize(c.vertex_count),
+                c.instance_count as usize,
+                c.base_instance as usize,
+            );
+        }
+    }
+
+    unsafe fn draw_indexed_primitives(&self, c: &WmtcmdRenderDrawIndexed) {
+        let (sel, imp) = self.imps.draw_indexed_primitives;
+        // SAFETY: caller guarantees valid indexed draw arguments and live `index_buffer`.
+        unsafe {
+            imp(
+                self.raw,
+                sel,
+                usize::from(c.primitive_type),
+                u64_to_usize(c.index_count),
+                usize::from(c.index_type),
+                raw_obj(c.index_buffer),
+                u64_to_usize(c.index_buffer_offset),
+                c.instance_count as usize,
+                c.base_vertex as isize,
+                c.base_instance as usize,
+            );
+        }
+    }
+
+    unsafe fn draw_indirect_primitives(&self, c: &WmtcmdRenderDrawIndirect) {
+        let (sel, imp) = self.imps.draw_indirect_primitives;
+        // SAFETY: caller guarantees valid indirect draw arguments and live buffer.
+        unsafe {
+            imp(
+                self.raw,
+                sel,
+                usize::from(c.primitive_type),
+                raw_obj(c.indirect_args_buffer),
+                u64_to_usize(c.indirect_args_offset),
+            );
+        }
+    }
+
+    unsafe fn draw_indexed_indirect_primitives(&self, c: &WmtcmdRenderDrawIndexedIndirect) {
+        let (sel, imp) = self.imps.draw_indexed_indirect_primitives;
+        // SAFETY: caller guarantees valid indirect indexed draw arguments and live buffers.
+        unsafe {
+            imp(
+                self.raw,
+                sel,
+                usize::from(c.primitive_type),
+                usize::from(c.index_type),
+                raw_obj(c.index_buffer),
+                u64_to_usize(c.index_buffer_offset),
+                raw_obj(c.indirect_args_buffer),
+                u64_to_usize(c.indirect_args_offset),
+            );
+        }
+    }
+
+    fn draw_mesh_tg(&self, c: &WmtcmdRenderDrawMeshthreadgroups) {
+        self.fallback.draw_mesh_tg(c);
+    }
+
+    unsafe fn draw_mesh_tg_indirect(&self, c: &WmtcmdRenderDrawMeshthreadgroupsIndirect) {
+        // SAFETY: caller guarantees valid indirect mesh dispatch arguments.
+        unsafe { self.fallback.draw_mesh_tg_indirect(c) };
+    }
+
+    fn draw_mesh_grid(&self, grid: MTLSize, object: MTLSize, mesh: MTLSize) {
+        self.fallback.draw_mesh_grid(grid, object, mesh);
+    }
+
+    unsafe fn draw_mesh_grid_indirect(
+        &self,
+        buffer: u64,
+        offset: u64,
+        object: MTLSize,
+        mesh_width: usize,
+    ) {
+        // SAFETY: caller guarantees valid indirect mesh grid dispatch arguments.
+        unsafe {
+            self.fallback
+                .draw_mesh_grid_indirect(buffer, offset, object, mesh_width);
+        }
+    }
+
+    fn memory_barrier(&self, c: &WmtcmdRenderMemoryBarrier) {
+        let (sel, imp) = self.imps.memory_barrier;
+        // SAFETY: `self.raw` is a live encoder of the cached class.
+        unsafe {
+            imp(
+                self.raw,
+                sel,
+                usize::from(c.scope),
+                usize::from(c.stages_after),
+                usize::from(c.stages_before),
+            );
+        }
+    }
+
+    unsafe fn wait_fence(&self, fence: u64, stages: MTLRenderStages) {
+        let (sel, imp) = self.imps.wait_for_fence;
+        // SAFETY: caller guarantees `fence` is 0 or a live `MTLFence`.
+        unsafe { imp(self.raw, sel, raw_obj(fence), stages.0) };
+    }
+
+    unsafe fn update_fence(&self, fence: u64, stages: MTLRenderStages) {
+        let (sel, imp) = self.imps.update_fence;
+        // SAFETY: caller guarantees `fence` is 0 or a live `MTLFence`.
+        unsafe { imp(self.raw, sel, raw_obj(fence), stages.0) };
+    }
+
+    fn dispatch_tile(&self, sz: MTLSize) {
+        self.fallback.dispatch_tile(sz);
+    }
+
+    unsafe fn execute_icb(&self, icb: u64, executed: NSRange) {
+        // SAFETY: caller guarantees `icb` is 0 or a live `MTLIndirectCommandBuffer`.
+        unsafe { self.fallback.execute_icb(icb, executed) };
+    }
+}
+
 /// One command on the encoder; Nop and unknown types send nothing.
 ///
 /// # Safety
@@ -810,8 +1347,13 @@ unsafe fn encode<E: RenderSink>(encoder: &E, state: &mut RenderState, ty: u16, a
             let c = unsafe { body::<WmtcmdRenderUseresource>(at) };
             let usage = MTLResourceUsage(c.usage as usize);
             let stages = MTLRenderStages(usize::from(c.stages));
-            // SAFETY: as above.
-            unsafe { encoder.use_resource(c.resource, usage, stages) };
+            if state
+                .use_resources
+                .should_send(c.resource, usage.0, stages.0)
+            {
+                // SAFETY: as above.
+                unsafe { encoder.use_resource(c.resource, usage, stages) };
+            }
         }
         WMT_RENDER_COMMAND_SET_VERTEX_BUFFER => {
             // SAFETY: the caller's contract.
@@ -852,8 +1394,11 @@ unsafe fn encode<E: RenderSink>(encoder: &E, state: &mut RenderState, ty: u16, a
         WMT_RENDER_COMMAND_SET_FRAGMENT_TEXTURE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdRenderSettexture>(at) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe { encoder.set_fragment_texture(c.texture, usize::from(c.index)) };
+            let index = usize::from(c.index);
+            if state.fragment_textures.bind(index, c.texture) {
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe { encoder.set_fragment_texture(c.texture, index) };
+            }
         }
         WMT_RENDER_COMMAND_SET_RASTERIZER_STATE => {
             // SAFETY: the caller's contract.
@@ -945,20 +1490,29 @@ unsafe fn encode<E: RenderSink>(encoder: &E, state: &mut RenderState, ty: u16, a
         WMT_RENDER_COMMAND_SET_VERTEX_TEXTURE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdRenderSettexture>(at) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe { encoder.set_vertex_texture(c.texture, usize::from(c.index)) };
+            let index = usize::from(c.index);
+            if state.vertex_textures.bind(index, c.texture) {
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe { encoder.set_vertex_texture(c.texture, index) };
+            }
         }
         WMT_RENDER_COMMAND_SET_VERTEX_SAMPLER_STATE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdRenderSetsampler>(at) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe { encoder.set_vertex_sampler(c.sampler, usize::from(c.index)) };
+            let index = usize::from(c.index);
+            if state.vertex_samplers.bind(index, c.sampler) {
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe { encoder.set_vertex_sampler(c.sampler, index) };
+            }
         }
         WMT_RENDER_COMMAND_SET_FRAGMENT_SAMPLER_STATE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdRenderSetsampler>(at) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe { encoder.set_fragment_sampler(c.sampler, usize::from(c.index)) };
+            let index = usize::from(c.index);
+            if state.fragment_samplers.bind(index, c.sampler) {
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe { encoder.set_fragment_sampler(c.sampler, index) };
+            }
         }
         WMT_RENDER_COMMAND_SET_BLEND_FACTOR_AND_STENCIL_REF => {
             // SAFETY: the caller's contract.
@@ -1248,6 +1802,11 @@ unsafe fn encode<E: RenderSink>(encoder: &E, state: &mut RenderState, ty: u16, a
             flush_visibility(encoder, state);
             // SAFETY: the C's send of the guest's values, as above.
             unsafe { encoder.execute_icb(c.indirect_command_buffer, executed) };
+            state.vertex_buffers.clear();
+            state.fragment_buffers.clear();
+            state.mesh_buffers.clear();
+            state.object_buffers.clear();
+            state.pso = u64::MAX;
         }
         _ => {}
     }

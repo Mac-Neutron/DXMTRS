@@ -1,8 +1,15 @@
 //! Slot 36: a PE blit command list on a blit command encoder.
 
+#[cfg(target_arch = "aarch64")]
+use core::cell::Cell;
 use core::ffi::c_void;
 
-use objc2::{extern_methods, runtime::ProtocolObject};
+#[cfg(target_arch = "aarch64")]
+use objc2::runtime::{AnyClass, Sel};
+use objc2::{
+    extern_methods,
+    runtime::{AnyObject, ProtocolObject},
+};
 use objc2_foundation::NSRange;
 use objc2_metal::{
     MTLBlitCommandEncoder, MTLBlitOption, MTLBuffer, MTLCounterSampleBuffer, MTLFence,
@@ -25,7 +32,9 @@ use winemetal_wire::{
     WmtcmdBlitResetcommands, WmtcmdBlitResolvecounters,
 };
 
-use super::{body, origin, range, size};
+#[cfg(target_arch = "aarch64")]
+use super::imp::{ClassImpCache, res_imp};
+use super::{body, imp::raw_obj, origin, range, size};
 use crate::{
     ffi::{AbortOnPanic, STATUS_SUCCESS, mem_ref, params},
     float_cast::u64_to_usize,
@@ -60,6 +69,7 @@ pub unsafe extern "C-unwind" fn encode_commands(args: *mut c_void) -> i32 {
     let mut counted = histogram::list(Kind::Blit);
     // SAFETY: the caller's contract.
     unsafe { histogram::dump(&Kind::Blit, p.cmd_head) };
+    let imps = BlitImps::for_encoder(encoder);
     let mut at = p.cmd_head;
     // SAFETY: as above.
     while let Some(cmd) = unsafe { mem_ref::<WmtcmdBase>(at) } {
@@ -67,7 +77,7 @@ pub unsafe extern "C-unwind" fn encode_commands(args: *mut c_void) -> i32 {
             list.record(cmd.r#type);
         }
         // SAFETY: as above.
-        unsafe { encode(encoder, cmd.r#type, at) };
+        unsafe { encode(encoder, imps, cmd.r#type, at) };
         at = cmd.next;
     }
     histogram::finish(counted);
@@ -319,52 +329,176 @@ impl RawBlit for Encoder {
     );
 }
 
+type ImpCopyB2B =
+    unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, usize, *mut AnyObject, usize, usize);
+type ImpCopyB2T = unsafe extern "C" fn(
+    *mut AnyObject,
+    Sel,
+    *mut AnyObject,
+    usize,
+    usize,
+    usize,
+    MTLSize,
+    *mut AnyObject,
+    usize,
+    usize,
+    MTLOrigin,
+);
+type ImpCopyT2T = unsafe extern "C" fn(
+    *mut AnyObject,
+    Sel,
+    *mut AnyObject,
+    usize,
+    usize,
+    MTLOrigin,
+    MTLSize,
+    *mut AnyObject,
+    usize,
+    usize,
+    MTLOrigin,
+);
+type ImpCopyTex = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, *mut AnyObject);
+type ImpFillBuf = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject, NSRange, u8);
+type ImpObj = unsafe extern "C" fn(*mut AnyObject, Sel, *mut AnyObject);
+
+/// Resolved Objective-C `(Sel, IMP)` pairs for hot `MTLBlitCommandEncoder` selectors.
+pub(super) struct BlitImps {
+    copy_b2b: (Sel, ImpCopyB2B),
+    copy_b2t: (Sel, ImpCopyB2T),
+    copy_t2t: (Sel, ImpCopyT2T),
+    copy_tex: (Sel, ImpCopyTex),
+    fill_buffer: (Sel, ImpFillBuf),
+    update_fence: (Sel, ImpObj),
+    wait_fence: (Sel, ImpObj),
+}
+
+#[cfg(target_arch = "aarch64")]
+static BLIT_IMPS_CACHE: ClassImpCache<BlitImps> = ClassImpCache::new();
+
+#[cfg(target_arch = "aarch64")]
+thread_local! {
+    static BLIT_IMPS_TLS: Cell<(usize, Option<&'static BlitImps>)> = const { Cell::new((0, None)) };
+}
+
+impl BlitImps {
+    pub(super) fn for_encoder(encoder: &Encoder) -> Option<&'static Self> {
+        #[cfg(target_arch = "aarch64")]
+        {
+            BLIT_IMPS_CACHE.get(&BLIT_IMPS_TLS, encoder, Self::resolve)
+        }
+        #[cfg(not(target_arch = "aarch64"))]
+        {
+            let _ = encoder;
+            None
+        }
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    fn resolve(cls: &AnyClass) -> Option<Self> {
+        Some(Self {
+            copy_b2b: res_imp!(
+                cls,
+                c"copyFromBuffer:sourceOffset:toBuffer:destinationOffset:size:"
+            )?,
+            copy_b2t: res_imp!(
+                cls,
+                c"copyFromBuffer:sourceOffset:sourceBytesPerRow:sourceBytesPerImage:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+            )?,
+            copy_t2t: res_imp!(
+                cls,
+                c"copyFromTexture:sourceSlice:sourceLevel:sourceOrigin:sourceSize:toTexture:destinationSlice:destinationLevel:destinationOrigin:"
+            )?,
+            copy_tex: res_imp!(cls, c"copyFromTexture:toTexture:")?,
+            fill_buffer: res_imp!(cls, c"fillBuffer:range:value:")?,
+            update_fence: res_imp!(cls, c"updateFence:")?,
+            wait_fence: res_imp!(cls, c"waitForFence:")?,
+        })
+    }
+}
+
 /// One command on the encoder; Nop and unknown types send nothing.
 ///
 /// # Safety
 ///
 /// `at` points to a live node of type `ty`, of the structure the type names, whose handles are 0
 /// or live objects of their kinds.
-unsafe fn encode(encoder: &Encoder, ty: u16, at: MemPtr) {
+pub(super) unsafe fn encode(encoder: &Encoder, imps: Option<&BlitImps>, ty: u16, at: MemPtr) {
+    let raw_enc = core::ptr::from_ref(encoder).cast::<AnyObject>().cast_mut();
     match ty {
         WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_BUFFER => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitCopyFromBufferToBuffer>(at) };
-            // SAFETY: as above.
-            let source = unsafe { obj(c.src) };
-            // SAFETY: as above.
-            let destination = unsafe { obj(c.dst) };
-            // SAFETY: the C's send of the guest's values: Metal takes them as the C's.
-            unsafe {
-                encoder.copy_buffer_to_buffer(
-                    source,
-                    u64_to_usize(c.src_offset),
-                    destination,
-                    u64_to_usize(c.dst_offset),
-                    u64_to_usize(c.copy_length),
-                );
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.copy_b2b;
+                // SAFETY: caller contract guarantees live encoder, buffers (or 0), and copy bounds.
+                unsafe {
+                    imp(
+                        raw_enc,
+                        sel,
+                        raw_obj(c.src),
+                        u64_to_usize(c.src_offset),
+                        raw_obj(c.dst),
+                        u64_to_usize(c.dst_offset),
+                        u64_to_usize(c.copy_length),
+                    );
+                }
+            } else {
+                // SAFETY: as above.
+                let source = unsafe { obj(c.src) };
+                // SAFETY: as above.
+                let destination = unsafe { obj(c.dst) };
+                // SAFETY: the C's send of the guest's values: Metal takes them as the C's.
+                unsafe {
+                    encoder.copy_buffer_to_buffer(
+                        source,
+                        u64_to_usize(c.src_offset),
+                        destination,
+                        u64_to_usize(c.dst_offset),
+                        u64_to_usize(c.copy_length),
+                    );
+                }
             }
         }
         WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_TEXTURE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitCopyFromBufferToTexture>(at) };
-            // SAFETY: as above.
-            let source = unsafe { obj(c.src) };
-            // SAFETY: as above.
-            let destination = unsafe { obj(c.dst) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe {
-                encoder.copy_buffer_to_texture(
-                    source,
-                    u64_to_usize(c.src_offset),
-                    c.bytes_per_row as usize,
-                    c.bytes_per_image as usize,
-                    size(&c.size),
-                    destination,
-                    c.slice as usize,
-                    c.level as usize,
-                    origin(&c.origin),
-                );
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.copy_b2t;
+                // SAFETY: live encoder, buffer/texture (or 0), and valid params.
+                unsafe {
+                    imp(
+                        raw_enc,
+                        sel,
+                        raw_obj(c.src),
+                        u64_to_usize(c.src_offset),
+                        c.bytes_per_row as usize,
+                        c.bytes_per_image as usize,
+                        size(&c.size),
+                        raw_obj(c.dst),
+                        c.slice as usize,
+                        c.level as usize,
+                        origin(&c.origin),
+                    );
+                }
+            } else {
+                // SAFETY: as above.
+                let source = unsafe { obj(c.src) };
+                // SAFETY: as above.
+                let destination = unsafe { obj(c.dst) };
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe {
+                    encoder.copy_buffer_to_texture(
+                        source,
+                        u64_to_usize(c.src_offset),
+                        c.bytes_per_row as usize,
+                        c.bytes_per_image as usize,
+                        size(&c.size),
+                        destination,
+                        c.slice as usize,
+                        c.level as usize,
+                        origin(&c.origin),
+                    );
+                }
             }
         }
         WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_TEXTURE_WITH_BLIT_OPTION => {
@@ -438,23 +572,43 @@ unsafe fn encode(encoder: &Encoder, ty: u16, at: MemPtr) {
         WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_TEXTURE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitCopyFromTextureToTexture>(at) };
-            // SAFETY: as above.
-            let source = unsafe { obj(c.src) };
-            // SAFETY: as above.
-            let destination = unsafe { obj(c.dst) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe {
-                encoder.copy_texture_to_texture(
-                    source,
-                    c.src_slice as usize,
-                    c.src_level as usize,
-                    origin(&c.src_origin),
-                    size(&c.src_size),
-                    destination,
-                    c.dst_slice as usize,
-                    c.dst_level as usize,
-                    origin(&c.dst_origin),
-                );
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.copy_t2t;
+                // SAFETY: caller contract guarantees live encoder, textures (or 0), and params.
+                unsafe {
+                    imp(
+                        raw_enc,
+                        sel,
+                        raw_obj(c.src),
+                        c.src_slice as usize,
+                        c.src_level as usize,
+                        origin(&c.src_origin),
+                        size(&c.src_size),
+                        raw_obj(c.dst),
+                        c.dst_slice as usize,
+                        c.dst_level as usize,
+                        origin(&c.dst_origin),
+                    );
+                }
+            } else {
+                // SAFETY: as above.
+                let source = unsafe { obj(c.src) };
+                // SAFETY: as above.
+                let destination = unsafe { obj(c.dst) };
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe {
+                    encoder.copy_texture_to_texture(
+                        source,
+                        c.src_slice as usize,
+                        c.src_level as usize,
+                        origin(&c.src_origin),
+                        size(&c.src_size),
+                        destination,
+                        c.dst_slice as usize,
+                        c.dst_level as usize,
+                        origin(&c.dst_origin),
+                    );
+                }
             }
         }
         WMT_BLIT_COMMAND_GENERATE_MIPMAPS => {
@@ -466,21 +620,39 @@ unsafe fn encode(encoder: &Encoder, ty: u16, at: MemPtr) {
         WMT_BLIT_COMMAND_UPDATE_FENCE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitFenceOp>(at) };
-            // SAFETY: as above.
-            encoder.update_fence(unsafe { obj(c.fence) });
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.update_fence;
+                // SAFETY: caller contract guarantees live encoder and fence (or 0).
+                unsafe { imp(raw_enc, sel, raw_obj(c.fence)) };
+            } else {
+                // SAFETY: as above.
+                encoder.update_fence(unsafe { obj(c.fence) });
+            }
         }
         WMT_BLIT_COMMAND_WAIT_FOR_FENCE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitFenceOp>(at) };
-            // SAFETY: as above.
-            encoder.wait_for_fence(unsafe { obj(c.fence) });
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.wait_fence;
+                // SAFETY: caller contract guarantees live encoder and fence (or 0).
+                unsafe { imp(raw_enc, sel, raw_obj(c.fence)) };
+            } else {
+                // SAFETY: as above.
+                encoder.wait_for_fence(unsafe { obj(c.fence) });
+            }
         }
         WMT_BLIT_COMMAND_FILL_BUFFER => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitFillbuffer>(at) };
             let filled = range(u64_to_usize(c.offset), u64_to_usize(c.length));
-            // SAFETY: as above.
-            encoder.fill_buffer(unsafe { obj(c.buffer) }, filled, c.value);
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.fill_buffer;
+                // SAFETY: caller contract guarantees live encoder, buffer (or 0), and range.
+                unsafe { imp(raw_enc, sel, raw_obj(c.buffer), filled, c.value) };
+            } else {
+                // SAFETY: as above.
+                encoder.fill_buffer(unsafe { obj(c.buffer) }, filled, c.value);
+            }
         }
         WMT_BLIT_COMMAND_RESOLVE_COUNTERS => {
             // SAFETY: the caller's contract.
@@ -512,12 +684,18 @@ unsafe fn encode(encoder: &Encoder, ty: u16, at: MemPtr) {
         WMT_BLIT_COMMAND_COPY_TEXTURE => {
             // SAFETY: the caller's contract.
             let c = unsafe { body::<WmtcmdBlitCopyTexture>(at) };
-            // SAFETY: as above.
-            let source = unsafe { obj(c.src) };
-            // SAFETY: as above.
-            let destination = unsafe { obj(c.dst) };
-            // SAFETY: the C's send of the guest's values, as above.
-            unsafe { encoder.copy_texture(source, destination) };
+            if let Some(imps) = imps {
+                let (sel, imp) = imps.copy_tex;
+                // SAFETY: caller contract guarantees live encoder and textures (or 0).
+                unsafe { imp(raw_enc, sel, raw_obj(c.src), raw_obj(c.dst)) };
+            } else {
+                // SAFETY: as above.
+                let source = unsafe { obj(c.src) };
+                // SAFETY: as above.
+                let destination = unsafe { obj(c.dst) };
+                // SAFETY: the C's send of the guest's values, as above.
+                unsafe { encoder.copy_texture(source, destination) };
+            }
         }
         _ => {}
     }

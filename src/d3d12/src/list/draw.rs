@@ -353,6 +353,66 @@ pub fn encode_root_argument(
     offset
 }
 
+/// Uploads `staging` or returns a matching cached `gpu_heap` offset from the 4-entry ring.
+pub fn encode_root_argument_cached(
+    cache: &mut [(*const RootSignature, u32, u16); 4],
+    next: &mut u8,
+    alloc: &mut Allocator,
+    root_sig: &RootSignature,
+    staging: &[u64; 64],
+) -> u64 {
+    let rs_ptr = ptr::from_ref(root_sig);
+    let qwords = (root_sig.upload_qwords() as usize).min(staging.len());
+    let byte_len = qwords * size_of::<u64>();
+    if !alloc.gpu_heap.is_null() && qwords > 0 {
+        // SAFETY: `staging` holds at least `qwords` `u64` entries (`byte_len` bytes).
+        let src_bytes =
+            unsafe { core::slice::from_raw_parts(staging.as_ptr().cast::<u8>(), byte_len) };
+        let matches = |entry: (*const RootSignature, u32, u16)| -> Option<u64> {
+            if !ptr::eq(entry.0, rs_ptr) || usize::from(entry.2) != qwords {
+                return None;
+            }
+            let entry_off = entry.1 as usize;
+            if entry_off
+                .checked_add(byte_len)
+                .is_none_or(|end| end > alloc.gpu_heap_offset)
+            {
+                return None;
+            }
+            // SAFETY: `entry_off + byte_len <= alloc.gpu_heap_offset` lies inside `alloc.gpu_heap`.
+            let entry_ptr = unsafe { alloc.gpu_heap.add(entry_off) };
+            // SAFETY: `entry_ptr` points to `byte_len` bytes inside `alloc.gpu_heap`.
+            let dst_bytes = unsafe { core::slice::from_raw_parts(entry_ptr, byte_len) };
+            (dst_bytes == src_bytes).then_some(u64::from(entry.1))
+        };
+        let last_slot = usize::from(next.wrapping_sub(1)) & 3;
+        if let Some(hit) = matches(cache[last_slot]) {
+            return hit;
+        }
+        for (i, &entry) in cache.iter().enumerate() {
+            if i != last_slot
+                && let Some(hit) = matches(entry)
+            {
+                return hit;
+            }
+        }
+    }
+    let off = encode_root_argument(alloc, root_sig, staging, 1);
+    if !alloc.gpu_heap.is_null()
+        && qwords > 0
+        && off
+            .checked_add(byte_len)
+            .is_some_and(|end| end == alloc.gpu_heap_offset)
+        && let Ok(off_u32) = u32::try_from(off)
+        && let Ok(qwords_u16) = u16::try_from(qwords)
+    {
+        let slot = usize::from(*next) & 3;
+        cache[slot] = (rs_ptr, off_u32, qwords_u16);
+        *next = next.wrapping_add(1);
+    }
+    off as u64
+}
+
 /// Uploads `root_sig`'s encoded static samplers to the GPU heap (`EncodeStaticSamplers`,
 ///
 /// `d3d12_command_list.cpp:749`).
@@ -961,7 +1021,13 @@ pub fn pre_draw_with_options(
             {
                 cached_off
             } else {
-                let off = encode_root_argument(alloc, rs, &list.root_args_graphics, 1) as u64;
+                let off = encode_root_argument_cached(
+                    &mut list.gpu_graphics_root_cache,
+                    &mut list.gpu_graphics_root_cache_next,
+                    alloc,
+                    rs,
+                    &list.root_args_graphics,
+                );
                 list.gpu_graphics_root_args_offset = Some((ptr::from_ref(rs), off));
                 off
             };
@@ -989,7 +1055,13 @@ pub fn pre_draw_with_options(
             {
                 cached_off
             } else {
-                let off = encode_root_argument(alloc, rs, &list.root_args_graphics, 1) as u64;
+                let off = encode_root_argument_cached(
+                    &mut list.gpu_graphics_root_cache,
+                    &mut list.gpu_graphics_root_cache_next,
+                    alloc,
+                    rs,
+                    &list.root_args_graphics,
+                );
                 list.gpu_graphics_root_args_offset = Some((ptr::from_ref(rs), off));
                 off
             };
@@ -1254,7 +1326,13 @@ pub fn pre_dispatch_with_options(list: &mut List, skip_resource_binding: bool) -
             {
                 cached_off
             } else {
-                let off = encode_root_argument(alloc, rs, &list.root_args_compute, 1) as u64;
+                let off = encode_root_argument_cached(
+                    &mut list.gpu_compute_root_cache,
+                    &mut list.gpu_compute_root_cache_next,
+                    alloc,
+                    rs,
+                    &list.root_args_compute,
+                );
                 list.gpu_compute_root_args_offset = Some((ptr::from_ref(rs), off));
                 off
             };

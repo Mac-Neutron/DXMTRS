@@ -171,6 +171,7 @@ pub struct Allocator {
     pub kept_textures: Vec<Arc<Texture>>,
     pub kept_psos: Vec<Obj>,
     pub last_kept_pso: u64,
+    pub kept_pso_filter: [u64; 64],
     pub clear_uav: Option<ClearUav>,
     pub clear_rtv: Option<ClearRtv>,
     pub copy_temp_allocator: Option<RingBump>,
@@ -372,6 +373,7 @@ impl Allocator {
         }
         self.copy_temp_version = self.copy_temp_version.wrapping_add(1);
         self.last_kept_pso = 0;
+        self.kept_pso_filter = [0; 64];
         if self.kept_psos.capacity() < 64 {
             self.kept_psos.reserve(64 - self.kept_psos.len());
         }
@@ -903,13 +905,20 @@ impl Allocator {
 
     /// Retains a bound Metal pipeline state handle until the next allocator reset.
     pub fn keep_pso(&mut self, handle: u64) {
-        if handle != 0 && handle != self.last_kept_pso {
-            // SAFETY: `handle` is a live Metal pipeline state handle being encoded into this
-            // allocator.
-            if let Some(obj) = unsafe { Obj::retain(handle) } {
-                self.kept_psos.push(obj);
-                self.last_kept_pso = handle;
-            }
+        if handle == 0 || handle == self.last_kept_pso {
+            return;
+        }
+        let slot = usize::try_from(((handle >> 4) ^ (handle >> 12)) & 63).unwrap_or(0);
+        if self.kept_pso_filter[slot] == handle {
+            self.last_kept_pso = handle;
+            return;
+        }
+        // SAFETY: `handle` is a live Metal pipeline state handle being encoded into this
+        // allocator.
+        if let Some(obj) = unsafe { Obj::retain(handle) } {
+            self.kept_psos.push(obj);
+            self.kept_pso_filter[slot] = handle;
+            self.last_kept_pso = handle;
         }
     }
 
@@ -1875,6 +1884,7 @@ pub unsafe fn create_command_allocator(
         kept_textures: Vec::new(),
         kept_psos: Vec::with_capacity(64),
         last_kept_pso: 0,
+        kept_pso_filter: [0; 64],
         clear_uav: None,
         clear_rtv: None,
         copy_temp_allocator,

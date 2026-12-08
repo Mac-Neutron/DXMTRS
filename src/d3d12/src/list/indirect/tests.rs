@@ -98,6 +98,7 @@ fn new_test_allocator() -> *mut Allocator {
         kept_textures: Vec::new(),
         kept_psos: Vec::new(),
         last_kept_pso: 0,
+        kept_pso_filter: [0; 64],
         clear_uav: None,
         clear_rtv: None,
         copy_temp_allocator: None,

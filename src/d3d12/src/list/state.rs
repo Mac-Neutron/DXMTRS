@@ -223,6 +223,10 @@ pub fn reset_state(list: &mut List, initial_state: *mut c_void) {
     list.gpu_vb_table_cache = None;
     list.gpu_graphics_root_args_offset = None;
     list.gpu_compute_root_args_offset = None;
+    list.gpu_graphics_root_cache = [(ptr::null(), 0, 0); 4];
+    list.gpu_graphics_root_cache_next = 0;
+    list.gpu_compute_root_cache = [(ptr::null(), 0, 0); 4];
+    list.gpu_compute_root_cache_next = 0;
     list.index_buffer = 0;
     list.index_buffer_va = 0;
     list.index_buffer_offset = 0;
@@ -1057,6 +1061,8 @@ pub unsafe fn set_compute_root_signature(this: *mut c_void, root_signature: *mut
         list.root_args_compute = staging;
     }
     list.gpu_compute_root_args_offset = None;
+    list.gpu_compute_root_cache = [(ptr::null(), 0, 0); 4];
+    list.gpu_compute_root_cache_next = 0;
     // See the graphics setter: the cache is keyed by the signature's address.
     list.static_sampler_cache = [(ptr::null(), 0); 4];
     list.static_sampler_cache_next = 0;
@@ -1093,6 +1099,8 @@ pub unsafe fn set_graphics_root_signature(this: *mut c_void, root_signature: *mu
         list.root_args_graphics = staging;
     }
     list.gpu_graphics_root_args_offset = None;
+    list.gpu_graphics_root_cache = [(ptr::null(), 0, 0); 4];
+    list.gpu_graphics_root_cache_next = 0;
     // The cache is keyed by the root signature's address; an address can be reused after the
     // signature is released, so a new signature must not find an old signature's samplers.
     list.static_sampler_cache = [(ptr::null(), 0); 4];
