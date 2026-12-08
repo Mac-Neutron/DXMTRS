@@ -44,6 +44,7 @@ fn empty_render(id: u64) -> RenderEncoderData {
         use_geometry: false,
         has_non_adaptable_pso: false,
         has_ps: false,
+        color_written_mask: 0,
         simultaneous_color_mask: 0,
         simultaneous_dsv: false,
         uav_writes: false,

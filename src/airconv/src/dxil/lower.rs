@@ -23,7 +23,10 @@ use crate::{
     abi::SM50_SHADER_METAL_320,
     air::builder::{AirBuilder, IntUnOp, MemFlags, Signedness, ThreadScope},
     api::Error,
-    dxbc::converter::{BufferDescriptor, Converter, TextureDescriptor, invalid, req},
+    dxbc::converter::{
+        BufferDescriptor, ConstantBufferDescriptor, Converter, SamplerDescriptor,
+        TextureDescriptor, invalid, req,
+    },
     dxil::types::{component_type, semantic_kind, shader_kind},
     llvm::{Block, Builder, Context, FastMath, Ty, TyCx, TyKind, Val, builder::FastMathGuard, sys},
 };
@@ -33,18 +36,31 @@ const FN: sys::AttributeIndex = sys::ATTRIBUTE_FUNCTION_INDEX;
 
 /// Per-basic-block descriptor cache key: `(block, resource_class, range_id, const_index)`.
 type DescriptorKey = (sys::BasicBlockRef, u32, u32, u64);
+/// Per-basic-block constant buffer / sampler cache key: `(block, range_id, const_index)`.
+type RangeKey = (sys::BasicBlockRef, u32, u64);
+/// Per-basic-block bounds check cache key: `(block, metadata, byte_offset, bytes)`.
+type InBoundsKey = (sys::BasicBlockRef, sys::ValueRef, sys::ValueRef, u32);
 /// Per-basic-block buffer descriptor cache.
 type BufferDescCache<'cx> = RefCell<FxHashMap<DescriptorKey, Option<BufferDescriptor<'cx>>>>;
 /// Per-basic-block texture descriptor cache.
 type TextureDescCache<'cx> = RefCell<FxHashMap<DescriptorKey, Option<TextureDescriptor<'cx>>>>;
+/// Per-basic-block constant buffer descriptor cache.
+type CbufferDescCache<'cx> = RefCell<FxHashMap<RangeKey, Option<ConstantBufferDescriptor<'cx>>>>;
+/// Per-basic-block sampler descriptor cache.
+type SamplerDescCache<'cx> = RefCell<FxHashMap<RangeKey, Option<SamplerDescriptor<'cx>>>>;
 
 /// Per-basic-block caches for DXIL resource lowering.
 #[derive(Default)]
 pub struct LowerCaches<'cx> {
     pub buffer_cache: BufferDescCache<'cx>,
     pub texture_cache: TextureDescCache<'cx>,
+    pub cbuffer_cache: CbufferDescCache<'cx>,
+    pub cbuffer_row_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, u32), Val<'cx>>>,
+    pub sampler_cache: SamplerDescCache<'cx>,
     pub meta_low_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef), Val<'cx>>>,
     pub meta_high_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef), Val<'cx>>>,
+    pub min_lod_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef), Val<'cx>>>,
+    pub in_bounds_cache: RefCell<FxHashMap<InBoundsKey, Val<'cx>>>,
     pub raw_base_ptrs:
         RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
 }

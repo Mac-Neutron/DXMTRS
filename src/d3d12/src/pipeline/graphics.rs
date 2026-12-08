@@ -269,6 +269,7 @@ pub struct Graphics {
     pub geometry: bool,
     pub tessellation: bool,
     pub has_ps: bool,
+    pub color_writes_mask: u8,
     pub writes_uav: bool,
     pub vs_reads_texture: bool,
     pub depth_reads: bool,
@@ -522,6 +523,7 @@ impl Graphics {
             geometry: false,
             tessellation: false,
             has_ps: false,
+            color_writes_mask: 0,
             writes_uav: false,
             vs_reads_texture: false,
             depth_reads,
@@ -1702,10 +1704,33 @@ fn reflect_optional_ps(
     Ok((Some(pixel_shader), pixel_refl))
 }
 
+/// Bitmask of color attachments (`0..8`) enabled with a non-zero write mask during rasterization.
+#[must_use]
+pub const fn compute_color_writes_mask(
+    colors: &[WMTColorAttachmentBlendInfo; 8],
+    rasterization_enabled: u8,
+) -> u8 {
+    if rasterization_enabled == 0 {
+        return 0;
+    }
+    let mut mask = 0u8;
+    let mut i = 0usize;
+    while i < 8 {
+        if colors[i].pixel_format != WMT_PIXEL_FORMAT_INVALID
+            && colors[i].write_mask != WMT_COLOR_WRITE_MASK_NONE
+        {
+            mask |= 1u8 << i;
+        }
+        i += 1;
+    }
+    mask
+}
+
 /// A Metal graphics pipeline shared by PSOs with the same descriptor.
 pub struct CachedGraphicsPso {
     pub pso: Obj,
     pub slot_mask: u32,
+    pub color_writes_mask: u8,
     pub writes_uav: bool,
     pub vs_reads_texture: bool,
     pub vertex_digest: Sha1Digest,
@@ -1722,6 +1747,7 @@ enum CompiledPipelineStage {
 
 struct CompiledPipeline {
     slot_mask: u32,
+    color_writes_mask: u8,
     writes_uav: bool,
     vs_reads_texture: bool,
     stage: CompiledPipelineStage,
@@ -1846,6 +1872,8 @@ unsafe fn build_geometry_pso(
         ));
     geo_info.rasterization_enabled = u8::from(has_bytecode(&d.ps) || d.dsv_format != 0);
     geo_info.support_indirect_command_buffers = 0;
+    let color_writes_mask =
+        compute_color_writes_mask(&geo_info.colors, geo_info.rasterization_enabled);
 
     let mut state = GeometryState {
         vertex_shader,
@@ -1874,6 +1902,7 @@ unsafe fn build_geometry_pso(
     geometry_variants[0] = Some(default_variant);
     Ok(CompiledPipeline {
         slot_mask,
+        color_writes_mask,
         writes_uav,
         vs_reads_texture: true,
         stage: CompiledPipelineStage::Geometry,
@@ -2037,6 +2066,8 @@ unsafe fn build_tessellation_pso(
     tess_info.object_tgsize_is_multiple_of_sgwidth = 1;
     tess_info.rasterization_enabled = u8::from(has_bytecode(&d.ps) || d.dsv_format != 0);
     tess_info.support_indirect_command_buffers = 0;
+    let color_writes_mask =
+        compute_color_writes_mask(&tess_info.colors, tess_info.rasterization_enabled);
 
     let mut state = TessellationState {
         vertex_shader,
@@ -2064,6 +2095,7 @@ unsafe fn build_tessellation_pso(
     tessellation_variants[0] = Some(default_variant);
     Ok(CompiledPipeline {
         slot_mask,
+        color_writes_mask,
         writes_uav,
         vs_reads_texture: true,
         stage: CompiledPipelineStage::Tessellation,
@@ -2208,6 +2240,7 @@ unsafe fn build_vertex_pso(
     info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
     info.immutable_vertex_buffers = IMMUTABLE_VERTEX_BUFFERS;
     info.immutable_fragment_buffers = IMMUTABLE_ROOT_BUFFERS;
+    let color_writes_mask = compute_color_writes_mask(&info.colors, info.rasterization_enabled);
     let mut err_handle = 0u64;
     // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
     let pso_handle = unsafe {
@@ -2240,6 +2273,7 @@ unsafe fn build_vertex_pso(
     });
     Ok(CompiledPipeline {
         slot_mask,
+        color_writes_mask,
         writes_uav,
         vs_reads_texture,
         stage: CompiledPipelineStage::Standard,
@@ -2368,6 +2402,7 @@ pub unsafe fn create_graphics_pipeline_state(
             (
                 pso,
                 cached.slot_mask,
+                cached.color_writes_mask,
                 cached.writes_uav,
                 cached.vs_reads_texture,
                 cached.vertex_digest,
@@ -2383,6 +2418,7 @@ pub unsafe fn create_graphics_pipeline_state(
     let compiled = if let Some((
         Some(pso),
         slot_mask,
+        color_writes_mask,
         writes_uav,
         vs_reads_texture,
         vertex_digest,
@@ -2393,6 +2429,7 @@ pub unsafe fn create_graphics_pipeline_state(
         cached_metal_hash = Some(metal_pso_hash);
         CompiledPipeline {
             slot_mask,
+            color_writes_mask,
             writes_uav,
             vs_reads_texture,
             stage: CompiledPipelineStage::Standard,
@@ -2438,6 +2475,7 @@ pub unsafe fn create_graphics_pipeline_state(
                         entry.insert(CachedGraphicsPso {
                             pso: cached_pso,
                             slot_mask: compiled.slot_mask,
+                            color_writes_mask: compiled.color_writes_mask,
                             writes_uav: compiled.writes_uav,
                             vs_reads_texture: compiled.vs_reads_texture,
                             vertex_digest: compiled.vertex_digest,
@@ -2529,6 +2567,7 @@ pub unsafe fn create_graphics_pipeline_state(
         geometry,
         tessellation,
         has_ps: !pixel_bytes.is_empty(),
+        color_writes_mask: compiled.color_writes_mask,
         writes_uav: compiled.writes_uav,
         vs_reads_texture: compiled.vs_reads_texture,
         depth_reads,
@@ -2577,6 +2616,7 @@ impl Graphics {
             geometry: false,
             tessellation: false,
             has_ps: false,
+            color_writes_mask: 0,
             writes_uav: false,
             vs_reads_texture: false,
             depth_reads: false,

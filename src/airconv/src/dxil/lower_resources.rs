@@ -24,7 +24,10 @@ use crate::{
         SampleType, TexelAt, Texture, ThreadScope,
     },
     api::Error,
-    dxbc::converter::{BufferDescriptor, TextureDescriptor, air_kind, req},
+    dxbc::converter::{
+        BufferDescriptor, ConstantBufferDescriptor, SamplerDescriptor, TextureDescriptor, air_kind,
+        req,
+    },
     llvm::{TyKind, Val, sys},
 };
 
@@ -72,17 +75,36 @@ impl<'cx> Lowering<'_, 'cx> {
             // (59, handle, i32 row) -> %dx.types.CBufRet.T
             op::C_BUFFER_LOAD_LEGACY => {
                 let ty = call.ty();
-                let Some(d) =
-                    conv.binding
-                        .constant_buffer(air, conv.function, view.range, view.index)?
-                else {
+                let Some(d) = self.constant_buffer(&view)? else {
                     return Ok(Some(cx.null(ty)));
                 };
                 let row_ty = air.int_ty(4);
-                let row = b.aligned_load(row_ty, b.gep(row_ty, d.pointer, &[arg(2)?]), 16);
-                if tcx.addrspace(d.pointer.ty()) == Some(2) {
-                    b.mark_invariant_load(row);
-                }
+                let is_const_space = tcx.addrspace(d.pointer.ty()) == Some(2);
+                let row = if crate::module::wave3_opt_enabled()
+                    && is_const_space
+                    && let Some(c_row) = const_i32_val(metadata::arg(call.raw(), 2))
+                    && let Some(cur_bb) = b.insert_block()
+                {
+                    let key = (cur_bb.raw(), d.pointer.raw(), c_row);
+                    if let Some(&cached) = self.caches.cbuffer_row_cache.borrow().get(&key) {
+                        cached
+                    } else {
+                        let loaded =
+                            b.aligned_load(row_ty, b.gep(row_ty, d.pointer, &[arg(2)?]), 16);
+                        b.mark_invariant_load(loaded);
+                        self.caches
+                            .cbuffer_row_cache
+                            .borrow_mut()
+                            .insert(key, loaded);
+                        loaded
+                    }
+                } else {
+                    let loaded = b.aligned_load(row_ty, b.gep(row_ty, d.pointer, &[arg(2)?]), 16);
+                    if is_const_space {
+                        b.mark_invariant_load(loaded);
+                    }
+                    loaded
+                };
                 let elem = tcx.field(ty, 0).ok_or_else(|| unsupported(call))?;
                 let count = tcx.fields(ty).map_or(0, |f| f.len());
                 let bits = primitive_bits(tcx, elem);
@@ -110,10 +132,7 @@ impl<'cx> Lowering<'_, 'cx> {
             // (58, handle, i32 byteOffset, i32 alignment) -> T
             op::C_BUFFER_LOAD => {
                 let ty = call.ty();
-                let Some(d) =
-                    conv.binding
-                        .constant_buffer(air, conv.function, view.range, view.index)?
-                else {
+                let Some(d) = self.constant_buffer(&view)? else {
                     return Ok(Some(cx.null(ty)));
                 };
                 let align = arg(3)?
@@ -281,6 +300,66 @@ impl<'cx> Lowering<'_, 'cx> {
         query()
     }
 
+    /// The constant buffer view of a handle (`ConstantBuffer`), `None` when unbound.
+    fn constant_buffer(
+        &self,
+        view: &Handle<'_, 'cx>,
+    ) -> Result<Option<ConstantBufferDescriptor<'cx>>, Error> {
+        let conv = self.conv;
+        let query = || {
+            conv.binding
+                .constant_buffer(conv.air, conv.function, view.range, view.index)
+        };
+        if crate::module::wave3_opt_enabled()
+            && let Some(idx) = view.index.const_u64()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), view.range, idx);
+            if let Some(cached) = self.caches.cbuffer_cache.borrow().get(&key) {
+                return Ok(cached.as_ref().map(clone_cbuffer_descriptor));
+            }
+            let desc = query()?;
+            self.caches
+                .cbuffer_cache
+                .borrow_mut()
+                .insert(key, desc.as_ref().map(clone_cbuffer_descriptor));
+            return Ok(desc);
+        }
+        query()
+    }
+
+    /// The sampler view of a handle (`Sampler`), `None` when unbound.
+    fn sampler_desc(
+        &self,
+        sampler_handle: &Handle<'_, 'cx>,
+    ) -> Result<Option<SamplerDescriptor<'cx>>, Error> {
+        let conv = self.conv;
+        let query = || {
+            conv.binding.sampler(
+                conv.air,
+                conv.function,
+                sampler_handle.range,
+                sampler_handle.index,
+            )
+        };
+        if crate::module::wave3_opt_enabled()
+            && let Some(idx) = sampler_handle.index.const_u64()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), sampler_handle.range, idx);
+            if let Some(cached) = self.caches.sampler_cache.borrow().get(&key) {
+                return Ok(cached.as_ref().map(clone_sampler_descriptor));
+            }
+            let desc = query()?;
+            self.caches
+                .sampler_cache
+                .borrow_mut()
+                .insert(key, desc.as_ref().map(clone_sampler_descriptor));
+            return Ok(desc);
+        }
+        query()
+    }
+
     /// The texture view of a handle (`Texture`), `None` when unbound.
     fn texture(&self, view: &Handle<'_, 'cx>) -> Result<Option<TextureDescriptor<'cx>>, Error> {
         let conv = self.conv;
@@ -408,6 +487,22 @@ impl<'cx> Lowering<'_, 'cx> {
     /// length - bytes, length >= bytes): Apple GPUs have no 64-bit integer ALU, and a 64-bit form
     /// cost SMITE 2 0.5 ms of vertex time per frame.
     fn in_bounds(&self, metadata: Val<'cx>, byte_offset: Val<'cx>, bytes: u32) -> Val<'cx> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), metadata.raw(), byte_offset.raw(), bytes);
+            if let Some(&cached) = self.caches.in_bounds_cache.borrow().get(&key) {
+                return cached;
+            }
+            let b = self.b();
+            let length = self.decode_low(metadata);
+            let n = self.int(bytes);
+            let fits = b.icmp(sys::INT_UGE, length, n);
+            let inside = b.icmp(sys::INT_ULE, byte_offset, b.sub(length, n));
+            let val = b.and(fits, inside);
+            self.caches.in_bounds_cache.borrow_mut().insert(key, val);
+            return val;
+        }
         let b = self.b();
         let length = self.decode_low(metadata);
         let n = self.int(bytes);
@@ -556,8 +651,7 @@ impl<'cx> Lowering<'_, 'cx> {
             return Ok(None);
         }
         let stride = view.resource.stride;
-        if stride <= 16
-            || stride > 4096
+        if !(8..=4096).contains(&stride)
             || view
                 .resource
                 .flags
@@ -1117,14 +1211,7 @@ impl<'cx> Lowering<'_, 'cx> {
 
         // Sampling and gathering: the sampler is argument 2, coordinates start at 3.
         let sampler_handle = self.handle(call, 2)?;
-        let conv = self.conv;
-        let Some(samplers) = conv.binding.sampler(
-            air,
-            conv.function,
-            sampler_handle.range,
-            sampler_handle.index,
-        )?
-        else {
+        let Some(samplers) = self.sampler_desc(&sampler_handle)? else {
             return Ok(Some(cx.null(ty)));
         };
         let cube = dims == 3 && logical != Kind::Texture3d;
@@ -1697,6 +1784,19 @@ impl<'cx> Lowering<'_, 'cx> {
     ///
     /// `DecodeTextureMinLODClamp`.
     fn decode_min_lod_clamp(&self, metadata: Val<'cx>) -> Val<'cx> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), metadata.raw());
+            if let Some(&cached) = self.caches.min_lod_cache.borrow().get(&key) {
+                return cached;
+            }
+            let val = self
+                .b()
+                .bitcast(self.decode_low(metadata), self.tcx().float());
+            self.caches.min_lod_cache.borrow_mut().insert(key, val);
+            return val;
+        }
         self.b()
             .bitcast(self.decode_low(metadata), self.tcx().float())
     }
@@ -2163,6 +2263,20 @@ fn const_i32_val(v: sys::ValueRef) -> Option<u32> {
     // SAFETY: `v` is verified to be a `ConstantInt`.
     let z = unsafe { sys::const_int_get_z_ext_value(v) };
     u32::try_from(z).ok()
+}
+
+const fn clone_cbuffer_descriptor<'cx>(
+    d: &ConstantBufferDescriptor<'cx>,
+) -> ConstantBufferDescriptor<'cx> {
+    ConstantBufferDescriptor { pointer: d.pointer }
+}
+
+const fn clone_sampler_descriptor<'cx>(d: &SamplerDescriptor<'cx>) -> SamplerDescriptor<'cx> {
+    SamplerDescriptor {
+        sampler: d.sampler,
+        cube_sampler: d.cube_sampler,
+        metadata: d.metadata,
+    }
 }
 
 const fn clone_buffer_descriptor<'cx>(d: &BufferDescriptor<'cx>) -> BufferDescriptor<'cx> {

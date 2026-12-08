@@ -10,13 +10,17 @@ use airconv_ir::container::{self, fourcc};
 use dxmt_core::library::render_pipeline_info;
 use dxmt_util::{com::ComObject, private_data::PrivateData};
 use winemetal_sys::Obj;
-use winemetal_wire::{WMTComputePipelineInfo, WMTRenderPipelineInfo, WMTSize};
+use winemetal_wire::{
+    WMT_COLOR_WRITE_MASK_ALL, WMT_COLOR_WRITE_MASK_ALPHA, WMT_COLOR_WRITE_MASK_NONE,
+    WMT_PIXEL_FORMAT_INVALID, WMT_PIXEL_FORMAT_RGBA8_UNORM, WMTComputePipelineInfo,
+    WMTRenderPipelineInfo, WMTSize,
+};
 
 use super::{
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, Graphics, GraphicsIcbRecipe,
-    PsoCommonTarget, compute_max_tess_factor, compute_patch_per_group, embedded_root_signature,
-    geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode, initialize_pso_fields,
-    validate_shader_stages,
+    PsoCommonTarget, compute_color_writes_mask, compute_max_tess_factor, compute_patch_per_group,
+    embedded_root_signature, geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode,
+    initialize_pso_fields, validate_shader_stages,
 };
 use crate::{
     abi::pipeline::{GraphicsPipelineStateDesc, ShaderBytecode},
@@ -250,6 +254,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         geometry: false,
         tessellation: false,
         has_ps: false,
+        color_writes_mask: 0,
         writes_uav: false,
         vs_reads_texture: false,
         depth_reads: false,
@@ -455,4 +460,27 @@ fn initialize_pso_fields_skips_rtvs_not_in_valid_render_targets() {
         masked_info.colors[2].pixel_format,
         WMT_PIXEL_FORMAT_RGBA8_UNORM
     );
+}
+
+#[test]
+fn compute_color_writes_mask_tracks_formats_write_masks_and_rasterization() {
+    let base_colors = render_pipeline_info().colors;
+
+    // 1. Valid formats with non-NONE write masks set bits; NONE and INVALID are skipped.
+    let mut colors = base_colors;
+    colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+    colors[1].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    colors[1].write_mask = WMT_COLOR_WRITE_MASK_NONE;
+    colors[2].pixel_format = WMT_PIXEL_FORMAT_INVALID;
+    colors[2].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+    colors[5].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    colors[5].write_mask = WMT_COLOR_WRITE_MASK_ALPHA;
+    assert_eq!(compute_color_writes_mask(&colors, 1), (1 << 0) | (1 << 5));
+
+    // 2. Rasterization disabled forces mask == 0 even when targets have write masks.
+    assert_eq!(compute_color_writes_mask(&colors, 0), 0);
+
+    // 3. All slots invalid/NONE yields 0.
+    assert_eq!(compute_color_writes_mask(&base_colors, 1), 0);
 }

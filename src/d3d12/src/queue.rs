@@ -2402,6 +2402,7 @@ impl Queue {
                             commit.merge.deferred.clear();
                         }
                         {
+                            let mut color_written_mask = data.color_written_mask;
                             let mut depth_read = data.depth_read;
                             let mut depth_written = data.depth_written;
                             let mut stencil_read = data.stencil_read;
@@ -2420,6 +2421,7 @@ impl Queue {
                                             m_render.visibility_buffer;
                                         render_pass_info.visibility_accumulate = 1;
                                     }
+                                    color_written_mask |= m_render.color_written_mask;
                                     depth_read |= m_render.depth_read;
                                     depth_written |= m_render.depth_written;
                                     stencil_read |= m_render.stencil_read;
@@ -2433,6 +2435,12 @@ impl Queue {
                                 &mut render_pass_info,
                                 (depth_read, depth_written),
                                 (stencil_read, stencil_written),
+                                suspending_or_resuming,
+                                allow_prune,
+                            );
+                            prune_color_actions(
+                                &mut render_pass_info,
+                                color_written_mask,
                                 suspending_or_resuming,
                                 allow_prune,
                             );
@@ -3749,9 +3757,13 @@ impl Queue {
                         let upscale_fast = settings().enabled(Flags::UPSCALE_FAST);
                         let passthrough_fence =
                             if upscale_fast && first.start_of_encoder_sample_index == DONT_SAMPLE {
-                                commit
-                                    .order
-                                    .try_order_single_fence_passthrough(cur_ref, strict)
+                                if commit.order.order_precise {
+                                    commit.order.try_order_precise_upscale_passthrough(cur_ref)
+                                } else {
+                                    commit
+                                        .order
+                                        .try_order_single_fence_passthrough(cur_ref, strict)
+                                }
                             } else {
                                 None
                             };
@@ -5169,6 +5181,32 @@ pub const fn prune_dsv_actions(
         && info.depth.store_action == WMT_STORE_ACTION_DONT_CARE
     {
         info.depth.load_action = WMT_LOAD_ACTION_DONT_CARE;
+    }
+}
+
+/// Prunes unwritten color attachment load/store actions on TBDR when no draw/clear writes them.
+pub const fn prune_color_actions(
+    info: &mut WMTRenderPassInfo,
+    color_written_mask: u8,
+    suspending_or_resuming: bool,
+    allow_prune: bool,
+) {
+    if !allow_prune || suspending_or_resuming {
+        return;
+    }
+    let mut i = 0usize;
+    while i < 8 {
+        if (color_written_mask & (1u8 << i)) == 0
+            && info.colors[i].texture != 0
+            && info.colors[i].resolve_texture == 0
+            && info.colors[i].load_action == WMT_LOAD_ACTION_LOAD
+        {
+            info.colors[i].load_action = WMT_LOAD_ACTION_DONT_CARE;
+            if info.colors[i].store_action == WMT_STORE_ACTION_STORE {
+                info.colors[i].store_action = WMT_STORE_ACTION_DONT_CARE;
+            }
+        }
+        i += 1;
     }
 }
 

@@ -1530,6 +1530,7 @@ impl SimpleCommandContext for Allocator {
             use_geometry: false,
             has_non_adaptable_pso: false,
             has_ps: false,
+            color_written_mask: 0,
             simultaneous_color_mask: 0,
             simultaneous_dsv: false,
             uav_writes: false,
@@ -1568,6 +1569,9 @@ impl SimpleCommandContext for Allocator {
         let idx = usize::try_from(index).unwrap_or(0);
         // SAFETY: `self.encoder_current` is a `RenderEncoderData` initialized by `start_render_pass`.
         let enc = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
+        if idx < 8 {
+            enc.color_written_mask |= 1u8 << idx;
+        }
         enc.colors[idx].attachment = TextureViewRef::from_texture(texture, view);
         enc.colors[idx].depth_plane = depth_plane;
         enc.colors[idx].load_action = WMT_LOAD_ACTION_LOAD;

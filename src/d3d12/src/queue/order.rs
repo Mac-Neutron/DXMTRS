@@ -1109,60 +1109,8 @@ impl OrderState {
                 Self::push_write_key(view_ptr(res.dst.as_ref()), &mut writes);
                 EncoderClass::Render
             }
-            EncoderType::TemporalUpscale => {
-                // SAFETY: `e.kind == EncoderType::TemporalUpscale`.
-                let up = unsafe { &*ptr::from_ref(e).cast::<TemporalUpscaleEncoderData>() };
-                Self::push_read_key(view_ptr(up.color.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.depth.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.motion.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.exposure.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.reactive.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.depth_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.motion_scratch.as_ref()), &mut reads);
-                Self::push_write_key(view_ptr(up.output.as_ref()), &mut writes);
-                if let Some(s) = up.scaler.as_ref() {
-                    Self::push_write_key(Arc::as_ptr(s).cast(), &mut writes);
-                }
-                EncoderClass::Compute
-            }
-            EncoderType::TemporalDenoisedScale => {
-                // SAFETY: `e.kind == EncoderType::TemporalDenoisedScale`.
-                let up = unsafe { &*ptr::from_ref(e).cast::<TemporalDenoisedUpscaleEncoderData>() };
-                Self::push_read_key(view_ptr(up.color.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.depth.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.motion.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.diffuse_albedo.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.specular_albedo.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.normal.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.roughness.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.specular_hit_distance.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.denoise_strength_mask.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.transparency_overlay.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.exposure.as_ref()), &mut reads);
-                Self::push_read_key(view_ptr(up.reactive.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.depth_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.motion_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.diffuse_albedo_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.specular_albedo_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.normal_scratch.as_ref()), &mut reads);
-                Self::push_read_key(tex_ptr(up.roughness_scratch.as_ref()), &mut reads);
-                Self::push_read_key(
-                    tex_ptr(up.specular_hit_distance_scratch.as_ref()),
-                    &mut reads,
-                );
-                Self::push_read_key(
-                    tex_ptr(up.denoise_strength_mask_scratch.as_ref()),
-                    &mut reads,
-                );
-                Self::push_read_key(
-                    tex_ptr(up.transparency_overlay_scratch.as_ref()),
-                    &mut reads,
-                );
-                Self::push_read_key(tex_ptr(up.reactive_scratch.as_ref()), &mut reads);
-                Self::push_write_key(view_ptr(up.output.as_ref()), &mut writes);
-                if let Some(s) = up.scaler.as_ref() {
-                    Self::push_write_key(Arc::as_ptr(s).cast(), &mut writes);
-                }
+            EncoderType::TemporalUpscale | EncoderType::TemporalDenoisedScale => {
+                Self::collect_upscale_io(e, &mut reads, &mut writes);
                 EncoderClass::Compute
             }
             EncoderType::FrameGenUi => EncoderClass::Compute,
@@ -1900,6 +1848,144 @@ impl OrderState {
             fence: wait_idx,
             seq: w_seq,
         });
+        Some(wait_idx)
+    }
+
+    fn collect_upscale_io(
+        e: &EncoderData,
+        reads: &mut Vec<*const c_void>,
+        writes: &mut Vec<*const c_void>,
+    ) {
+        match e.kind {
+            EncoderType::TemporalUpscale => {
+                // SAFETY: `e.kind == EncoderType::TemporalUpscale`.
+                let up = unsafe { &*ptr::from_ref(e).cast::<TemporalUpscaleEncoderData>() };
+                Self::push_read_key(view_ptr(up.color.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.depth.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.motion.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.exposure.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.reactive.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.depth_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.motion_scratch.as_ref()), reads);
+                Self::push_write_key(view_ptr(up.output.as_ref()), writes);
+                if let Some(s) = up.scaler.as_ref() {
+                    Self::push_write_key(Arc::as_ptr(s).cast(), writes);
+                }
+            }
+            EncoderType::TemporalDenoisedScale => {
+                // SAFETY: `e.kind == EncoderType::TemporalDenoisedScale`.
+                let up = unsafe { &*ptr::from_ref(e).cast::<TemporalDenoisedUpscaleEncoderData>() };
+                Self::push_read_key(view_ptr(up.color.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.depth.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.motion.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.diffuse_albedo.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.specular_albedo.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.normal.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.roughness.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.specular_hit_distance.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.denoise_strength_mask.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.transparency_overlay.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.exposure.as_ref()), reads);
+                Self::push_read_key(view_ptr(up.reactive.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.depth_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.motion_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.diffuse_albedo_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.specular_albedo_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.normal_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.roughness_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.specular_hit_distance_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.denoise_strength_mask_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.transparency_overlay_scratch.as_ref()), reads);
+                Self::push_read_key(tex_ptr(up.reactive_scratch.as_ref()), reads);
+                Self::push_write_key(view_ptr(up.output.as_ref()), writes);
+                if let Some(s) = up.scaler.as_ref() {
+                    Self::push_write_key(Arc::as_ptr(s).cast(), writes);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// Reuses the sole live frontier fence for `MetalFX` upscale under `order_precise`.
+    pub fn try_order_precise_upscale_passthrough(&mut self, e: &EncoderData) -> Option<u16> {
+        if !self.order_precise
+            || self.serial
+            || e.writes_unknown
+            || !matches!(
+                e.kind,
+                EncoderType::TemporalUpscale | EncoderType::TemporalDenoisedScale
+            )
+            || self.frontier_dag.len() != 1
+        {
+            return None;
+        }
+        let fe = self.frontier_dag[0];
+        let wait_idx = fe.fence;
+        if fe.seq == 0 || self.slot_seq[usize::from(wait_idx)] != fe.seq {
+            return None;
+        }
+
+        let mut reads = core::mem::take(&mut self.precise_reads);
+        reads.clear();
+        let mut writes = core::mem::take(&mut self.precise_writes);
+        writes.clear();
+        for &w in &e.writes[..usize::from(e.write_count)] {
+            Self::push_write_key(w, &mut writes);
+        }
+        Self::collect_upscale_io(e, &mut reads, &mut writes);
+
+        self.fence_seq += 1;
+        let seq = self.fence_seq;
+        let mut new_cov = fe.cov;
+        new_cov[EncoderClass::Compute as usize] = seq;
+        let f_ref = FenceRef {
+            fence: wait_idx,
+            seq,
+        };
+        self.waits.clear();
+        self.wait_stages.clear();
+        self.early = NO_FENCE;
+        self.group += 1;
+        self.list_join = e.position;
+        self.group_wait = wait_idx;
+        self.fence_group[usize::from(wait_idx)] = self.group;
+        self.last_join_seq = seq - 1;
+        self.last_join_fence = Some(f_ref);
+        self.clear_dag_maps();
+        self.slot_seq[usize::from(wait_idx)] = seq;
+        self.slot_cov[usize::from(wait_idx)] = new_cov;
+        self.slot_reach[usize::from(wait_idx)] = [0; 8];
+        self.slot_reach_epoch[usize::from(wait_idx)] = self.reach_epoch;
+        self.frontier_dag.clear();
+        self.frontier_dag.push(FrontierEntry {
+            fence: wait_idx,
+            seq,
+            cov: new_cov,
+        });
+        self.frontier.clear();
+        self.frontier.push(wait_idx);
+
+        for &r in &reads {
+            push_unique_ref(self.last_render_reader.entry(r).or_default(), f_ref);
+        }
+        for &w in &writes {
+            self.last_writer.insert(w, f_ref);
+            self.last_blit_reader.remove(&w);
+            self.last_render_reader.remove(&w);
+        }
+        self.precise_reads = reads;
+        self.precise_writes = writes;
+
+        let pos = e.position as usize;
+        if pos >= self.list_fences.len() {
+            self.list_fences.resize(pos + 1, NO_FENCE);
+        }
+        self.list_fences[pos] = wait_idx;
+        self.prev_encoder_fence = wait_idx;
+        self.prev_encoder_ref = Some(f_ref);
+        if crate::stats::on() {
+            self.count_order(e, true, 0);
+        }
         Some(wait_idx)
     }
 

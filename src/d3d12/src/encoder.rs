@@ -418,6 +418,7 @@ pub struct RenderEncoderData {
     pub use_geometry: bool,
     pub has_non_adaptable_pso: bool,
     pub has_ps: bool,
+    pub color_written_mask: u8,
     pub simultaneous_color_mask: u8,
     pub simultaneous_dsv: bool,
     pub uav_writes: bool,

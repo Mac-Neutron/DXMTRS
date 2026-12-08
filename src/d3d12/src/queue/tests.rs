@@ -855,6 +855,7 @@ fn make_render_encoder(position: u32, join: bool) -> RenderEncoderData {
         use_geometry: false,
         has_non_adaptable_pso: false,
         has_ps: false,
+        color_written_mask: 0,
         simultaneous_color_mask: 0,
         simultaneous_dsv: false,
         uav_writes: false,
@@ -8942,4 +8943,138 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
         )),
         "is_texture=false GENERIC_READ with vs_reads_texture=false must wait at VERTEX (0); stages={stages9:?}"
     );
+}
+
+#[test]
+fn prune_color_actions_prunes_unwritten_load_store_and_preserves_protected_slots() {
+    use winemetal_wire::{
+        WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
+        WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE,
+    };
+
+    use super::prune_color_actions;
+
+    let make_info = || {
+        let mut info = empty_render_pass_info();
+        for (idx, c) in info.colors.iter_mut().enumerate() {
+            c.texture = 0x1000 + idx as u64;
+        }
+        // Slot 0: unwritten (LOAD, STORE) -> pruned to (DONT_CARE, DONT_CARE).
+        info.colors[0].load_action = WMT_LOAD_ACTION_LOAD;
+        info.colors[0].store_action = WMT_STORE_ACTION_STORE;
+        // Slot 1: unwritten (LOAD, DONT_CARE) -> pruned to (DONT_CARE, DONT_CARE).
+        info.colors[1].load_action = WMT_LOAD_ACTION_LOAD;
+        info.colors[1].store_action = WMT_STORE_ACTION_DONT_CARE;
+        // Slot 2: written bit set -> preserved.
+        info.colors[2].load_action = WMT_LOAD_ACTION_LOAD;
+        info.colors[2].store_action = WMT_STORE_ACTION_STORE;
+        // Slot 3: (CLEAR, STORE) -> preserved (clear + store).
+        info.colors[3].load_action = WMT_LOAD_ACTION_CLEAR;
+        info.colors[3].store_action = WMT_STORE_ACTION_STORE;
+        // Slot 4: (DONT_CARE, STORE) discard side-effect -> preserved.
+        info.colors[4].load_action = WMT_LOAD_ACTION_DONT_CARE;
+        info.colors[4].store_action = WMT_STORE_ACTION_STORE;
+        // Slot 5: MSAA resolve target present -> preserved.
+        info.colors[5].load_action = WMT_LOAD_ACTION_LOAD;
+        info.colors[5].store_action = WMT_STORE_ACTION_STORE;
+        info.colors[5].resolve_texture = 0x2005;
+        // Slot 6: texture == 0 -> untouched.
+        info.colors[6].texture = 0;
+        info.colors[6].load_action = WMT_LOAD_ACTION_LOAD;
+        info.colors[6].store_action = WMT_STORE_ACTION_STORE;
+        info
+    };
+
+    let written_mask = 1u8 << 2;
+
+    // `allow_prune == false` leaves all slots untouched.
+    let mut no_prune = make_info();
+    prune_color_actions(&mut no_prune, written_mask, false, false);
+    assert_eq!(no_prune.colors[0].load_action, WMT_LOAD_ACTION_LOAD);
+    assert_eq!(no_prune.colors[0].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(no_prune.colors[1].load_action, WMT_LOAD_ACTION_LOAD);
+
+    // `suspending_or_resuming == true` leaves all slots untouched.
+    let mut suspended = make_info();
+    prune_color_actions(&mut suspended, written_mask, true, true);
+    assert_eq!(suspended.colors[0].load_action, WMT_LOAD_ACTION_LOAD);
+    assert_eq!(suspended.colors[0].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(suspended.colors[1].load_action, WMT_LOAD_ACTION_LOAD);
+
+    // Normal prune: slots 0 and 1 prune; slots 2..=6 remain untouched.
+    let mut info = make_info();
+    prune_color_actions(&mut info, written_mask, false, true);
+    assert_eq!(info.colors[0].load_action, WMT_LOAD_ACTION_DONT_CARE);
+    assert_eq!(info.colors[0].store_action, WMT_STORE_ACTION_DONT_CARE);
+    assert_eq!(info.colors[1].load_action, WMT_LOAD_ACTION_DONT_CARE);
+    assert_eq!(info.colors[1].store_action, WMT_STORE_ACTION_DONT_CARE);
+    assert_eq!(info.colors[2].load_action, WMT_LOAD_ACTION_LOAD);
+    assert_eq!(info.colors[2].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(info.colors[3].load_action, WMT_LOAD_ACTION_CLEAR);
+    assert_eq!(info.colors[3].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(info.colors[4].load_action, WMT_LOAD_ACTION_DONT_CARE);
+    assert_eq!(info.colors[4].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(info.colors[5].load_action, WMT_LOAD_ACTION_LOAD);
+    assert_eq!(info.colors[5].store_action, WMT_STORE_ACTION_STORE);
+    assert_eq!(info.colors[6].load_action, WMT_LOAD_ACTION_LOAD);
+    assert_eq!(info.colors[6].store_action, WMT_STORE_ACTION_STORE);
+}
+
+#[test]
+fn order_precise_upscale_passthrough_reuses_single_frontier_and_rejects_multi_frontier() {
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.order_precise);
+
+    let color = make_test_rt_view(70, 0xE001);
+    let output = make_test_rt_view(70, 0xE002);
+    let other = make_test_rt_view(70, 0xE003);
+
+    // 1. Single live frontier `f0`, plus `pending_full_join = true`: passthrough reuses `f0`.
+    let mut b0 = make_blit_encoder(0);
+    b0.base.join = true;
+    b0.base.writes[0] = color.descriptor_ptr();
+    b0.base.write_count = 1;
+    let f0 = order.order_precise(&b0.base, &[], false, false, false);
+    assert_eq!(order.frontier_dag.len(), 1);
+    let seq_before = order.slot_seq[usize::from(f0)];
+    order.pending_full_join = true;
+
+    let mut up = make_upscale_encoder(1, false);
+    up.color = Some(color);
+    up.output = Some(output.clone());
+
+    assert_eq!(
+        order.try_order_precise_upscale_passthrough(&up.base),
+        Some(f0)
+    );
+    assert_eq!(order.slot_seq[usize::from(f0)], seq_before + 1);
+    assert!(!order.pending_full_join);
+    assert_eq!(order.waits, [] as [u16; 0]);
+    let writer = order
+        .last_writer
+        .get(&output.descriptor_ptr())
+        .copied()
+        .expect("up.output must be recorded in last_writer");
+    assert_eq!(writer.fence, f0);
+    assert_eq!(writer.seq, seq_before + 1);
+
+    // Subsequent reader of `up.output` waits on `f0`.
+    let mut reader = make_blit_encoder(2);
+    reader.reads[0] = output.descriptor_ptr();
+    reader.read_count = 1;
+    let f_read = order.order_precise(&reader.base, &[], false, false, false);
+    assert!(
+        order.waits.contains(&f0),
+        "reader of upscale output must wait on reused fence f0"
+    );
+
+    // 2. Two independent frontiers (`frontier_dag.len() == 2`): passthrough returns `None`.
+    let mut independent = make_blit_encoder(3);
+    independent.base.writes[0] = other.descriptor_ptr();
+    independent.base.write_count = 1;
+    let f_indep = order.order_precise(&independent.base, &[], false, false, false);
+    assert_ne!(f_indep, f_read);
+    assert_eq!(order.frontier_dag.len(), 2);
+    assert_eq!(order.try_order_precise_upscale_passthrough(&up.base), None);
 }

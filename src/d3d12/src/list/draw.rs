@@ -670,6 +670,7 @@ pub fn pre_draw_with_options(
             use_geometry: false,
             has_non_adaptable_pso: false,
             has_ps: false,
+            color_written_mask: 0,
             simultaneous_color_mask: list.render_pass.simultaneous_color_mask,
             simultaneous_dsv: list.render_pass.simultaneous_dsv,
             uav_writes: false,
@@ -848,6 +849,7 @@ pub fn pre_draw_with_options(
     let dsv_write_ptr = unsafe {
         let render = &mut *alloc.encoder_current.cast::<RenderEncoderData>();
         render.has_ps |= pso_gfx.has_ps;
+        render.color_written_mask |= pso_gfx.color_writes_mask;
         render.depth_read |= pso_gfx.depth_reads;
         render.depth_written |= pso_gfx.depth_writes;
         render.stencil_read |= pso_gfx.stencil_reads;
