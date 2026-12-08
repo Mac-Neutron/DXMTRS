@@ -518,12 +518,17 @@ impl<'cx> Lowering<'_, 'cx> {
         byte_offset: Val<'cx>,
         ty: crate::llvm::Ty,
         align: u32,
+        invariant: bool,
     ) -> Result<Val<'cx>, Error> {
         let ptr = self.element_pointer(buffer, byte_offset, ty);
         if buffer.global_coherent {
             self.air().create_device_coherent_load(ty, ptr)
         } else {
-            Ok(self.b().aligned_load(ty, ptr, align))
+            let load = self.b().aligned_load(ty, ptr, align);
+            if invariant {
+                self.b().mark_invariant_load_in_space(load, 1);
+            }
+            Ok(load)
         }
     }
 
@@ -544,6 +549,22 @@ impl<'cx> Lowering<'_, 'cx> {
         Ok(())
     }
 
+    /// Whether a bounded SRV `addrspace(1)` buffer load is provably invariant across the shader.
+    fn srv_buffer_load_is_invariant(
+        &self,
+        view: &Handle<'_, 'cx>,
+        buffer: &BufferDescriptor<'cx>,
+    ) -> bool {
+        crate::module::wave3_opt_enabled()
+            && !bounds::off()
+            && view.cls == resource_class::SRV
+            && !buffer.global_coherent
+            && !self.dxil.writes_uav
+            && buffer
+                .metadata
+                .is_some_and(|m| m.const_u64() != Some(0xffff_ffff))
+    }
+
     /// `%dx.types.ResRet.T = {T, T, T, T, i32 status}`; components outside `mask` stay undef.
     ///
     /// `LowerBufferLoad`.
@@ -562,12 +583,14 @@ impl<'cx> Lowering<'_, 'cx> {
         let elem = tcx.field(call.ty(), 0).ok_or_else(|| unsupported(call))?;
         let size = primitive_bits(tcx, elem) / 8;
         let align = effective_struct_load_alignment(view, call, alignment, size);
+        let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
         Ok(Some(self.buffer_load_with_descriptor(
             call,
             &buffer,
             byte_offset,
             mask,
             Some(align),
+            invariant,
         )?))
     }
 
@@ -579,6 +602,7 @@ impl<'cx> Lowering<'_, 'cx> {
         byte_offset: Val<'cx>,
         mask: u32,
         alignment: Option<u32>,
+        invariant: bool,
     ) -> Result<Val<'cx>, Error> {
         let b = self.b();
         let tcx = self.tcx();
@@ -593,7 +617,8 @@ impl<'cx> Lowering<'_, 'cx> {
             for (c, field) in (0..4_u32).zip(&mut fields) {
                 if mask & (1 << c) != 0 {
                     let offset = b.add(byte_offset, self.int(c.wrapping_mul(size)));
-                    *field = Some(self.load_element(buffer, offset, elem, scalar_align)?);
+                    *field =
+                        Some(self.load_element(buffer, offset, elem, scalar_align, invariant)?);
                 }
             }
             fields[4] = Some(self.int(1));
@@ -606,7 +631,17 @@ impl<'cx> Lowering<'_, 'cx> {
             32 - mask.leading_zeros()
         };
         let base = self.access_pointer(buffer, byte_offset, elem, count);
-        self.load_from_base(ty, elem, base, mask, align, buffer.global_coherent)
+        self.load_from_base(
+            ty,
+            elem,
+            base,
+            mask,
+            align,
+            &BufferLoadMode {
+                global_coherent: buffer.global_coherent,
+                invariant,
+            },
+        )
     }
 
     /// Shares a single bounds check across multiple loads of the same `StructuredBuffer` element.
@@ -642,9 +677,25 @@ impl<'cx> Lowering<'_, 'cx> {
                 b.gep(tcx.int(8), elem_ptr_i8, &[off64])
             };
             let base = b.bitcast(ptr_i8, tcx.ptr(elem, space));
-            return Ok(Some(
-                self.load_from_base(ty, elem, base, mask, align, false)?,
-            ));
+            let invariant = crate::module::wave3_opt_enabled()
+                && !bounds::off()
+                && view.cls == resource_class::SRV
+                && !view
+                    .resource
+                    .flags
+                    .contains(ResourceFlags::GLOBALLY_COHERENT)
+                && !self.dxil.writes_uav;
+            return Ok(Some(self.load_from_base(
+                ty,
+                elem,
+                base,
+                mask,
+                align,
+                &BufferLoadMode {
+                    global_coherent: false,
+                    invariant,
+                },
+            )?));
         }
 
         if view.resource.kind != resource_kind::STRUCTURED_BUFFER {
@@ -766,6 +817,7 @@ impl<'cx> Lowering<'_, 'cx> {
         let b = self.b();
         let tcx = self.tcx();
         let cx = self.cx();
+        let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
         let elem_base = b.mul(spec.raw_index_arg, self.int(stride));
         if buffer.global_coherent
             || buffer
@@ -783,6 +835,7 @@ impl<'cx> Lowering<'_, 'cx> {
                 offset,
                 spec.mask,
                 Some(spec.align),
+                invariant,
             )?));
         }
 
@@ -804,7 +857,15 @@ impl<'cx> Lowering<'_, 'cx> {
         };
         let base = b.bitcast(ptr_i8, tcx.ptr(spec.elem, space));
         Ok(Some(self.load_from_base(
-            spec.ty, spec.elem, base, spec.mask, spec.align, false,
+            spec.ty,
+            spec.elem,
+            base,
+            spec.mask,
+            spec.align,
+            &BufferLoadMode {
+                global_coherent: false,
+                invariant,
+            },
         )?))
     }
 
@@ -816,7 +877,7 @@ impl<'cx> Lowering<'_, 'cx> {
         base: Val<'cx>,
         mask: u32,
         align: u32,
-        global_coherent: bool,
+        mode: &BufferLoadMode,
     ) -> Result<Val<'cx>, Error> {
         let b = self.b();
         let tcx = self.tcx();
@@ -825,7 +886,7 @@ impl<'cx> Lowering<'_, 'cx> {
         let size = elem_bits / 8;
         let scalar_align = align.clamp(1, size.max(1));
         if crate::module::wave3_opt_enabled()
-            && !global_coherent
+            && !mode.global_coherent
             && let Some(vec_count) = raw_vector_lanes(mask, size, align, elem_bits)
         {
             let vec_ty = tcx.vector(elem, vec_count);
@@ -837,6 +898,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 align.max(1)
             };
             let vec_val = b.aligned_load(vec_ty, vptr, load_align);
+            if mode.invariant {
+                b.mark_invariant_load_in_space(vec_val, 1);
+            }
             for (c, field) in (0..vec_count).zip(&mut fields) {
                 *field = Some(b.extract_element_u64(vec_val, u64::from(c)));
             }
@@ -844,10 +908,14 @@ impl<'cx> Lowering<'_, 'cx> {
             for (c, field) in (0..4_u32).zip(&mut fields) {
                 if mask & (1 << c) != 0 {
                     let ptr = b.const_gep1_32(elem, base, c);
-                    *field = Some(if global_coherent {
+                    *field = Some(if mode.global_coherent {
                         self.air().create_device_coherent_load(elem, ptr)?
                     } else {
-                        b.aligned_load(elem, ptr, scalar_align)
+                        let load = b.aligned_load(elem, ptr, scalar_align);
+                        if mode.invariant {
+                            b.mark_invariant_load_in_space(load, 1);
+                        }
+                        load
                     });
                 }
             }
@@ -2263,6 +2331,12 @@ fn const_i32_val(v: sys::ValueRef) -> Option<u32> {
     // SAFETY: `v` is verified to be a `ConstantInt`.
     let z = unsafe { sys::const_int_get_z_ext_value(v) };
     u32::try_from(z).ok()
+}
+
+/// Access mode flags for [`Lowering::load_from_base`].
+struct BufferLoadMode {
+    global_coherent: bool,
+    invariant: bool,
 }
 
 const fn clone_cbuffer_descriptor<'cx>(

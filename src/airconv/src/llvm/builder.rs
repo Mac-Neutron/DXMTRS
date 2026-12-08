@@ -571,6 +571,11 @@ impl<'cx> Builder<'cx> {
 
     /// Attaches `!invariant.load !{}` to `load` when it is a load from `addrspace(2)`.
     pub fn mark_invariant_load(&self, load: Val<'cx>) {
+        self.mark_invariant_load_in_space(load, 2);
+    }
+
+    /// Attaches `!invariant.load !{}` to `load` when it is a load from `space`.
+    pub fn mark_invariant_load_in_space(&self, load: Val<'cx>, space: u32) {
         // SAFETY: `load` is a live value of this context.
         if unsafe { sys::is_a_load_inst(load.raw()) }.is_null() {
             return;
@@ -580,7 +585,7 @@ impl<'cx> Builder<'cx> {
         // SAFETY: a value of this context.
         let ptr_ty = unsafe { sys::type_of(ptr) };
         // SAFETY: a pointer type of this context.
-        if unsafe { sys::get_pointer_address_space(ptr_ty) } != 2 {
+        if unsafe { sys::get_pointer_address_space(ptr_ty) } != space {
             return;
         }
         let name = b"invariant.load";

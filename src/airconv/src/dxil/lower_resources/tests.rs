@@ -834,9 +834,18 @@ fn raw_buffer_load_and_store_lowering() {
             assert_eq!(ir.matches(op_pat).count(), op_count, "{name}:\n{ir}");
             if let Some(align) = case.expected_align {
                 let suffix = format!(", align {align}");
+                let inv_prefix = format!("{suffix}, !invariant.load ");
+                let bounded_srv_load = !case.is_store && !case.root_desc && !case.global_coherent;
                 assert_eq!(
                     ir.lines()
-                        .filter(|l| l.contains(op_pat) && l.ends_with(&suffix))
+                        .filter(|l| {
+                            l.contains(op_pat)
+                                && if bounded_srv_load && crate::module::wave3_opt_enabled() {
+                                    l.contains(&inv_prefix)
+                                } else {
+                                    l.ends_with(&suffix)
+                                }
+                        })
                         .count(),
                     op_count,
                     "{name}:\n{ir}"

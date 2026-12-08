@@ -817,6 +817,16 @@ fn lower_body<'cx>(
     };
     let uav_fences = wave3.then(|| compute_uav_fences(&dxil.entry, &blocks));
     let pre_raster = pre_raster(dxil.entry.kind);
+    let md_name = b"dx.precise";
+    // SAFETY: `cx` is live; `md_name` holds its exact byte length.
+    let precise_md_kind = unsafe {
+        sys::get_md_kind_id_in_context(
+            cx.raw(),
+            md_name.as_ptr().cast(),
+            u32::try_from(md_name.len()).unwrap_or(0),
+        )
+    };
+    let allow_refactoring = (dxil.entry.shader_flags & SHADER_FLAG_DISABLE_MATH_REFACTORING) == 0;
     let lift = |raw| lift(cx, raw);
     for &bb in &blocks {
         // SAFETY: a block of the function being built.
@@ -835,7 +845,11 @@ fn lower_body<'cx>(
             let strip_pre_raster = position_slice
                 .as_ref()
                 .map_or(pre_raster, |slice| slice.contains(&inst));
-            strip_fast_math_of(inst, strip_pre_raster);
+            if wave3 {
+                apply_dxil_fast_math_of(inst, strip_pre_raster, precise_md_kind, allow_refactoring);
+            } else {
+                strip_fast_math_of(inst, strip_pre_raster);
+            }
             if scan.is_err() {
                 return;
             }
@@ -1253,7 +1267,8 @@ fn drop_metadata(inst: sys::ValueRef, invariant_kind: u32) {
     if entries.is_null() {
         return;
     }
-    // Preserve `!invariant.load` on `addrspace(2)` loads emitted by lowering/bindings.
+    // Preserve `!invariant.load` on `addrspace(2)` loads (and bounded Wave 3 `addrspace(1)`
+    // SRV loads) emitted by lowering/bindings.
     // SAFETY: `inst` is a live instruction in the module.
     let is_load = !unsafe { sys::is_a_load_inst(inst) }.is_null();
     let keep_invariant = if is_load {
@@ -1263,7 +1278,7 @@ fn drop_metadata(inst: sys::ValueRef, invariant_kind: u32) {
         let ptr_ty = unsafe { sys::type_of(ptr) };
         // SAFETY: `ptr_ty` is a pointer type of this context.
         let space = unsafe { sys::get_pointer_address_space(ptr_ty) };
-        space == 2
+        space == 2 || (crate::module::wave3_opt_enabled() && space == 1)
     } else {
         false
     };
@@ -1318,6 +1333,71 @@ pub(super) const fn pre_raster(kind: u32) -> bool {
         kind,
         shader_kind::VERTEX | shader_kind::GEOMETRY | shader_kind::HULL | shader_kind::DOMAIN
     )
+}
+
+/// DXIL `ShaderFlags` bit 1 (`DisableMathRefactoring`).
+const SHADER_FLAG_DISABLE_MATH_REFACTORING: u64 = 0x2;
+
+/// One instruction's fast-math flags under Wave 3 DXIL's float policy.
+fn apply_dxil_fast_math_of(
+    inst: sys::ValueRef,
+    pre_raster: bool,
+    precise_md_kind: u32,
+    allow_refactoring: bool,
+) {
+    // SAFETY: an instruction of the module.
+    if !unsafe { sys::is_af_cmp_inst(inst) }.is_null() {
+        // SAFETY: a compare, which carries fast-math flags.
+        unsafe { sys::air_copy_fast_math_flags(inst, FastMath::NONE.bits()) };
+        return;
+    }
+    // SAFETY: an instruction of the module.
+    if unsafe { sys::can_value_use_fast_math_flags(inst) } == 0 {
+        return;
+    }
+    // SAFETY: `inst` is a live instruction of the module.
+    let has_md = unsafe { sys::has_metadata(inst) } != 0;
+    let is_precise = has_md && {
+        // SAFETY: `inst` is a live instruction and `precise_md_kind` is from its context.
+        !unsafe { sys::get_metadata(inst, precise_md_kind) }.is_null()
+    };
+    if !allow_refactoring || is_precise {
+        // SAFETY: `inst` supports fast-math flags.
+        unsafe { sys::air_copy_fast_math_flags(inst, FastMath::NONE.bits()) };
+        return;
+    }
+    // SAFETY: `inst` is a live instruction of the module.
+    let opcode = unsafe { sys::get_instruction_opcode(inst) };
+    if matches!(
+        opcode,
+        sys::F_ADD | sys::F_SUB | sys::F_MUL | sys::F_DIV | sys::F_REM | sys::F_NEG
+    ) {
+        // SAFETY: `inst` is a live instruction of the module.
+        let ty = unsafe { sys::type_of(inst) };
+        // SAFETY: `ty` is a live type in the module's context.
+        let kind = unsafe { sys::get_type_kind(ty) };
+        let elem_kind = if kind == sys::VECTOR_TYPE_KIND {
+            // SAFETY: `ty` is a vector type.
+            let elem_ty = unsafe { sys::get_element_type(ty) };
+            // SAFETY: `elem_ty` is a live type in the module's context.
+            unsafe { sys::get_type_kind(elem_ty) }
+        } else {
+            kind
+        };
+        if elem_kind == sys::FLOAT_TYPE_KIND || elem_kind == sys::HALF_TYPE_KIND {
+            let mut flags = FastMath::NO_SIGNED_ZEROS.with(FastMath::APPROX_FUNC);
+            if !pre_raster {
+                flags = flags
+                    .with(FastMath::ALLOW_REASSOC)
+                    .with(FastMath::ALLOW_RECIPROCAL)
+                    .with(FastMath::ALLOW_CONTRACT);
+            }
+            // SAFETY: `inst` supports fast-math flags.
+            unsafe { sys::air_copy_fast_math_flags(inst, flags.bits()) };
+            return;
+        }
+    }
+    strip_fast_math_of(inst, pre_raster);
 }
 
 /// One instruction's fast-math flags under DXIL's float policy (`StripFastMath`).

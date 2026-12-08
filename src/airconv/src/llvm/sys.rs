@@ -212,13 +212,17 @@ const _: () = {
 // `LLVMOpcode`
 pub const ADD: Opcode = 8;
 pub const F_ADD: Opcode = 9;
+pub const F_SUB: Opcode = 11;
 pub const MUL: Opcode = 12;
 pub const F_MUL: Opcode = 13;
+pub const F_DIV: Opcode = 16;
+pub const F_REM: Opcode = 19;
 pub const AND: Opcode = 23;
 pub const OR: Opcode = 24;
 pub const XOR: Opcode = 25;
 #[cfg(all(test, feature = "oracle"))]
 pub const Z_EXT: Opcode = 31;
+pub const F_NEG: Opcode = 66;
 
 // `LLVMTypeKind`
 pub const VOID_TYPE_KIND: TypeKind = 0;
