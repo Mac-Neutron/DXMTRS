@@ -19,11 +19,15 @@ use winemetal_wire::{
 use super::{
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, Graphics, GraphicsIcbRecipe,
     PsoCommonTarget, compute_color_writes_mask, compute_max_tess_factor, compute_patch_per_group,
-    embedded_root_signature, geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode,
-    initialize_pso_fields, validate_shader_stages,
+    depth_stencil_access, embedded_root_signature, geometry_object_tgsize_is_multiple_of_sgwidth,
+    has_bytecode, initialize_pso_fields, validate_shader_stages,
 };
 use crate::{
-    abi::pipeline::{GraphicsPipelineStateDesc, ShaderBytecode},
+    abi::pipeline::{
+        COMPARISON_FUNC_ALWAYS, COMPARISON_FUNC_LESS, CULL_MODE_BACK, DEPTH_WRITE_MASK_ALL,
+        DepthStencilDesc, DepthStencilOpDesc, GraphicsPipelineStateDesc, STENCIL_OP_KEEP,
+        ShaderBytecode,
+    },
     device::Device,
     pipeline::compute::{Compute, ComputeIcbRecipe, compute_pipeline_info},
     shader_cache::RecipeFunction,
@@ -483,4 +487,113 @@ fn compute_color_writes_mask_tracks_formats_write_masks_and_rasterization() {
 
     // 3. All slots invalid/NONE yields 0.
     assert_eq!(compute_color_writes_mask(&base_colors, 1), 0);
+}
+
+#[test]
+fn depth_stencil_access_prunes_noop_depth_stencil_and_culled_faces() {
+    const CULL_NONE: u32 = 1;
+    const CULL_FRONT: u32 = 2;
+    const TOPO_LINE: u32 = 2;
+    const TOPO_TRIANGLE: u32 = 3;
+    const STENCIL_OP_REPLACE: u32 = 3;
+
+    let keep_always = DepthStencilOpDesc {
+        stencil_fail_op: STENCIL_OP_KEEP,
+        stencil_depth_fail_op: STENCIL_OP_KEEP,
+        stencil_pass_op: STENCIL_OP_KEEP,
+        stencil_func: COMPARISON_FUNC_ALWAYS,
+    };
+    let make_noop_ds = || DepthStencilDesc {
+        depth_enable: 1,
+        depth_write_mask: 0,
+        depth_func: COMPARISON_FUNC_ALWAYS,
+        stencil_enable: 1,
+        stencil_read_mask: 0xff,
+        stencil_write_mask: 0xff,
+        front_face: keep_always,
+        back_face: keep_always,
+    };
+
+    // 1. depth_enable=1, depth_write_mask=0, depth_func=ALWAYS + KEEP/ALWAYS stencil -> all false.
+    let mut ds = make_noop_ds();
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_NONE, &ds),
+        (false, false, false, false)
+    );
+
+    // 2. Depth read-only test (depth_func != ALWAYS) vs depth write with ALWAYS.
+    ds.depth_func = COMPARISON_FUNC_LESS;
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_NONE, &ds),
+        (true, false, false, false)
+    );
+    ds.depth_func = COMPARISON_FUNC_ALWAYS;
+    ds.depth_write_mask = DEPTH_WRITE_MASK_ALL;
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_NONE, &ds),
+        (true, true, false, false)
+    );
+
+    // 3. `stencil_read_mask == 0` disables stencil test read when no face writes stencil.
+    let mut ds_read = DepthStencilDesc {
+        depth_enable: 0,
+        depth_write_mask: 0,
+        stencil_read_mask: 0,
+        front_face: DepthStencilOpDesc {
+            stencil_func: COMPARISON_FUNC_LESS,
+            ..keep_always
+        },
+        back_face: keep_always,
+        ..make_noop_ds()
+    };
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_NONE, &ds_read),
+        (false, false, false, false)
+    );
+    ds_read.stencil_read_mask = 0x1;
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_NONE, &ds_read),
+        (false, false, true, false)
+    );
+
+    // 4. Culled front/back faces are ignored for triangles, but kept for points/lines (< 3).
+    let front_write_face = DepthStencilOpDesc {
+        stencil_pass_op: STENCIL_OP_REPLACE,
+        stencil_func: COMPARISON_FUNC_ALWAYS,
+        ..keep_always
+    };
+    let ds_front_write = DepthStencilDesc {
+        depth_enable: 0,
+        depth_write_mask: 0,
+        front_face: front_write_face,
+        back_face: keep_always,
+        ..make_noop_ds()
+    };
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_FRONT, &ds_front_write),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        depth_stencil_access(TOPO_LINE, CULL_FRONT, &ds_front_write),
+        (false, false, true, true)
+    );
+
+    let ds_back_test = DepthStencilDesc {
+        depth_enable: 0,
+        depth_write_mask: 0,
+        front_face: keep_always,
+        back_face: DepthStencilOpDesc {
+            stencil_func: COMPARISON_FUNC_LESS,
+            ..keep_always
+        },
+        ..make_noop_ds()
+    };
+    assert_eq!(
+        depth_stencil_access(TOPO_TRIANGLE, CULL_MODE_BACK, &ds_back_test),
+        (false, false, false, false)
+    );
+    assert_eq!(
+        depth_stencil_access(TOPO_LINE, CULL_MODE_BACK, &ds_back_test),
+        (false, false, true, false)
+    );
 }

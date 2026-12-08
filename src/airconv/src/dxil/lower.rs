@@ -295,6 +295,14 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         self.cx().tcx()
     }
 
+    /// Whether `call` affects pre-raster `SV_Position` determinism.
+    pub(super) fn is_position_invariant(&self, call: Val<'cx>) -> bool {
+        self.position_slice.as_ref().map_or_else(
+            || super::converter::pre_raster(self.entry.kind),
+            |slice| slice.contains(&call.raw()),
+        )
+    }
+
     /// Safe fast-math flags (`reassoc nsz arcp contract afn`, never `nnan` or `ninf`), respecting
     ///
     /// `!dx.precise` and pre-raster `SV_Position` determinism.
@@ -302,10 +310,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         if self.precise(call) {
             return None;
         }
-        let strip_pre_raster = self.position_slice.as_ref().map_or_else(
-            || super::converter::pre_raster(self.entry.kind),
-            |slice| slice.contains(&call.raw()),
-        );
+        let strip_pre_raster = self.is_position_invariant(call);
         let mut flags = FastMath::NO_SIGNED_ZEROS.with(FastMath::APPROX_FUNC);
         if !strip_pre_raster {
             flags = flags

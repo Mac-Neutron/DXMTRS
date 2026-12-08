@@ -756,12 +756,13 @@ impl Presenter {
         (frame_id, metadata, has_size)
     }
 
-    /// Prebuilds present pipelines, applies layer properties, and requests the first drawable.
+    /// Prebuilds present pipelines, applies layer properties, and optionally requests a drawable.
     ///
-    /// Runs during swapchain creation when WSI drawable prefetching is active so the first
-    /// `Present` call does not block a vCPU on pipeline compilation or drawable allocation.
+    /// Runs during swapchain creation so the first `Present` call does not block on pipeline
+    /// compilation or layer setup, while only requesting a drawable when drawable prefetching is
+    /// enabled.
     pub fn warm(&self) {
-        if self.prefetcher.is_none() || self.device == 0 || self.layer == 0 || self.library == 0 {
+        if self.device == 0 || self.layer == 0 || self.library == 0 {
             return;
         }
         if self.state().d3d9.is_some() {

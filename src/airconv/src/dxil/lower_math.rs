@@ -35,7 +35,12 @@ impl<'cx> Lowering<'_, 'cx> {
         let ty = call.ty();
         let done = |v: Val<'cx>| -> Result<Option<Val<'cx>>, Error> { Ok(Some(v)) };
         let fast = !self.precise(call);
-        let un = |op: FpUnOp| done(air.create_fp_un_op(op, arg(1)?, fast)?);
+        let un = |op: FpUnOp| -> Result<Option<Val<'cx>>, Error> {
+            let _fmf = crate::module::wave3_opt_enabled()
+                .then(|| self.safe_fast_math_guard(call))
+                .flatten();
+            done(air.create_fp_un_op(op, arg(1)?, fast)?)
+        };
         let i32_ty = tcx.int(32);
         let int = |v: u32| self.int(v);
 
@@ -100,8 +105,18 @@ impl<'cx> Lowering<'_, 'cx> {
                 done(b.select(none, cx.const_int(ty, u32::MAX.into(), false), zeros))
             }
 
-            op::F_MAX => done(air.create_fp_bin_op(FpBinOp::Fmax, arg(1)?, arg(2)?, true)?),
-            op::F_MIN => done(air.create_fp_bin_op(FpBinOp::Fmin, arg(1)?, arg(2)?, true)?),
+            op::F_MAX => {
+                let _fmf = crate::module::wave3_opt_enabled()
+                    .then(|| self.safe_fast_math_guard(call))
+                    .flatten();
+                done(air.create_fp_bin_op(FpBinOp::Fmax, arg(1)?, arg(2)?, true)?)
+            }
+            op::F_MIN => {
+                let _fmf = crate::module::wave3_opt_enabled()
+                    .then(|| self.safe_fast_math_guard(call))
+                    .flatten();
+                done(air.create_fp_bin_op(FpBinOp::Fmin, arg(1)?, arg(2)?, true)?)
+            }
             op::I_MAX => done(air.create_int_bin_op(IntBinOp::Max, arg(1)?, arg(2)?, true)?),
             op::I_MIN => done(air.create_int_bin_op(IntBinOp::Min, arg(1)?, arg(2)?, true)?),
             op::U_MAX => done(air.create_int_bin_op(IntBinOp::Max, arg(1)?, arg(2)?, false)?),
@@ -151,12 +166,20 @@ impl<'cx> Lowering<'_, 'cx> {
 
             // Fused unless precise (DXC marks those; Metal Shader Converter fuses the same ones).
             op::F_MAD => {
+                let _fmf = crate::module::wave3_opt_enabled()
+                    .then(|| self.safe_fast_math_guard(call))
+                    .flatten();
                 if !self.precise(call) {
                     return done(air.create_fma(arg(1)?, arg(2)?, arg(3)?)?);
                 }
                 done(b.fadd(b.fmul(arg(1)?, arg(2)?), arg(3)?))
             }
-            op::FMA => done(air.create_fma(arg(1)?, arg(2)?, arg(3)?)?),
+            op::FMA => {
+                let _fmf = crate::module::wave3_opt_enabled()
+                    .then(|| self.safe_fast_math_guard(call))
+                    .flatten();
+                done(air.create_fma(arg(1)?, arg(2)?, arg(3)?)?)
+            }
             op::I_MAD | op::U_MAD => done(b.add(b.mul(arg(1)?, arg(2)?), arg(3)?)),
             // (width, offset, value), as D3D's ibfe/ubfe
             op::IBFE | op::UBFE => {
@@ -183,6 +206,21 @@ impl<'cx> Lowering<'_, 'cx> {
 
             op::DOT2 | op::DOT3 | op::DOT4 => {
                 let n = opcode - op::DOT2 + 2;
+                if crate::module::wave3_opt_enabled() && !self.precise(call) {
+                    let _fmf = self.safe_fast_math_guard(call);
+                    let mut acc = b.fmul(arg(1)?, arg(1 + n)?);
+                    let pos_inv = self.is_position_invariant(call);
+                    for i in 1..n {
+                        let ai = arg(1 + i)?;
+                        let ci = arg(1 + n + i)?;
+                        acc = if pos_inv {
+                            air.create_fma(ai, ci, acc)?
+                        } else {
+                            b.fadd(b.fmul(ai, ci), acc)
+                        };
+                    }
+                    return done(acc);
+                }
                 let vec_ty = tcx.vector(ty, n);
                 let (mut a, mut c) = (cx.undef(vec_ty), cx.undef(vec_ty));
                 for i in 0..n {

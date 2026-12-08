@@ -55,9 +55,10 @@ use winemetal_wire::{
 use crate::{
     abi::{
         pipeline::{
-            BlendDesc, DEPTH_WRITE_MASK_ALL, DepthStencilDesc, E_NOTIMPL, FILL_MODE_SOLID,
-            GraphicsPipelineStateDesc, InputElementDesc, InputLayoutDesc, RasterizerDesc,
-            STENCIL_OP_KEEP, ShaderBytecode, StreamOutputDesc,
+            BlendDesc, COMPARISON_FUNC_ALWAYS, DEPTH_WRITE_MASK_ALL, DepthStencilDesc,
+            DepthStencilOpDesc, E_NOTIMPL, FILL_MODE_SOLID, GraphicsPipelineStateDesc,
+            InputElementDesc, InputLayoutDesc, RasterizerDesc, STENCIL_OP_KEEP, ShaderBytecode,
+            StreamOutputDesc,
         },
         vtbl::{ID3D12PipelineStateVtbl, IUnknownVtbl},
     },
@@ -2526,18 +2527,11 @@ pub unsafe fn create_graphics_pipeline_state(
         u32::from(WMT_WINDING_CLOCKWISE)
     };
 
-    let ds = &d.depth_stencil_state;
-    let depth_reads = ds.depth_enable != 0;
-    let depth_writes = depth_reads && ds.depth_write_mask != 0;
-    let stencil_reads = ds.stencil_enable != 0;
-    let face_writes = |f: &crate::abi::pipeline::DepthStencilOpDesc| {
-        f.stencil_fail_op != STENCIL_OP_KEEP
-            || f.stencil_depth_fail_op != STENCIL_OP_KEEP
-            || f.stencil_pass_op != STENCIL_OP_KEEP
-    };
-    let stencil_writes = stencil_reads
-        && ds.stencil_write_mask != 0
-        && (face_writes(&ds.front_face) || face_writes(&ds.back_face));
+    let (depth_reads, depth_writes, stencil_reads, stencil_writes) = depth_stencil_access(
+        d.primitive_topology_type,
+        d.rasterizer_state.cull_mode,
+        &d.depth_stencil_state,
+    );
 
     // SAFETY: `device_ptr` is a live `Device`.
     unsafe { add_ref_com(device_ptr) };
@@ -2588,6 +2582,39 @@ pub unsafe fn create_graphics_pipeline_state(
     // SAFETY: Release the initial ref from `ComObject::new()`.
     unsafe { release_com(raw) };
     hr
+}
+
+const fn stencil_face_writes(face: &DepthStencilOpDesc) -> bool {
+    face.stencil_fail_op != STENCIL_OP_KEEP
+        || face.stencil_depth_fail_op != STENCIL_OP_KEEP
+        || face.stencil_pass_op != STENCIL_OP_KEEP
+}
+
+const fn stencil_face_tests(face: &DepthStencilOpDesc, stencil_read_mask: u8) -> bool {
+    face.stencil_func != COMPARISON_FUNC_ALWAYS && stencil_read_mask != 0
+}
+
+/// Computes `(depth_reads, depth_writes, stencil_reads, stencil_writes)` for `DSV_PRUNE`.
+#[must_use]
+pub const fn depth_stencil_access(
+    primitive_topology_type: u32,
+    cull_mode: u32,
+    ds: &DepthStencilDesc,
+) -> (bool, bool, bool, bool) {
+    let front_active = primitive_topology_type < 3 || cull_mode != 2;
+    let back_active = primitive_topology_type < 3 || cull_mode != 3;
+    let depth_writes = ds.depth_enable != 0 && ds.depth_write_mask != 0;
+    let depth_reads =
+        ds.depth_enable != 0 && (depth_writes || ds.depth_func != COMPARISON_FUNC_ALWAYS);
+    let stencil_writes = ds.stencil_enable != 0
+        && ds.stencil_write_mask != 0
+        && ((front_active && stencil_face_writes(&ds.front_face))
+            || (back_active && stencil_face_writes(&ds.back_face)));
+    let stencil_reads = ds.stencil_enable != 0
+        && (stencil_writes
+            || (front_active && stencil_face_tests(&ds.front_face, ds.stencil_read_mask))
+            || (back_active && stencil_face_tests(&ds.back_face, ds.stencil_read_mask)));
+    (depth_reads, depth_writes, stencil_reads, stencil_writes)
 }
 
 #[cfg(test)]

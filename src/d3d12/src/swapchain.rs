@@ -1194,7 +1194,9 @@ pub unsafe fn create(
         sample_count: u8::try_from(sc_desc.sample_desc.count).unwrap_or(1),
     };
     // SAFETY: `mtl_dev_handle`, `layer_weak`, and `lib_handle` outlive the presenter.
-    let presenter = Some(Arc::new(unsafe { Presenter::new(&presenter_desc) }));
+    let presenter = Some(Arc::new(unsafe {
+        Presenter::with_prefetch(&presenter_desc, false)
+    }));
 
     let present_semaphore = create_semaphore(
         i32::try_from(SWAPCHAIN_LATENCY).unwrap_or(1),

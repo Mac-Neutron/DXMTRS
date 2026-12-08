@@ -945,3 +945,111 @@ entry:
         "expected PromoteSmallAllocaPass + SROA to eliminate all allocas:\n{printed}"
     );
 }
+
+#[test]
+fn pipeline_wave3_promotes_up_to_16_elements_and_respects_expansion_cap() {
+    use core::fmt::Write as _;
+
+    assert!(wave3_opt_enabled());
+
+    let mut ir_text = String::from(
+        "
+define float @dyn_9_floats(i64 %idx) {
+entry:
+  %a = alloca [9 x float], align 4
+",
+    );
+    for i in 0..9 {
+        let _ = write!(
+            ir_text,
+            "  %p{i} = getelementptr [9 x float], ptr %a, i64 0, i64 {i}\n\
+             \x20 store float 1.0, ptr %p{i}, align 4\n"
+        );
+    }
+    ir_text.push_str(
+        "  %dp = getelementptr [9 x float], ptr %a, i64 0, i64 %idx
+  %v = load float, ptr %dp, align 4
+  ret float %v
+}
+
+define i32 @dyn_16_i32(i32 %v, i64 %wi, i64 %ri) {
+entry:
+  %arr = alloca [16 x i32], align 4
+",
+    );
+    for i in 0..16 {
+        let _ = write!(
+            ir_text,
+            "  %q{i} = getelementptr [16 x i32], ptr %arr, i64 0, i64 {i}\n\
+             \x20 store i32 {i}, ptr %q{i}, align 4\n"
+        );
+    }
+    ir_text.push_str(
+        "  %wp = getelementptr [16 x i32], ptr %arr, i64 0, i64 %wi
+  store i32 %v, ptr %wp, align 4
+  %rp = getelementptr [16 x i32], ptr %arr, i64 0, i64 %ri
+  %out = load i32, ptr %rp, align 4
+  ret i32 %out
+}
+
+define float @too_large_17_floats(i64 %idx) {
+entry:
+  %big = alloca [17 x float], align 4
+  %p0 = getelementptr [17 x float], ptr %big, i64 0, i64 0
+  store float 1.0, ptr %p0, align 4
+  %dp = getelementptr [17 x float], ptr %big, i64 0, i64 %idx
+  %v = load float, ptr %dp, align 4
+  ret float %v
+}
+
+define float @expansion_cap_9_floats(i64 %wi, i64 %ri) {
+entry:
+  %cap = alloca [9 x float], align 4
+  %p0 = getelementptr [9 x float], ptr %cap, i64 0, i64 0
+  store float 1.0, ptr %p0, align 4
+",
+    );
+    let mut sum_acc = String::from("1.0");
+    for i in 0..15 {
+        let _ = write!(
+            ir_text,
+            "  %wp{i} = getelementptr [9 x float], ptr %cap, i64 0, i64 %wi\n\
+             \x20 store float {sum_acc}, ptr %wp{i}, align 4\n"
+        );
+        if i < 14 {
+            let _ = write!(
+                ir_text,
+                "  %rp{i} = getelementptr [9 x float], ptr %cap, i64 0, i64 %ri\n\
+                 \x20 %v{i} = load float, ptr %rp{i}, align 4\n\
+                 \x20 %s{i} = fadd float {sum_acc}, %v{i}\n"
+            );
+            sum_acc = format!("%s{i}");
+        }
+    }
+    let _ = writeln!(ir_text, "  ret float {sum_acc}\n}}");
+
+    let c_ir = std::ffi::CString::new(ir_text).unwrap();
+    let cx = Context::new();
+    let m = parse_ir(&cx, &c_ir);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+
+    let printed = String::from_utf8(m.print()).unwrap();
+    let fn_body = |name: &str| -> &str {
+        let start = printed.find(name).unwrap();
+        let rest = &printed[start..];
+        let end = rest.find("\n}\n").unwrap();
+        &rest[..end]
+    };
+
+    assert!(!fn_body("@dyn_9_floats").contains("alloca"), "{printed}");
+    assert!(!fn_body("@dyn_16_i32").contains("alloca"), "{printed}");
+    assert!(
+        fn_body("@too_large_17_floats").contains("alloca [17 x float]"),
+        "{printed}"
+    );
+    assert!(
+        fn_body("@expansion_cap_9_floats").contains("alloca [9 x float]"),
+        "{printed}"
+    );
+}

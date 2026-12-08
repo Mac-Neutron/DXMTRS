@@ -478,7 +478,7 @@ fn small_array_alloca_shape(alloca: sys::ValueRef) -> Option<(sys::TypeRef, u32,
     }
     // SAFETY: `allocated_ty` is an array type.
     let count = unsafe { sys::get_array_length(allocated_ty) };
-    if !(2..=8).contains(&count) {
+    if !(2..=16).contains(&count) {
         return None;
     }
     // SAFETY: `allocated_ty` is an array type.
@@ -670,9 +670,17 @@ fn analyze_promotable_alloca(alloca: sys::ValueRef) -> Option<PromotableAlloca> 
         }
     }
 
-    let has_dyn =
-        loads.iter().any(|l| l.dyn_idx.is_some()) || stores.iter().any(|s| s.dyn_idx.is_some());
-    if !has_dyn {
+    let dyn_loads = loads.iter().filter(|l| l.dyn_idx.is_some()).count();
+    let dyn_stores = stores.iter().filter(|s| s.dyn_idx.is_some()).count();
+    if dyn_loads == 0 && dyn_stores == 0 {
+        return None;
+    }
+    if count > 8
+        && dyn_loads
+            .saturating_add(dyn_stores)
+            .saturating_mul(count as usize)
+            > 256
+    {
         return None;
     }
 
