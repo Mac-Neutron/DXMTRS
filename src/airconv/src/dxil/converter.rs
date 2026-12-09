@@ -103,6 +103,18 @@ pub fn convert<'cx>(
     let pixel = entry.kind == shader_kind::PIXEL;
 
     let live_vertex_outputs = args.vertex.map_or([u32::MAX; 4], |v| v.live_output_scalars);
+    let dead_ps_targets = args.pixel.map_or(0, |p| {
+        if p.dual_source_blending != 0 {
+            return 0;
+        }
+        let mut mask = 0u8;
+        for (i, &fmt) in p.pixel_formats.iter().enumerate() {
+            if fmt == u32::MAX {
+                mask |= 1u8 << i;
+            }
+        }
+        mask
+    });
 
     let replay = shader.io.record(
         &mut desc,
@@ -186,7 +198,7 @@ pub fn convert<'cx>(
         dxil_main,
         epilogue_bb,
         None,
-        Some(live_vertex_outputs),
+        (Some(live_vertex_outputs), dead_ps_targets),
     )?;
     b.br(body);
 
@@ -245,7 +257,15 @@ pub fn convert_geometry_pipeline<'cx>(
     let (m, dxil_main) = load(stage, cx)?;
     let vertex_outputs = (!object).then_some(&vs.entry);
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(stage, conv, &m, dxil_main, epilogue, vertex_outputs, None)
+        lower_body(
+            stage,
+            conv,
+            &m,
+            dxil_main,
+            epilogue,
+            vertex_outputs,
+            (None, 0),
+        )
     };
     if object {
         gs::convert_vertex(Stage::Dxil(vs), Stage::Dxil(gs), name, &m, args, body)?;
@@ -325,7 +345,7 @@ pub fn convert_tessellation_hull<'cx>(
     }
 
     let vertex_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(vs, conv, &m, vs_entry, epilogue, None, None)
+        lower_body(vs, conv, &m, vs_entry, epilogue, None, (None, 0))
     };
     let hull_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_hull_body(vs, hs, conv, &m, (hs_cp_entry, hs_pcf_entry), epilogue)
@@ -373,7 +393,15 @@ pub fn convert_tessellation_domain<'cx>(
     check_heap_flags(&ds.entry, args.root_signature)?;
     let (m, dxil_main) = load(ds, cx)?;
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(ds, conv, &m, dxil_main, epilogue, Some(&hs.entry), None)
+        lower_body(
+            ds,
+            conv,
+            &m,
+            dxil_main,
+            epilogue,
+            Some(&hs.entry),
+            (None, 0),
+        )
     };
     ts::convert_domain(Stage::Dxil(ds), Stage::Dxil(hs), name, &m, args, body)?;
     finish(&m, &[dxil_main])?;
@@ -405,7 +433,7 @@ fn lower_hull_body<'cx>(
         .function
         .append_block(cx, c"hs_pcf_end")
         .ok_or_else(no_block)?;
-    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), None)?;
+    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), (None, 0))?;
 
     let cp_start = conv
         .function
@@ -416,7 +444,7 @@ fn lower_hull_body<'cx>(
         .append_block(cx, c"hs_cp_end")
         .ok_or_else(no_block)?;
     let cp_entry = if let Some(cp_fn) = cp_fn {
-        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), None)?
+        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), (None, 0))?
     } else {
         let cp_copy = conv
             .function
@@ -761,6 +789,149 @@ fn check_heap_flags(
     Ok(())
 }
 
+/// Computes `(ordered_blocks_rpo, idom)` over `blocks` rooted at `entry`.
+///
+/// Unreachable blocks are appended after the RPO sequence so every block in `blocks` is lowered.
+fn compute_rpo_and_idom(
+    blocks: &[sys::BasicBlockRef],
+    entry: sys::BasicBlockRef,
+) -> (
+    Vec<sys::BasicBlockRef>,
+    FxHashMap<sys::BasicBlockRef, sys::BasicBlockRef>,
+) {
+    let bb_to_idx: FxHashMap<sys::BasicBlockRef, usize> =
+        blocks.iter().enumerate().map(|(i, &b)| (b, i)).collect();
+    let Some(&root_idx) = bb_to_idx.get(&entry) else {
+        return (blocks.to_vec(), FxHashMap::default());
+    };
+    let mut succs: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    let mut preds: Vec<Vec<usize>> = vec![Vec::new(); blocks.len()];
+    for (u, &bb) in blocks.iter().enumerate() {
+        // SAFETY: `bb` is a live basic block of the function.
+        let term = unsafe { sys::get_basic_block_terminator(bb) };
+        if term.is_null() {
+            continue;
+        }
+        // SAFETY: `term` is a valid terminator instruction.
+        let count = unsafe { sys::get_num_successors(term) };
+        for s_i in 0..count {
+            // SAFETY: `s_i < count`, the terminator's successor count.
+            let succ_bb = unsafe { sys::get_successor(term, s_i) };
+            if let Some(&v) = bb_to_idx.get(&succ_bb) {
+                if let Some(list) = succs.get_mut(u) {
+                    list.push(v);
+                }
+                if let Some(list) = preds.get_mut(v) {
+                    list.push(u);
+                }
+            }
+        }
+    }
+
+    let mut visited = vec![false; blocks.len()];
+    if let Some(slot) = visited.get_mut(root_idx) {
+        *slot = true;
+    }
+    let mut postorder = Vec::with_capacity(blocks.len());
+    let mut stack = vec![(root_idx, 0usize)];
+    while let Some((u, edge_idx)) = stack.last_mut() {
+        let next_succ = succs.get(*u).and_then(|list| list.get(*edge_idx)).copied();
+        if let Some(v) = next_succ {
+            *edge_idx += 1;
+            if visited.get(v).copied() == Some(false) {
+                if let Some(slot) = visited.get_mut(v) {
+                    *slot = true;
+                }
+                stack.push((v, 0));
+            }
+        } else {
+            postorder.push(*u);
+            stack.pop();
+        }
+    }
+    postorder.reverse();
+    let rpo_blocks = postorder;
+    let rpo_len = rpo_blocks.len();
+    let mut rpo_num = vec![usize::MAX; blocks.len()];
+    for (rpo_i, &blk_idx) in rpo_blocks.iter().enumerate() {
+        if let Some(slot) = rpo_num.get_mut(blk_idx) {
+            *slot = rpo_i;
+        }
+    }
+
+    let intersect = |doms: &[usize], mut b1: usize, mut b2: usize| -> usize {
+        while b1 != b2 {
+            while b1 > b2 {
+                b1 = doms.get(b1).copied().unwrap_or(0);
+            }
+            while b2 > b1 {
+                b2 = doms.get(b2).copied().unwrap_or(0);
+            }
+        }
+        b1
+    };
+
+    let mut doms = vec![usize::MAX; rpo_len];
+    if let Some(root_dom) = doms.get_mut(0) {
+        *root_dom = 0;
+    }
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for rpo_i in 1..rpo_len {
+            let Some(&blk_idx) = rpo_blocks.get(rpo_i) else {
+                continue;
+            };
+            let Some(pred_list) = preds.get(blk_idx) else {
+                continue;
+            };
+            let mut new_idom = usize::MAX;
+            for &p_blk in pred_list {
+                let p_rpo = rpo_num.get(p_blk).copied().unwrap_or(usize::MAX);
+                if p_rpo < rpo_len && doms.get(p_rpo).copied() != Some(usize::MAX) {
+                    new_idom = if new_idom == usize::MAX {
+                        p_rpo
+                    } else {
+                        intersect(&doms, p_rpo, new_idom)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && doms.get(rpo_i).copied() != Some(new_idom) {
+                if let Some(slot) = doms.get_mut(rpo_i) {
+                    *slot = new_idom;
+                }
+                changed = true;
+            }
+        }
+    }
+
+    let mut idom = FxHashMap::default();
+    for rpo_i in 1..rpo_len {
+        let parent_rpo = doms.get(rpo_i).copied().unwrap_or(usize::MAX);
+        if parent_rpo < rpo_len
+            && let Some(&child_blk) = rpo_blocks.get(rpo_i)
+            && let Some(&parent_blk) = rpo_blocks.get(parent_rpo)
+            && let Some(&child_bb) = blocks.get(child_blk)
+            && let Some(&parent_bb) = blocks.get(parent_blk)
+        {
+            idom.insert(child_bb, parent_bb);
+        }
+    }
+
+    let mut ordered = Vec::with_capacity(blocks.len());
+    for &blk_idx in &rpo_blocks {
+        if let Some(&bb) = blocks.get(blk_idx) {
+            ordered.push(bb);
+        }
+    }
+    for (blk_idx, &bb) in blocks.iter().enumerate() {
+        if visited.get(blk_idx).copied() == Some(false) {
+            ordered.push(bb);
+        }
+    }
+    (ordered, idom)
+}
+
 /// The DXIL entry's blocks moved into the function being built, lowered (`LowerBody`).
 ///
 /// They go to the end of the function, its returns become branches to `epilogue`, and every
@@ -774,8 +945,9 @@ fn lower_body<'cx>(
     dxil_main: sys::ValueRef,
     epilogue: Block<'cx>,
     vertex_outputs: Option<&EntryInfo>,
-    standalone_live_outputs: Option<[u32; 4]>,
+    output_mask: (Option<[u32; 4]>, u8),
 ) -> Result<Block<'cx>, Error> {
+    let (standalone_live_outputs, dead_ps_targets) = output_mask;
     let standalone_vertex = standalone_live_outputs.is_some();
     let live_vertex_outputs = standalone_live_outputs.unwrap_or([u32::MAX; 4]);
     let cx = m.cx();
@@ -798,6 +970,7 @@ fn lower_body<'cx>(
         // the whole list, in order).
         unsafe { sys::move_basic_block_after(bb, last) };
     }
+    let (ordered_blocks, idom) = compute_rpo_and_idom(&blocks, body.raw());
     // Collected first: lowering erases them.
     let mut calls = Vec::new();
     // 64-bit groupshared atomics (Task 14c).
@@ -828,7 +1001,7 @@ fn lower_body<'cx>(
     };
     let allow_refactoring = (dxil.entry.shader_flags & SHADER_FLAG_DISABLE_MATH_REFACTORING) == 0;
     let lift = |raw| lift(cx, raw);
-    for &bb in &blocks {
+    for &bb in &ordered_blocks {
         // SAFETY: a block of the function being built.
         let ret = unsafe { sys::get_basic_block_terminator(bb) };
         // SAFETY: null checked first; else an instruction.
@@ -868,6 +1041,10 @@ fn lower_body<'cx>(
         });
         scan?;
     }
+    let caches = super::lower::LowerCaches {
+        idom: core::cell::RefCell::new(idom),
+        ..super::lower::LowerCaches::default()
+    };
     let lowering = Lowering {
         conv,
         dxil,
@@ -876,7 +1053,8 @@ fn lower_body<'cx>(
         uav_fences,
         position_slice,
         live_vertex_outputs,
-        caches: super::lower::LowerCaches::default(),
+        dead_ps_targets,
+        caches,
     };
     for &call in &calls {
         // SAFETY: each call once; `calls` is not read after this loop.

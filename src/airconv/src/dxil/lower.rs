@@ -52,6 +52,7 @@ type SamplerDescCache<'cx> = RefCell<FxHashMap<RangeKey, Option<SamplerDescripto
 /// Per-basic-block caches for DXIL resource lowering.
 #[derive(Default)]
 pub struct LowerCaches<'cx> {
+    pub idom: RefCell<FxHashMap<sys::BasicBlockRef, sys::BasicBlockRef>>,
     pub buffer_cache: BufferDescCache<'cx>,
     pub texture_cache: TextureDescCache<'cx>,
     pub cbuffer_cache: CbufferDescCache<'cx>,
@@ -63,6 +64,28 @@ pub struct LowerCaches<'cx> {
     pub in_bounds_cache: RefCell<FxHashMap<InBoundsKey, Val<'cx>>>,
     pub raw_base_ptrs:
         RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
+}
+
+impl LowerCaches<'_> {
+    /// Looks up `lookup(bb)` along the dominator chain starting at `start_bb`.
+    pub fn lookup_dom<V>(
+        &self,
+        start_bb: sys::BasicBlockRef,
+        mut lookup: impl FnMut(sys::BasicBlockRef) -> Option<V>,
+    ) -> Option<V> {
+        let mut cur = start_bb;
+        for _ in 0..256 {
+            if let Some(val) = lookup(cur) {
+                return Some(val);
+            }
+            let next = self.idom.borrow().get(&cur).copied()?;
+            if next == cur {
+                break;
+            }
+            cur = next;
+        }
+        None
+    }
 }
 
 /// The lowering of one DXIL body's calls (`Lowering`).
@@ -77,6 +100,7 @@ pub struct Lowering<'a, 'cx> {
     pub uav_fences: Option<FxHashSet<sys::ValueRef>>,
     pub position_slice: Option<FxHashSet<sys::ValueRef>>,
     pub live_vertex_outputs: [u32; 4],
+    pub dead_ps_targets: u8,
     pub caches: LowerCaches<'cx>,
 }
 
@@ -553,6 +577,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         };
         let head = self.insert_block()?;
         let done = split(head, at);
+        self.caches.idom.borrow_mut().insert(done.raw(), head.raw());
         // SAFETY: `head`'s terminator is the branch the split just made, held by nothing.
         unsafe { erase_terminator(head) };
         let block = || done.insert_before(cx, c"");
@@ -1089,6 +1114,12 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                         return Ok(None);
                     }
                 }
+                if self.entry.kind == shader_kind::PIXEL && e.kind == semantic_kind::TARGET {
+                    let target = e.semantic_indices.first().copied().unwrap_or(0);
+                    if target < 8 && (self.dead_ps_targets & (1u8 << target)) != 0 {
+                        return Ok(None);
+                    }
+                }
                 let value = arg(4)?;
                 match e.kind {
                     semantic_kind::DEPTH
@@ -1135,9 +1166,16 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                 if cond.const_u64() == Some(0) {
                     return Ok(None);
                 }
+                // SAFETY: `call` is a live instruction in a basic block.
+                let old_bb = unsafe { sys::get_instruction_parent(call.raw()) };
                 // SAFETY: a condition and the call it splits before, of the function built.
                 let then =
                     unsafe { sys::air_split_block_and_insert_if_then(cond.raw(), call.raw(), 0) };
+                // SAFETY: `call` stays in the split tail basic block.
+                let new_tail_bb = unsafe { sys::get_instruction_parent(call.raw()) };
+                if !old_bb.is_null() && !new_tail_bb.is_null() && new_tail_bb != old_bb {
+                    self.caches.idom.borrow_mut().insert(new_tail_bb, old_bb);
+                }
                 b.position_before(self.val(then)?);
                 air.create_discard()?;
                 Ok(None)

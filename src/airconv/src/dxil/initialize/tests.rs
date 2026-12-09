@@ -235,6 +235,7 @@ fn hull_fitting_and_hull_domain_reflection() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     let hull_shader = dummy_shader(shader_kind::HULL, decls, Io::default());

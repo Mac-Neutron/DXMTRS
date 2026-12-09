@@ -34,7 +34,7 @@ use crate::{
         signature::Io,
         types::{
             EntryInfo, HEAP_RANGE_BASE, HEAP_SPACE, MALFORMED_WAVE_SIZE, Resource, ResourceFlags,
-            component_type, op, resource_class, resource_kind, shader_kind,
+            component_type, op, resource_class, resource_kind, semantic_kind, shader_kind,
         },
     },
     llvm::{Context, Module, sys},
@@ -75,6 +75,8 @@ pub struct DxilShader {
     pub writes_uav: bool,
     /// Bit 1 (`2`) when a pre-raster shader reads or queries a non-buffer texture, `0` otherwise.
     pub vs_reads_texture_bit: u32,
+    /// Bit 2 (`4`) when a pixel shader discards or writes depth, coverage, or stencil.
+    pub ps_non_target_effect_bit: u32,
 }
 
 /// `llvm-c/Target.h`'s `LLVMTargetDataRef`.
@@ -210,6 +212,17 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
     } else {
         0
     };
+    let ps_non_target_effect_bit = if entry.kind == shader_kind::PIXEL
+        && (ops.contains(&op::DISCARD)
+            || entry
+                .outputs
+                .iter()
+                .any(|e| e.kind != semantic_kind::TARGET))
+    {
+        4
+    } else {
+        0
+    };
     // The compile links airconv's msad and sample position helpers for these.
     if ops.contains(&op::MSAD) {
         info.flags.insert(ShaderFlags::USE_MSAD);
@@ -257,10 +270,10 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         && quad_ops.iter().any(|o| ops.contains(o));
     let pull_mode = pull_mode_elements(&m)?;
     let used_inputs = (entry.kind == shader_kind::PIXEL)
-        .then(|| used_pixel_inputs(&m))
+        .then(|| used_pixel_input_components(&entry, &m))
         .flatten();
     let mut io = Io::default();
-    io.add_signature_handlers_with_used_inputs(
+    io.add_signature_handlers_with_used_components(
         &entry,
         &ops,
         &pull_mode,
@@ -295,6 +308,7 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         capture_hash,
         writes_uav,
         vs_reads_texture_bit,
+        ps_non_target_effect_bit,
     })
 }
 
@@ -336,6 +350,15 @@ impl DxilShader {
             }
             _ => StageReflection::None,
         };
+        let (srv_slot_mask_lo, srv_slot_mask_hi) = if self.program_type == shader_kind::PIXEL {
+            let [s0, s1, s2, s3] = self.io.ps_used_input_scalars;
+            (
+                u64::from(s0) | (u64::from(s1) << 32),
+                u64::from(s2) | (u64::from(s3) << 32),
+            )
+        } else {
+            (0, 0)
+        };
         Reflection {
             constant_buffer_table_bind_index: u32::MAX,
             argument_buffer_bind_index: u32::MAX,
@@ -345,11 +368,13 @@ impl DxilShader {
             constant_buffer_slot_mask: 0,
             sampler_slot_mask: 0,
             uav_slot_mask: 0,
-            srv_slot_mask_hi: 0,
-            srv_slot_mask_lo: 0,
+            srv_slot_mask_hi,
+            srv_slot_mask_lo,
             num_output_element: self.io.max_output_register,
             argument_table_qwords: 0,
-            writes_uav: u32::from(self.writes_uav) | self.vs_reads_texture_bit,
+            writes_uav: u32::from(self.writes_uav)
+                | self.vs_reads_texture_bit
+                | self.ps_non_target_effect_bit,
         }
     }
 }
@@ -802,6 +827,7 @@ fn pull_mode_elements(m: &Module<'_>) -> Result<BTreeSet<u32>, Error> {
 }
 
 /// Signature element IDs read by pixel shader input ops, or `None` if any sigId is non-constant.
+#[cfg(test)]
 pub fn used_pixel_inputs(m: &Module<'_>) -> Option<BTreeSet<u32>> {
     let mut used = BTreeSet::new();
     for call in dx_op_functions(m).into_iter().flat_map(call_users) {
@@ -814,6 +840,52 @@ pub fn used_pixel_inputs(m: &Module<'_>) -> Option<BTreeSet<u32>> {
                 return None;
             }
             used.insert(id);
+        }
+    }
+    Some(used)
+}
+
+/// Per-`(element_id, row)` component mask of pixel input elements read by `m`.
+///
+/// `None` if any input load/eval reads a non-constant element ID or an undeclared element.
+#[must_use]
+pub fn used_pixel_input_components(
+    entry: &EntryInfo,
+    m: &Module<'_>,
+) -> Option<BTreeMap<(u32, u32), u8>> {
+    let mut used: BTreeMap<(u32, u32), u8> = BTreeMap::new();
+    for call in instructions(m) {
+        if !crate::dxil::metadata::is_call(call) {
+            continue;
+        }
+        if matches!(
+            op_code(call),
+            op::LOAD_INPUT | op::EVAL_SNAPPED | op::EVAL_SAMPLE_INDEX | op::EVAL_CENTROID | 137
+        ) {
+            let id = const_u32(arg(call, 1), u32::MAX);
+            if id == u32::MAX {
+                return None;
+            }
+            let e = entry.inputs.iter().find(|e| e.id == id)?;
+            let row_arg = const_u32(arg(call, 2), u32::MAX);
+            let col_arg = const_u32(arg(call, 3), u32::MAX);
+            let full_cols = if e.cols >= 4 {
+                0xf
+            } else {
+                (1u8 << e.cols) - 1
+            };
+            let comp_bit = if col_arg < e.cols {
+                1u8 << col_arg
+            } else {
+                full_cols
+            };
+            if row_arg < e.rows {
+                *used.entry((id, row_arg)).or_insert(0) |= comp_bit;
+            } else {
+                for r in 0..e.rows {
+                    *used.entry((id, r)).or_insert(0) |= comp_bit;
+                }
+            }
         }
     }
     Some(used)

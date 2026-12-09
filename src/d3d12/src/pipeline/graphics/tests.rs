@@ -637,12 +637,15 @@ fn compute_live_vs_outputs_prunes_unconsumed_and_handles_no_ps_and_case() {
 
     // 1. Non-DXIL falls back to all-live sentinel.
     assert_eq!(
-        compute_live_vs_outputs(&vs_dxbc, false, &[], 0),
+        compute_live_vs_outputs(&vs_dxbc, false, &[], 0, [u32::MAX; 4]),
         [u32::MAX; 4]
     );
 
     // 2. Depth-only (`has_ps == false`) on DXIL prunes all varyings -> `[0; 4]`.
-    assert_eq!(compute_live_vs_outputs(&vs_dxil, false, &[], 0), [0; 4]);
+    assert_eq!(
+        compute_live_vs_outputs(&vs_dxil, false, &[], 0, [u32::MAX; 4]),
+        [0; 4]
+    );
 
     // 3. Paired PS consumes `tExCoOrD0` (reg 0, used bit 0) and `cOlOr1` (reg 2, used bit 2),
     //    while `NORMAL0` (reg 1) is masked out by `ps_used_input_mask` (`!(1 << 1)`).
@@ -654,11 +657,45 @@ fn compute_live_vs_outputs_prunes_unconsumed_and_handles_no_ps_and_case() {
     let ps_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::ISGN, &ps_sig)])
         .expect("ps dxil container");
 
-    let live = compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, (1 << 0) | (1 << 2));
+    let live =
+        compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, (1 << 0) | (1 << 2), [u32::MAX; 4]);
     // Expected bits:
     // - SV_Position (reg 0, mask 0b1111): bits 0..=3 -> 0x000f
     // - TEXCOORD0 (reg 1, mask 0b0011): bits 4..=5 -> 0x0030
     // - NORMAL0 (reg 2): pruned
     // - COLOR1 (reg 3, mask 0b1111): bits 12..=15 -> 0xf000
     assert_eq!(live, [0xf03f, 0, 0, 0]);
+}
+
+#[test]
+fn compute_live_vs_outputs_prunes_per_component_with_shifted_start_col() {
+    // VS outputs:
+    // - SV_Position @ reg 0 mask 0b1111 -> bits 0..=3
+    // - TEXCOORD0   @ reg 1 mask 0b1100 (start_col=2, cols=2: z,w -> bits 6,7)
+    // - COLOR0      @ reg 2 mask 0b1111 (start_col=0, cols=4 -> bits 8..=11)
+    let vs_sig = build_v4_sig_blob(&[
+        (b"SV_Position", 0, 1, 0, 0b1111),
+        (b"TEXCOORD", 0, 0, 1, 0b1100),
+        (b"COLOR", 0, 0, 2, 0b1111),
+    ]);
+    let vs_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::OSGN, &vs_sig)])
+        .expect("vs dxil container");
+
+    // PS inputs:
+    // - TEXCOORD0 @ reg 0 mask 0b0110 (start_col=1, cols=2; only relative col 1 => p_col=2)
+    // - COLOR0    @ reg 1 mask 0b1111 (only col 1 and col 2 live in PS -> bits 5,6 of reg 1)
+    let ps_sig = build_v4_sig_blob(&[(b"TEXCOORD", 0, 0, 0, 0b0110), (b"COLOR", 0, 0, 1, 0b1111)]);
+    let ps_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::ISGN, &ps_sig)])
+        .expect("ps dxil container");
+
+    // `ps_used_input_scalars[0]`:
+    // - reg 0 col 2 => bit 2
+    // - reg 1 col 1,2 => bits 5,6
+    let ps_scalars = [(1u32 << 2) | (1u32 << 5) | (1u32 << 6), 0, 0, 0];
+    let live = compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, 0b11, ps_scalars);
+    // Expected VS live bits:
+    // - SV_Position (reg 0): 0b1111 -> 0x000f
+    // - TEXCOORD0 (reg 1): relative c=1 => q_col = 2 + 1 = 3 -> bit 7 (0x0080)
+    // - COLOR0 (reg 2): cols 1,2 -> bits 9,10 (0x0600)
+    assert_eq!(live, [0x068f, 0, 0, 0]);
 }

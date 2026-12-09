@@ -166,6 +166,7 @@ pub struct Io {
     pub pso_valid_output_reg_mask: u32,
     pub ps_has_coverage_output: u32,
     pub ps_used_input_mask: u32,
+    pub ps_used_input_scalars: [u32; 4],
     pub num_mesh_vertex_data: u32,
     /// Input elements that are in no register (unpacked system values).
     ///
@@ -205,13 +206,12 @@ impl Io {
         )
     }
 
-    /// `AddSignatureHandlers`, skipping unread pixel `FragmentStageIn` varyings when
-    ///
-    /// `used_pixel_inputs` is `Some`.
+    /// `AddSignatureHandlers`, skipping unread pixel `FragmentStageIn` varyings.
     ///
     /// # Errors
     ///
     /// `DXIL: <what> not supported` for an element the stage cannot take, [`NAME_NOT_UTF8`].
+    #[cfg(test)]
     pub fn add_signature_handlers_with_used_inputs(
         &mut self,
         entry: &EntryInfo,
@@ -221,13 +221,53 @@ impl Io {
         quads_2d: bool,
         flat_index: bool,
     ) -> Result<(), Error> {
+        let used_map = used_pixel_inputs.map(|used| {
+            let mut map = BTreeMap::new();
+            for e in &entry.inputs {
+                if e.kind == semantic_kind::ARBITRARY && used.contains(&e.id) {
+                    let full_cols = if e.cols >= 4 {
+                        0xf
+                    } else {
+                        (1u8 << e.cols) - 1
+                    };
+                    for r in 0..e.rows {
+                        map.insert((e.id, r), full_cols);
+                    }
+                }
+            }
+            map
+        });
+        self.add_signature_handlers_with_used_components(
+            entry,
+            ops,
+            pull_mode_elements,
+            used_map.as_ref(),
+            quads_2d,
+            flat_index,
+        )
+    }
+
+    /// `AddSignatureHandlers`, trimming pixel `FragmentStageIn` varyings per component mask.
+    ///
+    /// # Errors
+    ///
+    /// `DXIL: <what> not supported` for an element the stage cannot take, [`NAME_NOT_UTF8`].
+    pub fn add_signature_handlers_with_used_components(
+        &mut self,
+        entry: &EntryInfo,
+        ops: &BTreeSet<u32>,
+        pull_mode_elements: &BTreeSet<u32>,
+        used_pixel_components: Option<&BTreeMap<(u32, u32), u8>>,
+        quads_2d: bool,
+        flat_index: bool,
+    ) -> Result<(), Error> {
         match entry.kind {
             shader_kind::COMPUTE => {
                 self.add_compute(entry, ops, quads_2d, flat_index);
                 Ok(())
             }
             shader_kind::VERTEX => self.add_vertex(entry),
-            shader_kind::PIXEL => self.add_pixel(entry, pull_mode_elements, used_pixel_inputs),
+            shader_kind::PIXEL => self.add_pixel(entry, pull_mode_elements, used_pixel_components),
             shader_kind::GEOMETRY => self.add_geometry(entry),
             shader_kind::HULL => self.add_hull(entry),
             shader_kind::DOMAIN => self.add_domain(entry),
@@ -411,9 +451,15 @@ impl Io {
         &mut self,
         entry: &EntryInfo,
         pull_mode_elements: &BTreeSet<u32>,
-        used_inputs: Option<&BTreeSet<u32>>,
+        used_inputs: Option<&BTreeMap<(u32, u32), u8>>,
     ) -> Result<(), Error> {
-        self.ps_used_input_mask = if used_inputs.is_none() { u32::MAX } else { 0 };
+        if used_inputs.is_none() {
+            self.ps_used_input_mask = u32::MAX;
+            self.ps_used_input_scalars = [u32::MAX; 4];
+        } else {
+            self.ps_used_input_mask = 0;
+            self.ps_used_input_scalars = [0; 4];
+        }
         let has_depth_output = entry.outputs.iter().any(|e| {
             matches!(
                 e.kind,
@@ -468,27 +514,51 @@ impl Io {
                     }
                 }
                 semantic_kind::ARBITRARY => {
-                    if used_inputs.is_some_and(|used| !used.contains(&e.id)) {
-                        continue;
-                    }
-                    if e.start_row < 0 {
-                        self.ps_used_input_mask = u32::MAX;
-                    } else {
-                        for r in 0..e.rows {
-                            let row = e.start_row.cast_unsigned().wrapping_add(r);
-                            if row < 32 {
-                                self.ps_used_input_mask |= 1u32 << row;
-                            } else {
-                                self.ps_used_input_mask = u32::MAX;
-                            }
-                        }
-                    }
                     let interp = air_interpolation(e.interpolation);
                     let pull_mode = pull_mode_elements.contains(&e.id)
                         && interp != Interpolation::Flat
                         && register_type(e.ty) == FLOAT;
+                    let full_cols = if e.cols >= 4 {
+                        0xf
+                    } else {
+                        (1u8 << e.cols) - 1
+                    };
+                    let mut any_used = false;
                     for r in 0..e.rows {
-                        let (user, ty) = varying(e, r)?;
+                        let comp_mask = used_inputs
+                            .map_or(full_cols, |map| map.get(&(e.id, r)).copied().unwrap_or(0));
+                        if comp_mask == 0 {
+                            continue;
+                        }
+                        any_used = true;
+                        let trimmed_cols = (8 - comp_mask.leading_zeros()).min(e.cols).max(1);
+                        if e.start_row < 0 || e.start_col < 0 || reg.wrapping_add(r) >= 32 {
+                            self.ps_used_input_mask = u32::MAX;
+                            self.ps_used_input_scalars = [u32::MAX; 4];
+                        } else {
+                            let row = reg.wrapping_add(r);
+                            self.ps_used_input_mask |= 1u32 << row;
+                            let base_col = e.start_col.cast_unsigned();
+                            for c in 0..e.cols {
+                                if (comp_mask & (1u8 << c)) != 0 {
+                                    let abs_col = base_col.wrapping_add(c);
+                                    if abs_col < 4 {
+                                        let bit = row * 4 + abs_col;
+                                        if let Some(word) =
+                                            self.ps_used_input_scalars.get_mut((bit / 32) as usize)
+                                        {
+                                            *word |= 1u32 << (bit % 32);
+                                        }
+                                    } else {
+                                        self.ps_used_input_scalars = [u32::MAX; 4];
+                                    }
+                                }
+                            }
+                        }
+                        let (user, mut ty) = varying(e, r)?;
+                        if let MslValue::Vector(ref mut vec) = ty {
+                            vec.dimension = trimmed_cols;
+                        }
                         let index =
                             self.func_signature
                                 .define_input(FunctionInput::FragmentStageIn {
@@ -511,7 +581,7 @@ impl Io {
                                     index,
                                     reg: reg.wrapping_add(r),
                                     col: e.start_col.cast_unsigned(),
-                                    cols: e.cols,
+                                    cols: trimmed_cols,
                                     interpolation: interp.clone(),
                                     ty,
                                     sample_index,
@@ -522,9 +592,12 @@ impl Io {
                                 index,
                                 reg: reg.wrapping_add(r),
                                 col: e.start_col.cast_unsigned(),
-                                cols: e.cols,
+                                cols: trimmed_cols,
                             });
                         }
+                    }
+                    if !any_used {
+                        continue;
                     }
                 }
                 _ => return Err(unsupported_element(b"pixel shader input ", e)),
@@ -904,13 +977,18 @@ impl Io {
                     col,
                     cols,
                     ref user,
-                    ty,
+                    mut ty,
                 } => {
-                    if !skip
-                        && (0..cols).any(|c| {
+                    let trimmed_cols = (0..cols)
+                        .rev()
+                        .find(|&c| {
                             live_scalar(&options.live_vertex_outputs, reg, col.wrapping_add(c))
                         })
-                    {
+                        .map_or(0, |last| last + 1);
+                    if !skip && trimmed_cols > 0 {
+                        if let MslValue::Vector(ref mut vec) = ty {
+                            vec.dimension = trimmed_cols;
+                        }
                         let index = desc.define_output(FunctionOutput::Vertex {
                             user: user.clone(),
                             ty,
@@ -918,7 +996,7 @@ impl Io {
                         steps.push(Step::PopShifted {
                             reg,
                             col,
-                            cols,
+                            cols: trimmed_cols,
                             index,
                         });
                     }
@@ -982,6 +1060,9 @@ impl Io {
                     let slot = if dual { 0 } else { target as usize };
                     // A target past the eighth reads as no format (the C++ read past its array).
                     let format = formats.get(slot).copied().unwrap_or(0);
+                    if !dual && format == u32::MAX {
+                        continue;
+                    }
                     let mut ty = component_type_from_pixel_format(format);
                     if ty == UNKNOWN {
                         ty = component_type;

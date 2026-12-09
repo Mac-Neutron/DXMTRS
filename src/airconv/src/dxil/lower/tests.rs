@@ -255,6 +255,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         };
         let bindings = NoBindings;
         let res = Resources::default();
@@ -278,6 +279,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             uav_fences: None,
             position_slice: None,
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
 
@@ -492,6 +494,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -514,6 +517,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
 
@@ -716,6 +720,7 @@ fn eval_ops_reject_invalid_inputs() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -738,6 +743,7 @@ fn eval_ops_reject_invalid_inputs() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
 
@@ -936,6 +942,7 @@ fn hull_and_domain_opcodes_lower() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let hull_conv = Converter {
         air: &air,
@@ -957,6 +964,7 @@ fn hull_and_domain_opcodes_lower() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in [
@@ -999,6 +1007,7 @@ fn hull_and_domain_opcodes_lower() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let domain_conv = Converter {
         air: &air,
@@ -1020,6 +1029,7 @@ fn hull_and_domain_opcodes_lower() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     let c_dom_v = b.call(domain_loc, &[c32(op::DOMAIN_LOCATION), c8(1)]);
@@ -1145,6 +1155,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     let load_clip0 = b.call(
@@ -1181,6 +1192,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     // SAFETY: live calls in `function`, lowered once.
@@ -1269,6 +1281,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let res = Resources::default();
     let bindings = NoBindings;
@@ -1292,6 +1305,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     // SAFETY: `eq_call` is live in `function` and is not reused after `lower`.
@@ -1393,6 +1407,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         };
         let res = Resources::default();
         let bindings = NoBindings;
@@ -1416,6 +1431,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             uav_fences: None,
             position_slice: None,
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
         // SAFETY: `cos_call` is live in `function` and is not reused after `lower`.
@@ -1591,6 +1607,7 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         };
         let res = Resources::default();
         let bindings = NoBindings;
@@ -1614,6 +1631,7 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
             uav_fences: None,
             position_slice: sv_position_dot4.then_some(pos_slice),
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
         for c in calls {
@@ -1745,6 +1763,7 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let res = Resources::default();
     let bindings = NoBindings;
@@ -1768,6 +1787,7 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for c in [c_nan, c_inf, c_fin, c_nrm, c_f16, c_max] {

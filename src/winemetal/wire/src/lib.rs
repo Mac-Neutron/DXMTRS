@@ -101,7 +101,7 @@ impl MemPtr {
 pub const NULL_OBJECT_HANDLE: u64 = 0;
 
 /// The `AIRCONV_VERSION` of `airconv_public.h`.
-pub const AIRCONV_VERSION: u32 = 31;
+pub const AIRCONV_VERSION: u32 = 32;
 
 /// `ORIGINAL_FORMAT`: a pixel format without the swizzle in its high bits.
 #[must_use]

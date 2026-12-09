@@ -185,6 +185,7 @@ fn make_shader(entry: EntryInfo) -> DxilShader {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     }
 }
 
@@ -301,6 +302,7 @@ fn typed_buffer_store_emits_oob_guard() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     // SAFETY: `store_call` is live in `function` and is not reused after `lower`.
@@ -432,6 +434,7 @@ fn cbuffer_load_uses_byte_gep_and_aligned_load() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in [load_short, load_float, load_long, load_double] {
@@ -613,6 +616,7 @@ fn lower_raw_buffer_case(
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     // SAFETY: `call` is live in `function` and is not reused after `lower`.
@@ -1093,6 +1097,7 @@ fn compile_rw_uav_cs(mode: &str) -> String {
         capture_hash: 0,
         writes_uav: true,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     // RTS0 1.0: 1 descriptor table with 1 UAV range (u0..u{range_size - 1}).
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 1, range_size, 0, 0, 0];
@@ -1292,6 +1297,7 @@ fn lower_i16_uav_store(typed_buffer: bool, is_signed: bool) -> String {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     // SAFETY: `call` is live in `function` and is not reused after `lower`.
@@ -1763,6 +1769,7 @@ fn compile_static_sampler_ps(mip_lod_bias: f32) -> String {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with 2 SRVs (t0..t1) + 1 static sampler (s0).
@@ -2012,6 +2019,7 @@ fn cbuffer_load_legacy_uses_align16_and_invariant_only_on_constant_space() {
             uav_fences: None,
             position_slice: None,
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
         // SAFETY: `legacy_call` is live in `function` and is not reused after `lower`.
@@ -2287,6 +2295,7 @@ fn calculate_lod_and_compute_coarse_respect_dx_precise_and_safe_fmf() {
             uav_fences: None,
             position_slice: None,
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
         // SAFETY: `lod_call` is live in `function` and is not reused after `lower`.
@@ -2471,6 +2480,7 @@ fn gep_byte_offsets_use_zext_not_sext() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in [cbuf_dyn, cbuf_high, raw_dyn, raw_high] {
@@ -2604,6 +2614,7 @@ fn structured_buffer_same_element_shares_single_bounds_check() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -2744,6 +2755,7 @@ fn raw_buffer_loads_do_not_emit_cluster_cfg_diamonds() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -2883,6 +2895,7 @@ fn structured_buffer_load_uses_natural_alignment_up_to_16_bytes() {
             uav_fences: None,
             position_slice: None,
             live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
             caches: LowerCaches::default(),
         };
         // SAFETY: `call` is live in `function` and is not reused after `lower`.
@@ -3059,6 +3072,7 @@ entry:
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -3325,6 +3339,7 @@ fn typed_buffer_loads_in_same_block_share_descriptor_and_metadata_unpack() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -3525,6 +3540,7 @@ fn cbuffer_load_legacy_same_row_in_block_reuses_constant_load() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -3795,6 +3811,7 @@ fn sample_calls_in_same_block_share_sampler_descriptor() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {
@@ -3930,6 +3947,7 @@ fn structured_buffer_stride_16_shares_bounds_check() {
         uav_fences: None,
         position_slice: None,
         live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
         caches: LowerCaches::default(),
     };
     for call in calls {

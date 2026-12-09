@@ -301,8 +301,8 @@ fn typed_interpolation_intrinsics_emit_expected_overloads() {
                 .get(&sample_name)
                 .unwrap_or_else(|| panic!("missing {sample_name}"));
             assert!(
-                sample_decl.contains("memory(argmem: readwrite)")
-                    && !sample_decl.contains("memory(argmem: read)"),
+                sample_decl.contains("memory(argmem: read)")
+                    && !sample_decl.contains("memory(argmem: readwrite)"),
                 "{sample_decl}"
             );
         }

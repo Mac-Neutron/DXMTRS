@@ -37,6 +37,9 @@ const SAMPLE: &Attrs = &[
     (2, b"readonly"),
     (FN, b"argmemonly"),
     (FN, b"convergent"),
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nosync"),
     (FN, b"nounwind"),
     (FN, b"willreturn"),
     (FN, b"readonly"),
@@ -48,6 +51,9 @@ const SAMPLE_EXPLICIT: &Attrs = &[
     (2, b"nocapture"),
     (2, b"readonly"),
     (FN, b"argmemonly"),
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nosync"),
     (FN, b"nounwind"),
     (FN, b"willreturn"),
     (FN, b"readonly"),
@@ -57,6 +63,9 @@ const READ: &Attrs = &[
     (1, b"nocapture"),
     (1, b"readonly"),
     (FN, b"argmemonly"),
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nosync"),
     (FN, b"nounwind"),
     (FN, b"willreturn"),
     (FN, b"readonly"),
@@ -76,7 +85,14 @@ const TEXTURE_FENCE: &Attrs = &[
     (FN, b"willreturn"),
 ];
 /// Math, conversions and the sample count.
-const PURE: &Attrs = &[(FN, b"nounwind"), (FN, b"willreturn"), (FN, b"readnone")];
+const PURE: &Attrs = &[
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nosync"),
+    (FN, b"nounwind"),
+    (FN, b"willreturn"),
+    (FN, b"readnone"),
+];
 /// Derivatives and discard.
 const PLAIN: &Attrs = &[(FN, b"nounwind"), (FN, b"willreturn")];
 /// Barriers (the barrier pass declares `air.simdgroup.barrier` with the same list).
@@ -106,6 +122,10 @@ const COHERENT_STORE: &Attrs = &[
 const INTERPOLATE_SAMPLE: &Attrs = &[
     (1, b"nocapture"),
     (1, b"readonly"),
+    (FN, b"readonly"),
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nosync"),
     (FN, b"nounwind"),
     (FN, b"willreturn"),
     (FN, b"argmemonly"),

@@ -404,6 +404,7 @@ fn standalone_convert_rejects_hull_and_domain() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         };
         let Err(err) = convert(&shader, b"main", &cx, &args) else {
             panic!("expected linked-stage refusal for kind {kind}");
@@ -531,6 +532,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -662,6 +664,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
                 capture_hash: 0,
                 writes_uav: false,
                 vs_reads_texture_bit: 0,
+                ps_non_target_effect_bit: 0,
             },
             entry: empty_view(shader_kind::HULL),
         })
@@ -762,6 +765,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -955,6 +959,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1103,6 +1108,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::HULL),
     });
@@ -1186,6 +1192,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -1437,6 +1444,7 @@ fn vs_fast_math_strips_position_slice_and_keeps_uv_fma() {
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         };
         // SAFETY: a null chain is the empty one.
         let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1628,6 +1636,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     // SAFETY: a null chain is the empty one.
     let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1677,6 +1686,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1715,6 +1725,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             capture_hash: 0,
             writes_uav: false,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         },
         entry: empty_view(shader_kind::GEOMETRY),
     });
@@ -2080,6 +2091,7 @@ fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
         capture_hash: 0,
         writes_uav: true,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with CBV(b0 @ offset 0) + UAV(u0 @ offset 1).
@@ -2311,6 +2323,7 @@ fn dxil_vs_prunes_dead_arbitrary_outputs_and_dead_branches() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with SRV(t0 @ offset 0).
@@ -2620,6 +2633,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     // SAFETY: a null chain is empty.
@@ -2746,6 +2760,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
     let pixel_compiled = ok(convert(&ps_shader, b"psmain", &cx, &args));
     let pixel_ir_text = String::from_utf8(pixel_compiled.print()).unwrap();
@@ -2949,6 +2964,7 @@ fn wave3_bounded_srv_buffer_load_emits_invariant_and_csees() {
             capture_hash: 0,
             writes_uav,
             vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
         }
     };
 
@@ -3206,6 +3222,7 @@ fn wave3_dynamic_bindless_ssa_descriptor_caching() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     // RTS0 1.0: 0 root params, flags = 0x400 (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`).
@@ -3438,6 +3455,7 @@ fn wave3_loop_diamond_sinks_buffer_read_and_hoists_descriptor_to_preheader() {
         capture_hash: 0,
         writes_uav: false,
         vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
     };
 
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
@@ -3478,5 +3496,657 @@ fn wave3_loop_diamond_sinks_buffer_read_and_hoists_descriptor_to_preheader() {
             .count(),
         0,
         "expected zero addrspace(2) descriptor loads remaining inside loop:\n{opt_ir}"
+    );
+}
+
+#[test]
+fn wave3_dead_sv_target_and_discard_prune_dead_loads_and_loops() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{
+        Declarations, ResourceRange, ResourceType, ShaderInfo, ShaderResourceViewInfo,
+    };
+
+    use crate::{
+        abi::{
+            SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderPsoPixelShaderData,
+            Sm50ShaderRootSignatureData,
+        },
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{
+                EntryInfo, Resource, ResourceFlags, SignatureElement, component_type,
+                resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"dead_rt_discard");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let ps_fn = ok(m.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = ps_fn.append_block(&cx, c"entry").unwrap();
+    let loop_bb = ps_fn.append_block(&cx, c"loop_bb").unwrap();
+    let exit_bb = ps_fn.append_block(&cx, c"exit_bb").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let discard_op = ok(m.get_or_insert_function(
+        b"dx.op.discard",
+        tcx.function(tcx.void(), &[i32_ty, i1_ty], false),
+        &[],
+    ));
+    let create_handle = ok(m.get_or_insert_function(
+        b"dx.op.createHandle",
+        tcx.function(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty], false),
+        &[],
+    ));
+    let raw_load = ok(m.get_or_insert_function(
+        b"dx.op.rawBufferLoad.f32",
+        tcx.function(
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+            false,
+        ),
+        &[],
+    ));
+
+    let disc_in = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let disc_cond = b.fcmp(sys::REAL_OLT, disc_in, cx.const_real(f32_ty, 0.0));
+    let _ = b.call(discard_op, &[c32(82), disc_cond]);
+    let trip_in = b.call(load_in, &[c32(4), c32(1), c32(0), c8(0), cx.undef(i32_ty)]);
+    let trip_limit = b.bitcast(trip_in, i32_ty);
+    b.br(loop_bb);
+
+    b.position_at_end(loop_bb);
+    let idx = b.phi(i32_ty);
+    let acc = b.phi(f32_ty);
+    let srv_h = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let byte_off = b.shl(idx, c32(2));
+    let loaded = b.call(
+        raw_load,
+        &[c32(139), srv_h, byte_off, cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let next_acc = b.fadd(acc, b.extract_value(loaded, 0));
+    let next_idx = b.add(idx, c32(1));
+    b.add_incoming(idx, c32(0), entry_bb);
+    b.add_incoming(idx, next_idx, loop_bb);
+    b.add_incoming(acc, cx.const_real(f32_ty, 0.0), entry_bb);
+    b.add_incoming(acc, next_acc, loop_bb);
+    let more = b.icmp(sys::INT_SLT, next_idx, trip_limit);
+    b.cond_br(more, loop_bb, exit_bb);
+
+    b.position_at_end(exit_bb);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), next_acc]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+    let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let mut info = ShaderInfo::default();
+    info.srv_map.insert(
+        0,
+        ShaderResourceViewInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            resource_type: ResourceType::NonApplicable,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Float,
+            read: true,
+            sampled: false,
+            compared: false,
+            structure_stride: 0,
+            arg_index: 0,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"psmain".to_vec(),
+        inputs: vec![
+            sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0),
+            sig_el(1, b"TEXCOORD", semantic_kind::ARBITRARY, 1),
+        ],
+        outputs: vec![sig_el(0, b"SV_Target", semantic_kind::TARGET, 0)],
+        resources: vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::RAW_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }],
+        ..EntryInfo::default()
+    };
+    let mut io = Io::default();
+    let ops = [4, 5, 57, 82, 139].into_iter().collect();
+    ok(io.add_signature_handlers(&entry, &ops, &BTreeSet::new(), false, false));
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 4,
+    };
+    assert_eq!(shader.reflection().writes_uav & 4, 4);
+
+    let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let rs = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+
+    let compile_ps = |pixel_formats: [u32; 8]| -> String {
+        let mut ps_node = Sm50ShaderPsoPixelShaderData {
+            next: core::ptr::null_mut(),
+            r#type: SM50_SHADER_PSO_PIXEL_SHADER,
+            sample_mask: u32::MAX,
+            dual_source_blending: 0,
+            disable_depth_output: 1,
+            unorm_output_reg_mask: 0,
+            pixel_formats,
+        };
+        let root = Sm50ShaderRootSignatureData {
+            next: (&raw mut ps_node).cast(),
+            r#type: SM50_SHADER_ROOT_SIGNATURE,
+            bytecode: rs.as_ptr().cast(),
+            bytecode_length: rs.len(),
+        };
+        // SAFETY: `root` and `ps_node` form a valid null-terminated chain.
+        let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+        let compiled = ok(convert(&shader, b"psmain", &cx, &args));
+        ok(module::optimize(&compiled));
+        let _written = ok(writer::write(&compiled, &[]));
+        String::from_utf8(compiled.print()).unwrap()
+    };
+
+    let live_ir = compile_ps([0; 8]);
+    assert!(live_ir.contains("air.render_target"), "{live_ir}");
+    assert!(live_ir.contains("ptr addrspace(1)"), "{live_ir}");
+    assert!(live_ir.contains("air.discard_fragment"), "{live_ir}");
+
+    let dead_ir = compile_ps([u32::MAX; 8]);
+    assert!(!dead_ir.contains("air.render_target"), "{dead_ir}");
+    assert!(!dead_ir.contains("ptr addrspace(1)"), "{dead_ir}");
+    assert!(!dead_ir.contains("loop_bb:"), "{dead_ir}");
+    assert!(dead_ir.contains("air.discard_fragment"), "{dead_ir}");
+}
+
+#[test]
+fn wave3_per_component_varying_pruning_and_shifted_start_col_trimming() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{Declarations, ShaderInfo};
+
+    use crate::{
+        abi::{SM50_SHADER_PSO_VERTEX_SHADER, Sm50ShaderPsoVertexShaderData},
+        dxil::{
+            initialize::{DxilShader, used_pixel_input_components},
+            signature::Io,
+            types::{EntryInfo, SignatureElement, component_type, semantic_kind, shader_kind},
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let tcx = cx.tcx();
+    let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+    let make_el = |id, name: &[u8], kind, start_row, start_col, cols| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols,
+        start_row,
+        start_col,
+    };
+
+    // Pixel shader reads only TEXCOORD0.xy (`cols = 4` -> trimmed to 2) and COLOR0 relative col 1
+    // (`start_col = 1, cols = 3` -> trimmed to 2; abs col = 2).
+    let ps_mod = crate::llvm::Module::new(&cx, c"ps_trim");
+    let ps_fn = ok(ps_mod.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let ps_bb = ps_fn.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(ps_bb);
+    let ps_load = ok(ps_mod.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let ps_store = ok(ps_mod.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let tx = b.call(ps_load, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let ty = b.call(ps_load, &[c32(4), c32(0), c32(0), c8(1), cx.undef(i32_ty)]);
+    let c_rel1 = b.call(ps_load, &[c32(4), c32(1), c32(0), c8(1), cx.undef(i32_ty)]);
+    let out_val = b.fadd(b.fadd(tx, ty), c_rel1);
+    let _ = b.call(ps_store, &[c32(5), c32(0), c32(0), c8(0), out_val]);
+    b.ret_void();
+
+    let ps_ml = ok(writer::write(&ps_mod, &[]));
+    let ps_bitcode = metallib::parse(&ps_ml).unwrap().0;
+    let ps_entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"psmain".to_vec(),
+        inputs: vec![
+            make_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0, 0, 4),
+            make_el(1, b"COLOR", semantic_kind::ARBITRARY, 1, 1, 3),
+        ],
+        outputs: vec![make_el(0, b"SV_Target", semantic_kind::TARGET, 0, 0, 4)],
+        ..EntryInfo::default()
+    };
+    let parsed_ps = ok(module::parse(
+        &cx,
+        &ps_bitcode,
+        b"parsed_ps",
+        b"dxil:",
+        module::Layout::Keep,
+    ));
+    let used_comp = used_pixel_input_components(&ps_entry, &parsed_ps).expect("component map");
+    let mut ps_io = Io::default();
+    let ops = [4, 5].into_iter().collect();
+    ok(ps_io.add_signature_handlers_with_used_components(
+        &ps_entry,
+        &ops,
+        &BTreeSet::new(),
+        Some(&used_comp),
+        false,
+        false,
+    ));
+    let ps_shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: ps_io,
+        bitcode: ps_bitcode,
+        entry: ps_entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+    };
+    let ps_refl = ps_shader.reflection();
+    // reg 0: cols 0,1 (bits 0,1); reg 1: start_col=1 + rel 1 => abs col 2 (bit 6).
+    let expected_scalars_lo = u64::from((1u32 << 0) | (1u32 << 1) | (1u32 << 6));
+    assert_eq!(ps_refl.srv_slot_mask_lo, expected_scalars_lo);
+    assert_eq!(ps_refl.srv_slot_mask_hi, 0);
+
+    // SAFETY: a null chain is empty.
+    let empty_args = unsafe { ArgChain::walk(core::ptr::null()) };
+    let compiled_ps = ok(convert(&ps_shader, b"psmain", &cx, &empty_args));
+    ok(module::optimize(&compiled_ps));
+    let ps_ir_text = String::from_utf8(compiled_ps.print()).unwrap();
+    assert!(
+        ps_ir_text.contains("@psmain(<2 x float> %0, <2 x float> %1)"),
+        "{ps_ir_text}"
+    );
+    assert!(
+        ps_ir_text
+            .contains("\"user(TEXCOORD0)\", !\"air.flat\", !\"air.arg_type_name\", !\"float2\""),
+        "{ps_ir_text}"
+    );
+    assert!(
+        ps_ir_text.contains("\"user(COLOR0)\", !\"air.flat\", !\"air.arg_type_name\", !\"float2\""),
+        "{ps_ir_text}"
+    );
+
+    // Paired VS outputs SV_Position (row 0), TEXCOORD0.xyzw (row 1), COLOR0.xyz (row 2, start_col 1).
+    let vs_mod = crate::llvm::Module::new(&cx, c"vs_trim");
+    let vs_fn = ok(vs_mod.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+    let vs_bb = vs_fn.append_block(&cx, c"entry").unwrap();
+    b.position_at_end(vs_bb);
+    let vs_load = ok(vs_mod.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let vs_store = ok(vs_mod.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let in_v = b.call(vs_load, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    for col in 0..4u8 {
+        let _ = b.call(vs_store, &[c32(5), c32(0), c32(0), c8(col), in_v]);
+        let _ = b.call(vs_store, &[c32(5), c32(1), c32(0), c8(col), in_v]);
+    }
+    for col in 0..3u8 {
+        let _ = b.call(vs_store, &[c32(5), c32(2), c32(0), c8(col), in_v]);
+    }
+    b.ret_void();
+
+    let vs_ml = ok(writer::write(&vs_mod, &[]));
+    let vs_bitcode = metallib::parse(&vs_ml).unwrap().0;
+    let vs_entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"vsmain".to_vec(),
+        inputs: vec![make_el(0, b"POSITION", semantic_kind::ARBITRARY, 0, 0, 4)],
+        outputs: vec![
+            make_el(0, b"SV_Position", semantic_kind::POSITION, 0, 0, 4),
+            make_el(1, b"TEXCOORD", semantic_kind::ARBITRARY, 1, 0, 4),
+            make_el(2, b"COLOR", semantic_kind::ARBITRARY, 2, 1, 3),
+        ],
+        ..EntryInfo::default()
+    };
+    let mut vs_io = Io::default();
+    ok(vs_io.add_signature_handlers(&vs_entry, &ops, &BTreeSet::new(), false, false));
+    let vs_shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: vs_io,
+        bitcode: vs_bitcode,
+        entry: vs_entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+    };
+    let live_vs = Sm50ShaderPsoVertexShaderData {
+        next: core::ptr::null_mut(),
+        r#type: SM50_SHADER_PSO_VERTEX_SHADER,
+        // SV_Position (reg 0): 0..4, TEXCOORD0 (reg 1): x,y (4,5), COLOR0 (reg 2): abs col 2 (10).
+        live_output_scalars: [0xf | (0b0011 << 4) | (1u32 << 10), 0, 0, 0],
+    };
+    // SAFETY: `live_vs` is a valid null-terminated node.
+    let vs_args = unsafe { ArgChain::walk((&raw const live_vs).cast()) };
+    let vertex_compiled = ok(convert(&vs_shader, b"vsmain", &cx, &vs_args));
+    ok(module::optimize(&vertex_compiled));
+    let vs_ir_text = String::from_utf8(vertex_compiled.print()).unwrap();
+    assert!(
+        vs_ir_text.contains("<{ <4 x float>, <2 x float>, <2 x float> }>"),
+        "expected trimmed `<2 x float>` varyings for TEXCOORD0 and COLOR0:\n{vs_ir_text}"
+    );
+}
+
+#[test]
+fn wave3_dominator_cache_reuses_descriptors_across_if_and_discard() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{
+        Declarations, ResourceRange, ResourceType, ShaderInfo, ShaderResourceViewInfo,
+    };
+
+    use crate::{
+        abi::{SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderRootSignatureData},
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{
+                EntryInfo, Resource, ResourceFlags, SignatureElement, component_type,
+                resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"dom_cache_ps");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let ps_fn = ok(m.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = ps_fn.append_block(&cx, c"entry").unwrap();
+    let then_bb = ps_fn.append_block(&cx, c"then_bb").unwrap();
+    let else_bb = ps_fn.append_block(&cx, c"else_bb").unwrap();
+    let merge_bb = ps_fn.append_block(&cx, c"merge_bb").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let discard_op = ok(m.get_or_insert_function(
+        b"dx.op.discard",
+        tcx.function(tcx.void(), &[i32_ty, i1_ty], false),
+        &[],
+    ));
+    let create_handle = ok(m.get_or_insert_function(
+        b"dx.op.createHandle",
+        tcx.function(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty], false),
+        &[],
+    ));
+    let raw_load = ok(m.get_or_insert_function(
+        b"dx.op.rawBufferLoad.f32",
+        tcx.function(
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+            false,
+        ),
+        &[],
+    ));
+
+    let uv = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let h0 = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let r0 = b.call(
+        raw_load,
+        &[c32(139), h0, c32(0), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let cond_disc = b.fcmp(sys::REAL_OLT, uv, cx.const_real(f32_ty, 0.0));
+    let _ = b.call(discard_op, &[c32(82), cond_disc]);
+    // Post-discard in the same original block (`tail_bb` dominated by `entry_bb`).
+    let r1 = b.call(
+        raw_load,
+        &[c32(139), h0, c32(16), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let cond_br = b.fcmp(sys::REAL_OGT, uv, cx.const_real(f32_ty, 0.5));
+    b.cond_br(cond_br, then_bb, else_bb);
+
+    b.position_at_end(then_bb);
+    let h_then = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let r2 = b.call(
+        raw_load,
+        &[c32(139), h_then, c32(32), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let v_then = b.extract_value(r2, 0);
+    b.br(merge_bb);
+
+    b.position_at_end(else_bb);
+    let h_else = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let r3 = b.call(
+        raw_load,
+        &[c32(139), h_else, c32(48), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let v_else = b.extract_value(r3, 0);
+    b.br(merge_bb);
+
+    b.position_at_end(merge_bb);
+    let branch_v = b.phi(f32_ty);
+    b.add_incoming(branch_v, v_then, then_bb);
+    b.add_incoming(branch_v, v_else, else_bb);
+    let h_merge = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let r4 = b.call(
+        raw_load,
+        &[c32(139), h_merge, c32(64), cx.undef(i32_ty), c8(1), c32(4)],
+    );
+    let sum0 = b.fadd(b.extract_value(r0, 0), b.extract_value(r1, 0));
+    let sum1 = b.fadd(branch_v, b.extract_value(r4, 0));
+    let total = b.fadd(sum0, sum1);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), total]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+    let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let mut info = ShaderInfo::default();
+    info.srv_map.insert(
+        0,
+        ShaderResourceViewInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            resource_type: ResourceType::NonApplicable,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Float,
+            read: true,
+            sampled: false,
+            compared: false,
+            structure_stride: 0,
+            arg_index: 0,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"psmain".to_vec(),
+        inputs: vec![sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0)],
+        outputs: vec![sig_el(0, b"SV_Target", semantic_kind::TARGET, 0)],
+        resources: vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::RAW_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }],
+        ..EntryInfo::default()
+    };
+    let mut io = Io::default();
+    let ops = [4, 5, 57, 82, 139].into_iter().collect();
+    ok(io.add_signature_handlers(&entry, &ops, &BTreeSet::new(), false, false));
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 4,
+    };
+
+    let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let rs = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+    let root = Sm50ShaderRootSignatureData {
+        next: core::ptr::null_mut(),
+        r#type: SM50_SHADER_ROOT_SIGNATURE,
+        bytecode: rs.as_ptr().cast(),
+        bytecode_length: rs.len(),
+    };
+    // SAFETY: `root` is a valid root-signature argument node with null `next`.
+    let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+    // Verify pre-optimize IR directly so dominator caching (not LLVM GVN) is proved.
+    let compiled = ok(convert(&shader, b"psmain", &cx, &args));
+    let pre_ir = String::from_utf8(compiled.print()).unwrap();
+    assert_eq!(
+        pre_ir
+            .matches("= load ptr addrspace(1), ptr addrspace(2)")
+            .count(),
+        1,
+        "expected dominator cache to reuse descriptor pointer across discard and if/else:\n{pre_ir}"
+    );
+    assert_eq!(
+        pre_ir.matches("= load i64, ptr addrspace(2)").count(),
+        1,
+        "expected dominator cache to reuse descriptor metadata across discard and if/else:\n{pre_ir}"
     );
 }

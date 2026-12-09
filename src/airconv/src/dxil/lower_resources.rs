@@ -86,7 +86,13 @@ impl<'cx> Lowering<'_, 'cx> {
                     && let Some(cur_bb) = b.insert_block()
                 {
                     let key = (cur_bb.raw(), d.pointer.raw(), c_row);
-                    if let Some(&cached) = self.caches.cbuffer_row_cache.borrow().get(&key) {
+                    if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                        self.caches
+                            .cbuffer_row_cache
+                            .borrow()
+                            .get(&(bb, d.pointer.raw(), c_row))
+                            .copied()
+                    }) {
                         cached
                     } else {
                         let loaded =
@@ -286,8 +292,14 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), view.cls, view.range, view.index.raw());
-            if let Some(cached) = self.caches.buffer_cache.borrow().get(&key) {
-                return Ok(cached.as_ref().map(clone_buffer_descriptor));
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .buffer_cache
+                    .borrow()
+                    .get(&(bb, view.cls, view.range, view.index.raw()))
+                    .map(|opt| opt.as_ref().map(clone_buffer_descriptor))
+            }) {
+                return Ok(cached);
             }
             let desc = query()?;
             self.caches
@@ -313,8 +325,14 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), view.range, view.index.raw());
-            if let Some(cached) = self.caches.cbuffer_cache.borrow().get(&key) {
-                return Ok(cached.as_ref().map(clone_cbuffer_descriptor));
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .cbuffer_cache
+                    .borrow()
+                    .get(&(bb, view.range, view.index.raw()))
+                    .map(|opt| opt.as_ref().map(clone_cbuffer_descriptor))
+            }) {
+                return Ok(cached);
             }
             let desc = query()?;
             self.caches
@@ -348,8 +366,14 @@ impl<'cx> Lowering<'_, 'cx> {
                 sampler_handle.range,
                 sampler_handle.index.raw(),
             );
-            if let Some(cached) = self.caches.sampler_cache.borrow().get(&key) {
-                return Ok(cached.as_ref().map(clone_sampler_descriptor));
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .sampler_cache
+                    .borrow()
+                    .get(&(bb, sampler_handle.range, sampler_handle.index.raw()))
+                    .map(|opt| opt.as_ref().map(clone_sampler_descriptor))
+            }) {
+                return Ok(cached);
             }
             let desc = query()?;
             self.caches
@@ -377,8 +401,14 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), view.cls, view.range, view.index.raw());
-            if let Some(cached) = self.caches.texture_cache.borrow().get(&key) {
-                return Ok(cached.as_ref().map(clone_texture_descriptor));
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .texture_cache
+                    .borrow()
+                    .get(&(bb, view.cls, view.range, view.index.raw()))
+                    .map(|opt| opt.as_ref().map(clone_texture_descriptor))
+            }) {
+                return Ok(cached);
             }
             let desc = query()?;
             self.caches
@@ -414,7 +444,13 @@ impl<'cx> Lowering<'_, 'cx> {
             let i64_ty = tcx.int(64);
             let get_or_build_base = |base_val: Val<'cx>| -> Val<'cx> {
                 let key = (cur_bb.raw(), buffer.pointer.raw(), base_val.raw());
-                if let Some(&cached) = self.caches.raw_base_ptrs.borrow().get(&key) {
+                if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                    self.caches
+                        .raw_base_ptrs
+                        .borrow()
+                        .get(&(bb, buffer.pointer.raw(), base_val.raw()))
+                        .copied()
+                }) {
                     return cached;
                 }
                 let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
@@ -491,7 +527,13 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), metadata.raw(), byte_offset.raw(), bytes);
-            if let Some(&cached) = self.caches.in_bounds_cache.borrow().get(&key) {
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .in_bounds_cache
+                    .borrow()
+                    .get(&(bb, metadata.raw(), byte_offset.raw(), bytes))
+                    .copied()
+            }) {
                 return cached;
             }
             let b = self.b();
@@ -1816,7 +1858,13 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), metadata.raw());
-            if let Some(&cached) = self.caches.meta_low_cache.borrow().get(&key) {
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .meta_low_cache
+                    .borrow()
+                    .get(&(bb, metadata.raw()))
+                    .copied()
+            }) {
                 return cached;
             }
             let val = self.b().trunc(metadata, self.tcx().int(32));
@@ -1834,7 +1882,13 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), metadata.raw());
-            if let Some(&cached) = self.caches.meta_high_cache.borrow().get(&key) {
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .meta_high_cache
+                    .borrow()
+                    .get(&(bb, metadata.raw()))
+                    .copied()
+            }) {
                 return cached;
             }
             let b = self.b();
@@ -1856,7 +1910,13 @@ impl<'cx> Lowering<'_, 'cx> {
             && let Some(cur_bb) = self.b().insert_block()
         {
             let key = (cur_bb.raw(), metadata.raw());
-            if let Some(&cached) = self.caches.min_lod_cache.borrow().get(&key) {
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .min_lod_cache
+                    .borrow()
+                    .get(&(bb, metadata.raw()))
+                    .copied()
+            }) {
                 return cached;
             }
             let val = self

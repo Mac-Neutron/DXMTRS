@@ -89,6 +89,7 @@ static TS_GLOBAL_MUTEX: Mutex<()> = Mutex::new(());
 const D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: u32 = 4;
 const REFL_WRITES_UAV: u32 = 1;
 const REFL_VS_READS_TEXTURE: u32 = 2;
+const REFL_PS_NON_TARGET_EFFECT: u32 = 4;
 
 struct GeometryState {
     vertex_shader: Arc<CachedShader>,
@@ -1196,10 +1197,19 @@ unsafe fn compile_pixel_shader_with<R>(
         metal_version: dev.metal_version,
         flags: 0,
     };
-    let mut pixel_formats = [0u32; 8];
+    let mut pixel_formats = if dual_source_blending {
+        [0u32; 8]
+    } else {
+        [u32::MAX; 8]
+    };
     let num_rt = (desc.num_render_targets as usize).min(8);
-    for i in 0..num_rt {
-        pixel_formats[i] = original_format(colors[i].pixel_format);
+    for (dst, color) in pixel_formats.iter_mut().zip(colors).take(num_rt) {
+        if dual_source_blending
+            || (color.pixel_format != WMT_PIXEL_FORMAT_INVALID
+                && color.write_mask != WMT_COLOR_WRITE_MASK_NONE)
+        {
+            *dst = original_format(color.pixel_format);
+        }
     }
     let samples = desc.sample_desc.count.max(1);
     let full_mask = if samples >= 32 {
@@ -1734,6 +1744,7 @@ pub struct CachedGraphicsPso {
     pub color_writes_mask: u8,
     pub writes_uav: bool,
     pub vs_reads_texture: bool,
+    pub has_ps: bool,
     pub vertex_digest: Sha1Digest,
     pub pixel_digest: Sha1Digest,
     pub icb_recipe: Option<Arc<GraphicsIcbRecipe>>,
@@ -1751,6 +1762,7 @@ struct CompiledPipeline {
     color_writes_mask: u8,
     writes_uav: bool,
     vs_reads_texture: bool,
+    has_ps: bool,
     stage: CompiledPipelineStage,
     threads_per_patch: u32,
     patch_per_group: u32,
@@ -1906,6 +1918,7 @@ unsafe fn build_geometry_pso(
         color_writes_mask,
         writes_uav,
         vs_reads_texture: true,
+        has_ps: !pixel_bytes.is_empty(),
         stage: CompiledPipelineStage::Geometry,
         threads_per_patch: 0,
         patch_per_group: 0,
@@ -2099,6 +2112,7 @@ unsafe fn build_tessellation_pso(
         color_writes_mask,
         writes_uav,
         vs_reads_texture: true,
+        has_ps: !pixel_bytes.is_empty(),
         stage: CompiledPipelineStage::Tessellation,
         threads_per_patch,
         patch_per_group,
@@ -2177,11 +2191,65 @@ unsafe fn build_vertex_pso(
         reflect_optional_ps(dev.metal_version, has_bytecode(&d.ps), pixel_bytes)?;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
+    let (has_cov, valid_rt) = (
+        ps_refl.has_coverage_output != 0,
+        ps_refl.valid_render_targets,
+    );
+
+    let mut info = render_pipeline_info();
+    let mut dual_source = false;
+    let hr = initialize_pso_fields(
+        dev,
+        d,
+        has_cov,
+        valid_rt,
+        &mut PsoCommonTarget {
+            colors: &mut info.colors,
+            depth_pixel_format: &mut info.depth_pixel_format,
+            stencil_pixel_format: &mut info.stencil_pixel_format,
+            input_primitive_topology: Some(&mut info.input_primitive_topology),
+            raster_sample_count: &mut info.raster_sample_count,
+            support_icb: &mut info.support_indirect_command_buffers,
+            alpha_to_coverage_enabled: &mut info.alpha_to_coverage_enabled,
+            dual_source_blending: &mut dual_source,
+        },
+    );
+    if hr < 0 {
+        return Err(hr);
+    }
+    let color_writes_mask = compute_color_writes_mask(&info.colors, info.rasterization_enabled);
+    let samples = d.sample_desc.count.max(1);
+    let full_mask = if samples >= 32 {
+        u32::MAX
+    } else {
+        (1u32 << samples) - 1
+    };
+    let full_sample_mask = (d.sample_mask & full_mask) == full_mask;
+    let effective_has_ps = has_bytecode(&d.ps)
+        && !(d.dsv_format != 0
+            && color_writes_mask == 0
+            && (pixel_refl.writes_uav & (REFL_WRITES_UAV | REFL_PS_NON_TARGET_EFFECT)) == 0
+            && full_sample_mask);
+
+    let ps_used_input_scalars = if ps_refl.used_input_mask != 0
+        && pixel_refl.srv_slot_mask_lo == 0
+        && pixel_refl.srv_slot_mask_hi == 0
+    {
+        [u32::MAX; 4]
+    } else {
+        [
+            u32::try_from(pixel_refl.srv_slot_mask_lo & u64::from(u32::MAX)).unwrap_or(0),
+            u32::try_from(pixel_refl.srv_slot_mask_lo >> 32).unwrap_or(0),
+            u32::try_from(pixel_refl.srv_slot_mask_hi & u64::from(u32::MAX)).unwrap_or(0),
+            u32::try_from(pixel_refl.srv_slot_mask_hi >> 32).unwrap_or(0),
+        ]
+    };
     let live_vs_outputs = compute_live_vs_outputs(
         vertex_bytes,
-        has_bytecode(&d.ps),
+        effective_has_ps,
         pixel_bytes,
         ps_refl.used_input_mask,
+        ps_used_input_scalars,
     );
     let mut vs_pso = Sm50ShaderPsoVertexShaderData {
         next: (&raw mut rootsig).cast(),
@@ -2214,51 +2282,26 @@ unsafe fn build_vertex_pso(
 
     let writes_uav = ((vertex_refl.writes_uav | pixel_refl.writes_uav) & REFL_WRITES_UAV) != 0;
     let vs_reads_texture = (vertex_refl.writes_uav & REFL_VS_READS_TEXTURE) != 0;
-    let (has_cov, valid_rt) = (
-        ps_refl.has_coverage_output != 0,
-        ps_refl.valid_render_targets,
-    );
 
-    let mut info = render_pipeline_info();
-    let mut dual_source = false;
-    let hr = initialize_pso_fields(
-        dev,
-        d,
-        has_cov,
-        valid_rt,
-        &mut PsoCommonTarget {
-            colors: &mut info.colors,
-            depth_pixel_format: &mut info.depth_pixel_format,
-            stencil_pixel_format: &mut info.stencil_pixel_format,
-            input_primitive_topology: Some(&mut info.input_primitive_topology),
-            raster_sample_count: &mut info.raster_sample_count,
-            support_icb: &mut info.support_indirect_command_buffers,
-            alpha_to_coverage_enabled: &mut info.alpha_to_coverage_enabled,
-            dual_source_blending: &mut dual_source,
-        },
-    );
-    if hr < 0 {
-        return Err(hr);
-    }
-
-    let mut pixel_digest = [0u8; 20];
-    let (ps_obj, ps_func) = if let Some(pixel_shader) = pixel_shader_opt.as_mut() {
-        let ps_mut = Arc::get_mut(pixel_shader).ok_or(E_FAIL)?;
-        // SAFETY: `metal`, `d`, `ps_mut`, and `info.colors` are valid.
-        let (f, rf) = unsafe {
-            compile_pixel_shader_recipe(dev, metal, d, ps_mut, &info.colors, dual_source)
-        }?;
-        pixel_digest = *ps_mut.digest();
-        (Some(f), Some(rf))
-    } else {
-        (None, None)
-    };
+    let pixel_digest = pixel_shader_opt
+        .as_ref()
+        .map_or([0u8; 20], |ps| *ps.digest());
+    let (ps_obj, ps_func) =
+        if effective_has_ps && let Some(pixel_shader) = pixel_shader_opt.as_mut() {
+            let ps_mut = Arc::get_mut(pixel_shader).ok_or(E_FAIL)?;
+            // SAFETY: `metal`, `d`, `ps_mut`, and `info.colors` are valid.
+            let (f, rf) = unsafe {
+                compile_pixel_shader_recipe(dev, metal, d, ps_mut, &info.colors, dual_source)
+            }?;
+            (Some(f), Some(rf))
+        } else {
+            (None, None)
+        };
 
     info.vertex_function = vs_obj.handle();
     info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
     info.immutable_vertex_buffers = IMMUTABLE_VERTEX_BUFFERS;
     info.immutable_fragment_buffers = IMMUTABLE_ROOT_BUFFERS;
-    let color_writes_mask = compute_color_writes_mask(&info.colors, info.rasterization_enabled);
     let mut err_handle = 0u64;
     // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
     let pso_handle = unsafe {
@@ -2294,6 +2337,7 @@ unsafe fn build_vertex_pso(
         color_writes_mask,
         writes_uav,
         vs_reads_texture,
+        has_ps: effective_has_ps,
         stage: CompiledPipelineStage::Standard,
         threads_per_patch: 0,
         patch_per_group: 0,
@@ -2423,6 +2467,7 @@ pub unsafe fn create_graphics_pipeline_state(
                 cached.color_writes_mask,
                 cached.writes_uav,
                 cached.vs_reads_texture,
+                cached.has_ps,
                 cached.vertex_digest,
                 cached.pixel_digest,
                 cached.icb_recipe.clone(),
@@ -2439,6 +2484,7 @@ pub unsafe fn create_graphics_pipeline_state(
         color_writes_mask,
         writes_uav,
         vs_reads_texture,
+        has_ps,
         vertex_digest,
         pixel_digest,
         icb_recipe,
@@ -2450,6 +2496,7 @@ pub unsafe fn create_graphics_pipeline_state(
             color_writes_mask,
             writes_uav,
             vs_reads_texture,
+            has_ps,
             stage: CompiledPipelineStage::Standard,
             threads_per_patch: 0,
             patch_per_group: 0,
@@ -2496,6 +2543,7 @@ pub unsafe fn create_graphics_pipeline_state(
                             color_writes_mask: compiled.color_writes_mask,
                             writes_uav: compiled.writes_uav,
                             vs_reads_texture: compiled.vs_reads_texture,
+                            has_ps: compiled.has_ps,
                             vertex_digest: compiled.vertex_digest,
                             pixel_digest: compiled.pixel_digest,
                             icb_recipe: compiled.icb_recipe.clone(),
@@ -2577,7 +2625,7 @@ pub unsafe fn create_graphics_pipeline_state(
         forced_sample_count: d.rasterizer_state.forced_sample_count,
         geometry,
         tessellation,
-        has_ps: !pixel_bytes.is_empty(),
+        has_ps: compiled.has_ps,
         color_writes_mask: compiled.color_writes_mask,
         writes_uav: compiled.writes_uav,
         vs_reads_texture: compiled.vs_reads_texture,
@@ -2641,6 +2689,7 @@ pub(super) fn compute_live_vs_outputs(
     has_ps: bool,
     ps_bytes: &[u8],
     ps_used_input_mask: u32,
+    ps_used_input_scalars: [u32; 4],
 ) -> [u32; 4] {
     let Ok(vs_container) = Container::parse(vs_bytes) else {
         return [u32::MAX; 4];
@@ -2672,17 +2721,45 @@ pub(super) fn compute_live_vs_outputs(
     }
     let mut live = [0u32; 4];
     for q in &vs_out.parameters {
-        let matched = q.system_value != 0
-            || ps_in.parameters.iter().any(|p| {
-                (p.register >= 32 || (ps_used_input_mask & (1u32 << p.register)) != 0)
-                    && p.semantic_index == q.semantic_index
-                    && p.semantic_name.eq_ignore_ascii_case(&q.semantic_name)
-            });
-        if matched && q.register < 32 {
-            for col in 0..4u32 {
-                if (q.mask & (1u8 << col)) != 0 {
-                    let bit = q.register * 4 + col;
-                    live[(bit / 32) as usize] |= 1u32 << (bit % 32);
+        if q.system_value != 0 {
+            if q.register < 32 {
+                for col in 0..4u32 {
+                    if (q.mask & (1u8 << col)) != 0 {
+                        let bit = q.register * 4 + col;
+                        live[(bit / 32) as usize] |= 1u32 << (bit % 32);
+                    }
+                }
+            }
+            continue;
+        }
+        if q.register >= 32 {
+            continue;
+        }
+        for p in ps_in.parameters.iter().filter(|p| {
+            (p.register >= 32 || (ps_used_input_mask & (1u32 << p.register)) != 0)
+                && p.semantic_index == q.semantic_index
+                && p.semantic_name.eq_ignore_ascii_case(&q.semantic_name)
+        }) {
+            let q_start = q.mask.trailing_zeros();
+            let p_start = p.mask.trailing_zeros();
+            for c in 0..4u32 {
+                let q_col = q_start + c;
+                if q_col >= 4 || (q.mask & (1u8 << q_col)) == 0 {
+                    break;
+                }
+                let p_col = p_start + c;
+                if p_col >= 4 || (p.mask & (1u8 << p_col)) == 0 {
+                    continue;
+                }
+                let p_live = if p.register >= 32 {
+                    true
+                } else {
+                    let p_bit = p.register * 4 + p_col;
+                    (ps_used_input_scalars[(p_bit / 32) as usize] & (1u32 << (p_bit % 32))) != 0
+                };
+                if p_live {
+                    let q_bit = q.register * 4 + q_col;
+                    live[(q_bit / 32) as usize] |= 1u32 << (q_bit % 32);
                 }
             }
         }
