@@ -34,10 +34,10 @@ use crate::{
 /// The function's attribute index (`~0U`).
 const FN: sys::AttributeIndex = sys::ATTRIBUTE_FUNCTION_INDEX;
 
-/// Per-basic-block descriptor cache key: `(block, resource_class, range_id, const_index)`.
-type DescriptorKey = (sys::BasicBlockRef, u32, u32, u64);
-/// Per-basic-block constant buffer / sampler cache key: `(block, range_id, const_index)`.
-type RangeKey = (sys::BasicBlockRef, u32, u64);
+/// Per-basic-block descriptor cache key: `(block, resource_class, range_id, index_val)`.
+type DescriptorKey = (sys::BasicBlockRef, u32, u32, sys::ValueRef);
+/// Per-basic-block constant buffer / sampler cache key: `(block, range_id, index_val)`.
+type RangeKey = (sys::BasicBlockRef, u32, sys::ValueRef);
 /// Per-basic-block bounds check cache key: `(block, metadata, byte_offset, bytes)`.
 type InBoundsKey = (sys::BasicBlockRef, sys::ValueRef, sys::ValueRef, u32);
 /// Per-basic-block buffer descriptor cache.

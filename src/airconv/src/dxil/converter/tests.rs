@@ -3023,3 +3023,460 @@ fn wave3_bounded_srv_buffer_load_emits_invariant_and_csees() {
     assert_eq!(root_loads, 2, "{root_ir}");
     assert_eq!(root_inv, 0, "{root_ir}");
 }
+
+#[test]
+fn wave3_dynamic_bindless_ssa_descriptor_caching() {
+    use airconv_ir::shader_info::{
+        Declarations, ResourceRange, ResourceType, ShaderInfo, ShaderResourceViewInfo,
+    };
+
+    use crate::{
+        abi::{SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderRootSignatureData},
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{
+                EntryInfo, HEAP_RANGE_BASE, HEAP_SPACE, Resource, ResourceFlags, SignatureElement,
+                component_type, resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"bindless_ssa_cache");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let props_ty = tcx.literal_struct(&[i32_ty, i32_ty], false);
+    let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let vs_fn = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = vs_fn.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let create_from_heap = ok(m.get_or_insert_function(
+        b"dx.op.createHandleFromHeap",
+        tcx.function(handle_ty, &[i32_ty, i32_ty, i1_ty, i1_ty], false),
+        &[],
+    ));
+    let annotate = ok(m.get_or_insert_function(
+        b"dx.op.annotateHandle",
+        tcx.function(handle_ty, &[i32_ty, handle_ty, props_ty], false),
+        &[],
+    ));
+    let raw_load = ok(m.get_or_insert_function(
+        b"dx.op.rawBufferLoad.f32",
+        tcx.function(
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+            false,
+        ),
+        &[],
+    ));
+
+    let raw_idx = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let dyn_idx = b.bitcast(raw_idx, i32_ty);
+    let props = b.insert_value(
+        b.insert_value(cx.undef(props_ty), c32(resource_kind::RAW_BUFFER), 0),
+        c32(0),
+        1,
+    );
+    let heap_handle = b.call(create_from_heap, &[c32(218), dyn_idx, c1(false), c1(false)]);
+    let srv_handle = b.call(annotate, &[c32(216), heap_handle, props]);
+
+    let first = b.call(
+        raw_load,
+        &[
+            c32(139),
+            srv_handle,
+            c32(0),
+            cx.undef(i32_ty),
+            c8(1),
+            c32(4),
+        ],
+    );
+    let second = b.call(
+        raw_load,
+        &[
+            c32(139),
+            srv_handle,
+            c32(16),
+            cx.undef(i32_ty),
+            c8(1),
+            c32(4),
+        ],
+    );
+    let sum = b.fadd(b.extract_value(first, 0), b.extract_value(second, 0));
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), sum]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+
+    let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let mut info = ShaderInfo::default();
+    info.srv_map.insert(
+        HEAP_RANGE_BASE,
+        ShaderResourceViewInfo {
+            range: ResourceRange {
+                range_id: HEAP_RANGE_BASE,
+                lower_bound: 0,
+                size: u32::MAX,
+                space: HEAP_SPACE,
+            },
+            resource_type: ResourceType::NonApplicable,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Float,
+            read: true,
+            sampled: false,
+            compared: false,
+            structure_stride: 0,
+            arg_index: 0,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 6,
+        name: b"vsmain".to_vec(),
+        inputs: vec![sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0)],
+        outputs: vec![sig_el(0, b"SV_Position", semantic_kind::POSITION, 0)],
+        resources: vec![Resource {
+            id: HEAP_RANGE_BASE,
+            cls: resource_class::SRV,
+            kind: resource_kind::RAW_BUFFER,
+            space: HEAP_SPACE,
+            lower_bound: 0,
+            size: u32::MAX,
+            element_type: 0,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::HEAP,
+            heap_props: [resource_kind::RAW_BUFFER, 0],
+        }],
+        ..EntryInfo::default()
+    };
+    let mut io = Io::default();
+    let ops = [4, 5, 139, 216, 218].into_iter().collect();
+    ok(io.add_signature_handlers(
+        &entry,
+        &ops,
+        &std::collections::BTreeSet::new(),
+        false,
+        false,
+    ));
+    let shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+    };
+
+    // RTS0 1.0: 0 root params, flags = 0x400 (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`).
+    let rts0: [u32; 6] = [1, 0, 24, 0, 24, 0x400];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let rs = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+    let root = Sm50ShaderRootSignatureData {
+        next: core::ptr::null_mut(),
+        r#type: SM50_SHADER_ROOT_SIGNATURE,
+        bytecode: rs.as_ptr().cast(),
+        bytecode_length: rs.len(),
+    };
+    // SAFETY: `root` is a valid root-signature argument node with null `next`.
+    let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+    let compiled = ok(convert(&shader, b"vsmain", &cx, &args));
+    let pre_ir = String::from_utf8(compiled.print()).unwrap();
+    assert_eq!(
+        pre_ir
+            .matches("= load ptr addrspace(1), ptr addrspace(2)")
+            .count(),
+        1,
+        "expected single descriptor pointer load for dynamic SSA heap handle:\n{pre_ir}"
+    );
+}
+
+#[test]
+fn wave3_loop_diamond_sinks_buffer_read_and_hoists_descriptor_to_preheader() {
+    use airconv_ir::shader_info::{
+        Declarations, ResourceRange, ResourceType, ShaderInfo, ShaderResourceViewInfo,
+    };
+
+    use crate::{
+        abi::{SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderRootSignatureData},
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{
+                EntryInfo, Resource, ResourceFlags, SignatureElement, component_type,
+                resource_class, resource_kind, semantic_kind, shader_kind,
+            },
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"loop_diamond_sink_licm");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let handle_ty = tcx.ptr(i8_ty, 0);
+    let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+    let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let vs_fn = ok(m.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = vs_fn.append_block(&cx, c"entry").unwrap();
+    let loop_hdr = vs_fn.append_block(&cx, c"loop_hdr").unwrap();
+    let left_bb = vs_fn.append_block(&cx, c"left").unwrap();
+    let right_bb = vs_fn.append_block(&cx, c"right").unwrap();
+    let loop_latch = vs_fn.append_block(&cx, c"loop_latch").unwrap();
+    let loop_exit = vs_fn.append_block(&cx, c"loop_exit").unwrap();
+
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let create_handle = ok(m.get_or_insert_function(
+        b"dx.op.createHandle",
+        tcx.function(handle_ty, &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty], false),
+        &[],
+    ));
+    let raw_load = ok(m.get_or_insert_function(
+        b"dx.op.rawBufferLoad.f32",
+        tcx.function(
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty, i8_ty, i32_ty],
+            false,
+        ),
+        &[],
+    ));
+
+    let in_count = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let trip_limit = b.bitcast(in_count, i32_ty);
+    b.br(loop_hdr);
+
+    b.position_at_end(loop_hdr);
+    let idx_phi = b.phi(i32_ty);
+    let acc_phi = b.phi(f32_ty);
+    let odd_bit = b.and(idx_phi, c32(1));
+    let is_even = b.icmp(sys::INT_EQ, odd_bit, c32(0));
+    b.cond_br(is_even, left_bb, right_bb);
+
+    b.position_at_end(left_bb);
+    let left_srv = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let left_off = b.shl(idx_phi, c32(2));
+    let left_read = b.call(
+        raw_load,
+        &[
+            c32(139),
+            left_srv,
+            left_off,
+            cx.undef(i32_ty),
+            c8(1),
+            c32(4),
+        ],
+    );
+    let left_val = b.fmul(b.extract_value(left_read, 0), cx.const_real(f32_ty, 2.0));
+    b.br(loop_latch);
+
+    b.position_at_end(right_bb);
+    let right_srv = b.call(create_handle, &[c32(57), c8(0), c32(0), c32(0), c1(false)]);
+    let right_off = b.shl(idx_phi, c32(2));
+    let right_read = b.call(
+        raw_load,
+        &[
+            c32(139),
+            right_srv,
+            right_off,
+            cx.undef(i32_ty),
+            c8(1),
+            c32(4),
+        ],
+    );
+    let right_val = b.fmul(b.extract_value(right_read, 0), cx.const_real(f32_ty, 3.0));
+    b.br(loop_latch);
+
+    b.position_at_end(loop_latch);
+    let branch_val = b.phi(f32_ty);
+    b.add_incoming(branch_val, left_val, left_bb);
+    b.add_incoming(branch_val, right_val, right_bb);
+    let next_acc = b.fadd(acc_phi, branch_val);
+    let next_idx = b.add(idx_phi, c32(1));
+    b.add_incoming(idx_phi, c32(0), entry_bb);
+    b.add_incoming(idx_phi, next_idx, loop_latch);
+    b.add_incoming(acc_phi, cx.const_real(f32_ty, 0.0), entry_bb);
+    b.add_incoming(acc_phi, next_acc, loop_latch);
+    let keep_going = b.icmp(sys::INT_SLT, next_idx, trip_limit);
+    b.cond_br(keep_going, loop_hdr, loop_exit);
+
+    b.position_at_end(loop_exit);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), next_acc]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+
+    let sig_el = |id, name: &[u8], kind, start_row| SignatureElement {
+        id,
+        name: name.to_vec(),
+        semantic_indices: vec![0],
+        ty: component_type::F32,
+        kind,
+        interpolation: 1,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let mut info = ShaderInfo::default();
+    info.srv_map.insert(
+        0,
+        ShaderResourceViewInfo {
+            range: ResourceRange {
+                range_id: 0,
+                lower_bound: 0,
+                size: 1,
+                space: 0,
+            },
+            resource_type: ResourceType::NonApplicable,
+            scaler_type: airconv_ir::shader_info::ScalerDataType::Float,
+            read: true,
+            sampled: false,
+            compared: false,
+            structure_stride: 0,
+            arg_index: 0,
+            arg_metadata_index: u32::MAX,
+        },
+    );
+    let entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"vsmain".to_vec(),
+        inputs: vec![sig_el(0, b"TEXCOORD", semantic_kind::ARBITRARY, 0)],
+        outputs: vec![sig_el(0, b"SV_Position", semantic_kind::POSITION, 0)],
+        resources: vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::RAW_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }],
+        ..EntryInfo::default()
+    };
+    let mut io = Io::default();
+    let ops = [4, 5, 57, 139].into_iter().collect();
+    ok(io.add_signature_handlers(
+        &entry,
+        &ops,
+        &std::collections::BTreeSet::new(),
+        false,
+        false,
+    ));
+    let shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info,
+        decls: Declarations::default(),
+        io,
+        bitcode: bc,
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+    };
+
+    let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let rs = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+    let root = Sm50ShaderRootSignatureData {
+        next: core::ptr::null_mut(),
+        r#type: SM50_SHADER_ROOT_SIGNATURE,
+        bytecode: rs.as_ptr().cast(),
+        bytecode_length: rs.len(),
+    };
+    // SAFETY: `root` is a valid root-signature argument node with null `next`.
+    let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+    let compiled = ok(convert(&shader, b"vsmain", &cx, &args));
+    ok(module::optimize(&compiled));
+    let opt_ir = String::from_utf8(compiled.print()).unwrap();
+
+    // The duplicate buffer read from the two branches sinks into a single load.
+    assert_eq!(
+        opt_ir.matches("= load float, ptr addrspace(1)").count(),
+        1,
+        "expected diamond buffer read to sink to one load:\n{opt_ir}"
+    );
+    // The loop remains, and every `addrspace(2)` `!invariant.load` sits before the loop header.
+    let loop_hdr_pos = opt_ir
+        .find("\nloop_hdr:")
+        .expect("expected dynamic loop header to survive optimization");
+    let body_prefix = &opt_ir[..loop_hdr_pos];
+    let body_suffix = &opt_ir[loop_hdr_pos..];
+    assert!(
+        body_prefix.contains("ptr addrspace(2)") && body_prefix.contains("!invariant.load"),
+        "expected hoisted invariant descriptor loads in preheader:\n{opt_ir}"
+    );
+    assert_eq!(
+        body_suffix
+            .lines()
+            .filter(|l| l.contains("= load ") && l.contains("ptr addrspace(2)"))
+            .count(),
+        0,
+        "expected zero addrspace(2) descriptor loads remaining inside loop:\n{opt_ir}"
+    );
+}

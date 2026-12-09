@@ -283,10 +283,9 @@ impl<'cx> Lowering<'_, 'cx> {
             }
         };
         if crate::module::wave3_opt_enabled()
-            && let Some(idx) = view.index.const_u64()
             && let Some(cur_bb) = self.b().insert_block()
         {
-            let key = (cur_bb.raw(), view.cls, view.range, idx);
+            let key = (cur_bb.raw(), view.cls, view.range, view.index.raw());
             if let Some(cached) = self.caches.buffer_cache.borrow().get(&key) {
                 return Ok(cached.as_ref().map(clone_buffer_descriptor));
             }
@@ -311,10 +310,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 .constant_buffer(conv.air, conv.function, view.range, view.index)
         };
         if crate::module::wave3_opt_enabled()
-            && let Some(idx) = view.index.const_u64()
             && let Some(cur_bb) = self.b().insert_block()
         {
-            let key = (cur_bb.raw(), view.range, idx);
+            let key = (cur_bb.raw(), view.range, view.index.raw());
             if let Some(cached) = self.caches.cbuffer_cache.borrow().get(&key) {
                 return Ok(cached.as_ref().map(clone_cbuffer_descriptor));
             }
@@ -343,10 +341,13 @@ impl<'cx> Lowering<'_, 'cx> {
             )
         };
         if crate::module::wave3_opt_enabled()
-            && let Some(idx) = sampler_handle.index.const_u64()
             && let Some(cur_bb) = self.b().insert_block()
         {
-            let key = (cur_bb.raw(), sampler_handle.range, idx);
+            let key = (
+                cur_bb.raw(),
+                sampler_handle.range,
+                sampler_handle.index.raw(),
+            );
             if let Some(cached) = self.caches.sampler_cache.borrow().get(&key) {
                 return Ok(cached.as_ref().map(clone_sampler_descriptor));
             }
@@ -373,10 +374,9 @@ impl<'cx> Lowering<'_, 'cx> {
             }
         };
         if crate::module::wave3_opt_enabled()
-            && let Some(idx) = view.index.const_u64()
             && let Some(cur_bb) = self.b().insert_block()
         {
-            let key = (cur_bb.raw(), view.cls, view.range, idx);
+            let key = (cur_bb.raw(), view.cls, view.range, view.index.raw());
             if let Some(cached) = self.caches.texture_cache.borrow().get(&key) {
                 return Ok(cached.as_ref().map(clone_texture_descriptor));
             }
