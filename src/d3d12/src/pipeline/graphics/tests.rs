@@ -732,7 +732,10 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     dev.binary_archive = Some(Arc::clone(&ba));
 
     // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
-    let info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    info.vertex_function = 0x1001;
+    info.fragment_function = 0x1002;
+    info.rasterization_enabled = 1;
 
     crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
     crate::tests::RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
@@ -757,7 +760,24 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     );
     assert!(!archive_path.exists());
 
-    // 2. Archive probe miss: Step 2 compiles with `binary_archive_for_serialization`,
+    // 2. Depth-only (`fragment_function == 0`) bypasses archive lookup and serialization.
+    let mut depth_only = info;
+    depth_only.fragment_function = 0;
+    let mut err = 0_u64;
+    let pso_depth = dev.create_render_pso(0xD001, &depth_only, &mut err);
+    assert_eq!(pso_depth, 0xA100);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    ba.flush_if_dirty(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+
+    // 3. Archive probe miss: Step 2 compiles with `binary_archive_for_serialization`,
     //    marks dirty, and `flush_if_dirty(true)` atomically serializes onto disk.
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
     let mut err = 0_u64;

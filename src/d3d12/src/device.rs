@@ -258,7 +258,17 @@ impl Device {
         info: &WMTRenderPipelineInfo,
         err_out: &mut u64,
     ) -> u64 {
-        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+        let ba = if info.vertex_function != 0
+            && info.fragment_function != 0
+            && info.rasterization_enabled != 0
+            && info.logic_operation_enabled == 0
+            && info.support_indirect_command_buffers == 0
+        {
+            self.binary_archive.as_ref()
+        } else {
+            None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
+        };
+        two_step_pso!(ba, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newRenderPipelineState(metal_handle, arg, err) }
         })
@@ -271,7 +281,17 @@ impl Device {
         info: &WMTMeshRenderPipelineInfo,
         err_out: &mut u64,
     ) -> u64 {
-        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+        let ba = if info.mesh_function != 0
+            && info.fragment_function != 0
+            && info.rasterization_enabled != 0
+            && info.logic_operation_enabled == 0
+            && info.support_indirect_command_buffers == 0
+        {
+            self.binary_archive.as_ref()
+        } else {
+            None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
+        };
+        two_step_pso!(ba, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newMeshRenderPipelineState(metal_handle, arg, err) }
         })
@@ -285,7 +305,12 @@ impl Device {
         threadgroup_size: WMTSize,
         err_out: &mut u64,
     ) -> u64 {
-        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+        let ba = if info.compute_function != 0 && info.support_indirect_command_buffers == 0 {
+            self.binary_archive.as_ref()
+        } else {
+            None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
+        };
+        two_step_pso!(ba, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe {
                 crate::pipeline::compute::create_compute_pipeline_state_with_hint(

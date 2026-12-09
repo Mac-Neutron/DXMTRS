@@ -757,7 +757,7 @@ pub struct BinaryArchiveCache {
     archive: Obj,
     path: String,
     dirty_entries: AtomicU32,
-    flush_lock: Mutex<u64>,
+    flush_lock: Mutex<(u64, std::time::Instant)>,
 }
 
 impl BinaryArchiveCache {
@@ -820,7 +820,7 @@ impl BinaryArchiveCache {
             archive,
             path,
             dirty_entries: AtomicU32::new(0),
-            flush_lock: Mutex::new(0),
+            flush_lock: Mutex::new((0, std::time::Instant::now())),
         }))
     }
 
@@ -830,17 +830,17 @@ impl BinaryArchiveCache {
         self.archive.handle()
     }
 
-    /// Records a newly inserted pipeline and flushes asynchronously at every 512 entries.
+    /// Records a newly inserted pipeline and triggers a rate-limited non-blocking flush.
     pub fn note_added(&self) {
         let prev = self.dirty_entries.fetch_add(1, Ordering::Relaxed);
-        if prev.wrapping_add(1) >= 512 {
+        if prev.wrapping_add(1) >= 256 {
             self.flush_if_dirty(false);
         }
     }
 
     /// Serializes pending additions atomically to disk when `dirty_entries > 0`.
     pub fn flush_if_dirty(&self, blocking: bool) {
-        let mut seq_guard = if blocking {
+        let mut guard = if blocking {
             self.flush_lock
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
@@ -849,12 +849,15 @@ impl BinaryArchiveCache {
         } else {
             return;
         };
+        if !blocking && guard.1.elapsed() < std::time::Duration::from_secs(30) {
+            return;
+        }
         let dirty = self.dirty_entries.swap(0, Ordering::AcqRel);
         if dirty == 0 {
             return;
         }
-        let seq = *seq_guard;
-        *seq_guard = seq.wrapping_add(1);
+        let seq = guard.0;
+        guard.0 = seq.wrapping_add(1);
         let tmp_path = format!("{}.tmp.{}.{}", self.path, std::process::id(), seq);
         if let Ok(c_tmp) = CString::new(tmp_path.as_str()) {
             let mut err_handle = 0_u64;
@@ -882,10 +885,11 @@ impl BinaryArchiveCache {
                 let _ = std::fs::remove_file(&tmp_fs);
                 self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
             }
+            guard.1 = std::time::Instant::now();
         } else {
             self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
         }
-        drop(seq_guard);
+        drop(guard);
     }
 }
 
