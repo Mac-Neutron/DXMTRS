@@ -1053,3 +1053,53 @@ entry:
         "{printed}"
     );
 }
+
+#[test]
+fn pipeline_wave3_legalizes_i1_vector_bitcasts() {
+    assert!(wave3_opt_enabled());
+    let printed_pipe = printed_pipeline(PIPELINE_WAVE3);
+    assert!(
+        printed_pipe.contains("air::LegalizeI1VectorBitcastPass"),
+        "{printed_pipe}"
+    );
+
+    let ir = c"
+define i32 @vec_float_i1_extracts(<4 x float> %v, i32 %lane) {
+entry:
+  %bits = bitcast <4 x float> %v to <128 x i1>
+  %c = extractelement <128 x i1> %bits, i32 37
+  %d = extractelement <128 x i1> %bits, i32 %lane
+  %cz = zext i1 %c to i32
+  %dz = zext i1 %d to i32
+  %sum = add i32 %cz, %dz
+  ret i32 %sum
+}
+
+define i32 @scalar_i32_and_f32_i1_extracts(i32 %s, float %f, i32 %lane) {
+entry:
+  %sbits = bitcast i32 %s to <32 x i1>
+  %sc = extractelement <32 x i1> %sbits, i32 7
+  %sd = extractelement <32 x i1> %sbits, i32 %lane
+  %fbits = bitcast float %f to <32 x i1>
+  %fc = extractelement <32 x i1> %fbits, i32 31
+  %fd = extractelement <32 x i1> %fbits, i32 %lane
+  %s0 = zext i1 %sc to i32
+  %s1 = zext i1 %sd to i32
+  %f0 = zext i1 %fc to i32
+  %f1 = zext i1 %fd to i32
+  %a = add i32 %s0, %s1
+  %b = add i32 %f0, %f1
+  %total = add i32 %a, %b
+  ret i32 %total
+}
+";
+    let cx = Context::new();
+    let m = parse_ir(&cx, ir);
+    super::set_up(&m);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+    let printed = String::from_utf8(m.print()).unwrap();
+    assert!(!printed.contains("to <128 x i1>"), "{printed}");
+    assert!(!printed.contains("to <32 x i1>"), "{printed}");
+    let _written = ok(writer::write(&m, &[]));
+}

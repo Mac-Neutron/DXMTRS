@@ -1,10 +1,10 @@
 //! airconv's function passes, which the pass pipeline runs where its text names them.
 //!
-//! `Lower16BitTexReadPass` and `SimdgroupImplicitMemBarrierPass` are ported from DXMT's C++ passes;
-//! `PromoteSmallAllocaPass` splits dynamically-indexed small allocas into scalar slots for SROA.
-//! LLVM's pass manager calls each one per function through [`table`] (`LLVMAIRRunPasses`).
+//! `Lower16BitTexReadPass`, `SimdgroupImplicitMemBarrierPass`, `PromoteSmallAllocaPass`, and
+//! `LegalizeI1VectorBitcastPass` run inside LLVM's pass manager via [`table`] (`LLVMAIRRunPasses`).
 
 use core::{
+    cmp::Ordering,
     ffi::{CStr, c_void},
     ptr,
 };
@@ -17,6 +17,8 @@ pub const LOWER_16BIT_TEXREAD: &str = "air::Lower16BitTexReadPass";
 pub const SIMDGROUP_IMPLICIT_MEMBARRIER: &str = "air::SimdgroupImplicitMemBarrierPass";
 /// The small-alloca promotion pass's name in the pipeline's text.
 pub const PROMOTE_SMALL_ALLOCA: &str = "air::PromoteSmallAllocaPass";
+/// The `i1`-vector bitcast legalization pass's name in the pipeline's text.
+pub const LEGALIZE_I1_VECTOR_BITCAST: &str = "air::LegalizeI1VectorBitcastPass";
 
 /// `MemFlags::Threadgroup`, the barrier's first argument.
 const THREADGROUP_MEM_FLAGS: u64 = 2;
@@ -25,7 +27,7 @@ const THREADGROUP_ADDRESS_SPACE: u32 = 3;
 
 /// The registered airconv function passes, as the pipeline's parser is told of them.
 #[must_use]
-pub fn table() -> [sys::AirFunctionPass; 3] {
+pub fn table() -> [sys::AirFunctionPass; 4] {
     [
         sys::AirFunctionPass {
             name: LOWER_16BIT_TEXREAD.as_ptr().cast(),
@@ -43,6 +45,12 @@ pub fn table() -> [sys::AirFunctionPass; 3] {
             name: PROMOTE_SMALL_ALLOCA.as_ptr().cast(),
             name_len: PROMOTE_SMALL_ALLOCA.len(),
             run: run_promote_small_alloca,
+            ctx: ptr::null_mut(),
+        },
+        sys::AirFunctionPass {
+            name: LEGALIZE_I1_VECTOR_BITCAST.as_ptr().cast(),
+            name_len: LEGALIZE_I1_VECTOR_BITCAST.len(),
+            run: run_legalize_i1_vector_bitcast,
             ctx: ptr::null_mut(),
         },
     ]
@@ -70,6 +78,14 @@ extern "C" fn run_promote_small_alloca(
     _analyses: sys::AirFunctionAnalysesRef,
 ) -> sys::Bool {
     promote_small_alloca(function).into()
+}
+
+extern "C" fn run_legalize_i1_vector_bitcast(
+    _ctx: *mut c_void,
+    function: sys::ValueRef,
+    _analyses: sys::AirFunctionAnalysesRef,
+) -> sys::Bool {
+    legalize_i1_vector_bitcast(function).into()
 }
 
 /// The type of `value`, a live value of the function a pass was handed.
@@ -881,6 +897,363 @@ fn promote_small_alloca(function: sys::ValueRef) -> bool {
             changed = true;
         }
     }
+    // SAFETY: `builder` was created above and is disposed once.
+    unsafe { sys::dispose_builder(builder) };
+    changed
+}
+
+/// Shared state while lowering `<k x i1>` bitcast `extractelement` users.
+struct LegalizeI1Ctx {
+    builder: sys::BuilderRef,
+    i64_ty: sys::TypeRef,
+    dest_elem: sys::TypeRef,
+    k: u32,
+}
+
+/// Resizes `val` (an integer value) to match `target_bits` (`target_ty`).
+fn resize_int(
+    builder: sys::BuilderRef,
+    val: sys::ValueRef,
+    target_ty: sys::TypeRef,
+    target_bits: u32,
+) -> sys::ValueRef {
+    // SAFETY: `type_of(val)` is a live integer type.
+    let val_bits = unsafe { sys::get_int_type_width(type_of(val)) };
+    match val_bits.cmp(&target_bits) {
+        Ordering::Less => {
+            // SAFETY: `builder` is positioned and `target_ty` is wider than `val`'s type.
+            unsafe { sys::build_z_ext(builder, val, target_ty, c"".as_ptr()) }
+        }
+        Ordering::Greater => {
+            // SAFETY: `builder` is positioned and `target_ty` is narrower than `val`'s type.
+            unsafe { sys::build_trunc(builder, val, target_ty, c"".as_ptr()) }
+        }
+        Ordering::Equal => val,
+    }
+}
+
+/// Lowers `extractelement` users of `cast` via `<n x i_w_ty>` bit extractions on `int_vec`.
+fn lower_vec_extracts(
+    lctx: &LegalizeI1Ctx,
+    cast_users: &[sys::ValueRef],
+    int_vec: sys::ValueRef,
+    i_w_ty: sys::TypeRef,
+    w: u32,
+) -> bool {
+    let mut changed = false;
+    let zero_w = const_int(i_w_ty, 0);
+    let one_w = const_int(i_w_ty, 1);
+    let mut dead_extracts = Vec::new();
+    for &user in cast_users {
+        // SAFETY: `user` is a live instruction in `cast`'s use list.
+        if unsafe { sys::is_a_extract_element_inst(user) }.is_null() {
+            continue;
+        }
+        // SAFETY: `user` is a live `ExtractElementInst`.
+        unsafe { sys::position_builder_before(lctx.builder, user) };
+        let idx_op = operand(user, 1);
+        // SAFETY: `idx_op` is a live value.
+        let replacement = if unsafe { sys::is_a_constant_int(idx_op) }.is_null() {
+            let idx_ty = type_of(idx_op);
+            let w_idx = const_int(idx_ty, u64::from(w));
+            // SAFETY: `idx_op` and `w_idx` share integer type `idx_ty`.
+            let word_idx = unsafe { sys::build_u_div(lctx.builder, idx_op, w_idx, c"".as_ptr()) };
+            // SAFETY: `idx_op` and `w_idx` share integer type `idx_ty`.
+            let rem_idx = unsafe { sys::build_u_rem(lctx.builder, idx_op, w_idx, c"".as_ptr()) };
+            // SAFETY: `int_vec` is a vector and `word_idx` is an integer.
+            let word = unsafe {
+                sys::build_extract_element(lctx.builder, int_vec, word_idx, c"".as_ptr())
+            };
+            let shift_amt = resize_int(lctx.builder, rem_idx, i_w_ty, w);
+            // SAFETY: `word` and `shift_amt` share integer type `i_w_ty`.
+            let shifted = unsafe { sys::build_l_shr(lctx.builder, word, shift_amt, c"".as_ptr()) };
+            // SAFETY: `shifted` and `one_w` share integer type `i_w_ty`.
+            let masked = unsafe { sys::build_and(lctx.builder, shifted, one_w, c"".as_ptr()) };
+            // SAFETY: `masked` and `zero_w` share integer type `i_w_ty`.
+            unsafe { sys::build_i_cmp(lctx.builder, sys::INT_NE, masked, zero_w, c"".as_ptr()) }
+        } else {
+            // SAFETY: `idx_op` was verified to be a `ConstantInt`.
+            let bit = unsafe { sys::const_int_get_z_ext_value(idx_op) };
+            if bit >= u64::from(lctx.k) {
+                const_int(lctx.dest_elem, 0)
+            } else {
+                let word_idx = const_int(lctx.i64_ty, bit / u64::from(w));
+                // SAFETY: `int_vec` is a vector of `i_w_ty` and `word_idx` is `i64`.
+                let word = unsafe {
+                    sys::build_extract_element(lctx.builder, int_vec, word_idx, c"".as_ptr())
+                };
+                let mask = const_int(i_w_ty, 1u64 << (bit % u64::from(w)));
+                // SAFETY: `word` and `mask` share integer type `i_w_ty`.
+                let masked = unsafe { sys::build_and(lctx.builder, word, mask, c"".as_ptr()) };
+                // SAFETY: `masked` and `zero_w` share integer type `i_w_ty`.
+                unsafe { sys::build_i_cmp(lctx.builder, sys::INT_NE, masked, zero_w, c"".as_ptr()) }
+            }
+        };
+        // SAFETY: `user` and `replacement` have the same `i1` type.
+        unsafe { sys::replace_all_uses_with(user, replacement) };
+        dead_extracts.push(user);
+        changed = true;
+    }
+    for extract in dead_extracts {
+        // SAFETY: `extract` is unused after `replace_all_uses_with`.
+        unsafe { sys::instruction_erase_from_parent(extract) };
+    }
+    changed
+}
+
+/// Lowers `extractelement` users of `cast` via scalar integer bit tests on `int_val` (`k <= 64`).
+fn lower_scalar_extracts(
+    lctx: &LegalizeI1Ctx,
+    cast_users: &[sys::ValueRef],
+    int_val: sys::ValueRef,
+    i_k_ty: sys::TypeRef,
+) -> bool {
+    let mut changed = false;
+    let zero_k = const_int(i_k_ty, 0);
+    let one_k = const_int(i_k_ty, 1);
+    let mut dead_extracts = Vec::new();
+    for &user in cast_users {
+        // SAFETY: `user` is a live instruction in `cast`'s use list.
+        if unsafe { sys::is_a_extract_element_inst(user) }.is_null() {
+            continue;
+        }
+        // SAFETY: `user` is a live `ExtractElementInst`.
+        unsafe { sys::position_builder_before(lctx.builder, user) };
+        let idx_op = operand(user, 1);
+        // SAFETY: `idx_op` is a live value.
+        let replacement = if unsafe { sys::is_a_constant_int(idx_op) }.is_null() {
+            let shift_amt = resize_int(lctx.builder, idx_op, i_k_ty, lctx.k);
+            // SAFETY: `int_val` and `shift_amt` share integer type `i_k_ty`.
+            let shifted =
+                unsafe { sys::build_l_shr(lctx.builder, int_val, shift_amt, c"".as_ptr()) };
+            // SAFETY: `shifted` and `one_k` share integer type `i_k_ty`.
+            let masked = unsafe { sys::build_and(lctx.builder, shifted, one_k, c"".as_ptr()) };
+            // SAFETY: `masked` and `zero_k` share integer type `i_k_ty`.
+            unsafe { sys::build_i_cmp(lctx.builder, sys::INT_NE, masked, zero_k, c"".as_ptr()) }
+        } else {
+            // SAFETY: `idx_op` was verified to be a `ConstantInt`.
+            let bit = unsafe { sys::const_int_get_z_ext_value(idx_op) };
+            if bit >= u64::from(lctx.k) {
+                const_int(lctx.dest_elem, 0)
+            } else {
+                let mask = const_int(i_k_ty, 1u64 << bit);
+                // SAFETY: `int_val` and `mask` share integer type `i_k_ty`.
+                let masked = unsafe { sys::build_and(lctx.builder, int_val, mask, c"".as_ptr()) };
+                // SAFETY: `masked` and `zero_k` share integer type `i_k_ty`.
+                unsafe { sys::build_i_cmp(lctx.builder, sys::INT_NE, masked, zero_k, c"".as_ptr()) }
+            }
+        };
+        // SAFETY: `user` and `replacement` have the same `i1` type.
+        unsafe { sys::replace_all_uses_with(user, replacement) };
+        dead_extracts.push(user);
+        changed = true;
+    }
+    for extract in dead_extracts {
+        // SAFETY: `extract` is unused after `replace_all_uses_with`.
+        unsafe { sys::instruction_erase_from_parent(extract) };
+    }
+    changed
+}
+
+/// Peels chained non-pointer `BitCastInst`s from `operand(cast, 0)`, returning `(src, peeled)`.
+fn peel_non_pointer_bitcasts(cast: sys::ValueRef) -> (sys::ValueRef, Vec<sys::ValueRef>) {
+    let mut src = operand(cast, 0);
+    let mut peeled = Vec::new();
+    loop {
+        // SAFETY: `src` is a live value.
+        if unsafe { sys::is_a_bit_cast_inst(src) }.is_null() {
+            break;
+        }
+        let inner = operand(src, 0);
+        // SAFETY: `type_of(inner)` is a live type.
+        if unsafe { sys::get_type_kind(type_of(inner)) } == sys::POINTER_TYPE_KIND {
+            break;
+        }
+        peeled.push(src);
+        src = inner;
+    }
+    (src, peeled)
+}
+
+/// Whether `ty` is a fixed `<k x i1>` vector, returning `(elem_ty, k)` when true.
+fn i1_vector_shape(ty: sys::TypeRef) -> Option<(sys::TypeRef, u32)> {
+    // SAFETY: `ty` is a live type.
+    if unsafe { sys::get_type_kind(ty) } != sys::VECTOR_TYPE_KIND {
+        return None;
+    }
+    // SAFETY: `ty` is a vector type.
+    let elem = unsafe { sys::get_element_type(ty) };
+    // SAFETY: `elem` is a live type.
+    if unsafe { sys::get_type_kind(elem) } != sys::INTEGER_TYPE_KIND {
+        return None;
+    }
+    // SAFETY: `elem` is an integer type.
+    if unsafe { sys::get_int_type_width(elem) } != 1 {
+        return None;
+    }
+    // SAFETY: `ty` is a fixed vector type.
+    let k = unsafe { sys::get_vector_size(ty) };
+    (k > 0).then_some((elem, k))
+}
+
+/// `LegalizeI1VectorBitcastPass`: rewrites non-constant-extract bitcasts to `<k x i1>`.
+///
+/// `AIRBitcodeWriter` only writes `<k x i1>` bitcasts whose source is an integer vector and whose
+/// users are in-bounds constant-lane `extractelement`s; scalar, float-vector, and dynamic-lane
+/// forms are legalized into integer bitcasts, extracts, shifts, masks, and `icmp ne 0`.
+fn legalize_i1_vector_bitcast(function: sys::ValueRef) -> bool {
+    let mut casts = Vec::new();
+    for_each_instruction(function, |inst| {
+        // SAFETY: `inst` is a live instruction of `function`.
+        if !unsafe { sys::is_a_bit_cast_inst(inst) }.is_null()
+            && i1_vector_shape(type_of(inst)).is_some()
+        {
+            casts.push(inst);
+        }
+    });
+    if casts.is_empty() {
+        return false;
+    }
+    // SAFETY: `type_of(function)` is a live type.
+    let cx = unsafe { sys::get_type_context(type_of(function)) };
+    // SAFETY: `cx` is a live context; `builder` is disposed before return.
+    let builder = unsafe { sys::create_builder_in_context(cx) };
+    // SAFETY: `cx` is a live context.
+    let i64_ty = unsafe { sys::int_type_in_context(cx, 64) };
+    let mut changed = false;
+    let mut dead_casts = Vec::new();
+
+    for cast in casts {
+        let dest_ty = type_of(cast);
+        let Some((dest_elem, k)) = i1_vector_shape(dest_ty) else {
+            continue;
+        };
+        let (src, peeled) = peel_non_pointer_bitcasts(cast);
+        let src_ty = type_of(src);
+        // SAFETY: `src_ty` is a live type.
+        let src_kind = unsafe { sys::get_type_kind(src_ty) };
+        let cast_users = users(cast);
+        let lctx = LegalizeI1Ctx {
+            builder,
+            i64_ty,
+            dest_elem,
+            k,
+        };
+
+        if src_kind == sys::VECTOR_TYPE_KIND {
+            // SAFETY: `src_ty` is a vector type.
+            let src_elem = unsafe { sys::get_element_type(src_ty) };
+            // SAFETY: `src_elem` is a live type.
+            let src_elem_kind = unsafe { sys::get_type_kind(src_elem) };
+            if src_elem_kind == sys::INTEGER_TYPE_KIND
+                && cast_users.iter().all(|&u| {
+                    is_constant_lane_extract(u) && {
+                        // SAFETY: `is_constant_lane_extract` verified operand 1 is a `ConstantInt`.
+                        let lane = unsafe { sys::const_int_get_z_ext_value(operand(u, 1)) };
+                        lane < u64::from(k)
+                    }
+                })
+            {
+                continue;
+            }
+            // SAFETY: `src_ty` is a fixed vector type.
+            let n = unsafe { sys::get_vector_size(src_ty) };
+            if n == 0 || !k.is_multiple_of(n) {
+                continue;
+            }
+            let w = k / n;
+            if w == 0 || w > 64 {
+                continue;
+            }
+            // SAFETY: `cast` is a live `BitCastInst`.
+            unsafe { sys::position_builder_before(builder, cast) };
+            let (i_w_ty, int_vec) = if src_elem_kind == sys::INTEGER_TYPE_KIND {
+                (src_elem, src)
+            } else {
+                // SAFETY: `cx` is a live context and `w` fits `1..=64`.
+                let i_w_ty = unsafe { sys::int_type_in_context(cx, w) };
+                // SAFETY: `i_w_ty` is a live type and `n > 0`.
+                let vec_ty = unsafe { sys::vector_type(i_w_ty, n) };
+                // SAFETY: `src` and `vec_ty` have the same total bit width.
+                let int_vec = unsafe { sys::build_bit_cast(builder, src, vec_ty, c"".as_ptr()) };
+                (i_w_ty, int_vec)
+            };
+            if lower_vec_extracts(&lctx, &cast_users, int_vec, i_w_ty, w) {
+                changed = true;
+            }
+            // SAFETY: `cast` is a live instruction.
+            if !unsafe { sys::get_first_use(cast) }.is_null()
+                && src_elem_kind != sys::INTEGER_TYPE_KIND
+            {
+                // SAFETY: `cast` is a live `BitCastInst`.
+                unsafe { sys::position_builder_before(builder, cast) };
+                // SAFETY: `int_vec` and `dest_ty` have the same total bit width.
+                let replacement =
+                    unsafe { sys::build_bit_cast(builder, int_vec, dest_ty, c"".as_ptr()) };
+                // SAFETY: `cast` and `replacement` have the same type `dest_ty`.
+                unsafe { sys::replace_all_uses_with(cast, replacement) };
+                changed = true;
+            }
+            dead_casts.push(cast);
+            dead_casts.extend(peeled);
+        } else if matches!(
+            src_kind,
+            sys::INTEGER_TYPE_KIND
+                | sys::HALF_TYPE_KIND
+                | sys::FLOAT_TYPE_KIND
+                | sys::DOUBLE_TYPE_KIND
+        ) {
+            // SAFETY: `cast` is a live `BitCastInst`.
+            unsafe { sys::position_builder_before(builder, cast) };
+            let (i_k_ty, int_val) = if src_kind == sys::INTEGER_TYPE_KIND {
+                (src_ty, src)
+            } else {
+                // SAFETY: `cx` is a live context and `k > 0`.
+                let i_k_ty = unsafe { sys::int_type_in_context(cx, k) };
+                // SAFETY: `src` and `i_k_ty` have the same total bit width.
+                let int_val = unsafe { sys::build_bit_cast(builder, src, i_k_ty, c"".as_ptr()) };
+                (i_k_ty, int_val)
+            };
+            if k <= 64 {
+                if lower_scalar_extracts(&lctx, &cast_users, int_val, i_k_ty) {
+                    changed = true;
+                }
+            } else if k.is_multiple_of(32) {
+                // SAFETY: `cx` is a live context.
+                let i32_ty = unsafe { sys::int_type_in_context(cx, 32) };
+                // SAFETY: `i32_ty` is a live type and `k / 32 >= 1`.
+                let vec_ty = unsafe { sys::vector_type(i32_ty, k / 32) };
+                // SAFETY: `int_val` and `vec_ty` have the same total bit width `k`.
+                let int_vec =
+                    unsafe { sys::build_bit_cast(builder, int_val, vec_ty, c"".as_ptr()) };
+                if lower_vec_extracts(&lctx, &cast_users, int_vec, i32_ty, 32) {
+                    changed = true;
+                }
+            }
+            dead_casts.push(cast);
+            dead_casts.extend(peeled);
+        }
+    }
+
+    loop {
+        let mut erased_any = false;
+        dead_casts.retain(|&inst| {
+            // SAFETY: `inst` is a live instruction in the function until erased below.
+            if unsafe { sys::get_first_use(inst) }.is_null() {
+                // SAFETY: `inst` has no remaining uses.
+                unsafe { sys::instruction_erase_from_parent(inst) };
+                erased_any = true;
+                changed = true;
+                false
+            } else {
+                true
+            }
+        });
+        if !erased_any {
+            break;
+        }
+    }
+
     // SAFETY: `builder` was created above and is disposed once.
     unsafe { sys::dispose_builder(builder) };
     changed

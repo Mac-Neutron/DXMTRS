@@ -76,11 +76,10 @@ const PIPELINE_WAVE3: &str = concat!(
     "no-switch-to-arithmetic;no-switch-to-lookup;keep-loops;hoist-common-insts;",
     "no-hoist-loads-stores-with-cond-faulting;sink-common-insts;speculate-blocks;",
     "simplify-cond-branch;no-speculate-unpredictables>,",
-    "instcombine<max-iterations=2;no-verify-fixpoint>,",
     "loop-mssa(licm<allowspeculation>),",
     "gvn,",
     "adce,",
-    "air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
+    "air::LegalizeI1VectorBitcastPass,air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
     ")"
 );
 
