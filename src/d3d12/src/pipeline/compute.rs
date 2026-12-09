@@ -52,7 +52,7 @@ use crate::{
     root_signature::object::cast_root_signature,
     shader_cache::{
         CachedShader, CompileTarget, FunctionKind, RecipeFunction, Sha1Digest,
-        compile_recipe_function,
+        compile_recipe_function, digest_seed,
     },
 };
 
@@ -107,6 +107,7 @@ impl Compute {
                 metal.handle(),
                 &info,
                 self.threadgroup_size,
+                0,
                 &mut err_handle,
             );
             drop(cs_obj);
@@ -427,8 +428,13 @@ unsafe fn initialize_compute(
 
     let info = compute_pipeline_info(cs_obj.handle(), threadgroup_size);
     let mut err_handle = 0u64;
-    let pso_handle =
-        dev.create_compute_pso(metal.handle(), &info, threadgroup_size, &mut err_handle);
+    let pso_handle = dev.create_compute_pso(
+        metal.handle(),
+        &info,
+        threadgroup_size,
+        digest_seed(&digest_cs),
+        &mut err_handle,
+    );
     drop(cs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };

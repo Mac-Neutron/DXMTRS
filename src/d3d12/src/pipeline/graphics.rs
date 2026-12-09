@@ -79,7 +79,7 @@ use crate::{
     root_signature::object::cast_root_signature,
     shader_cache::{
         CachedShader, CompileTarget, FunctionKind, RecipeFunction, Sha1Digest, compile_function,
-        compile_recipe_function,
+        compile_recipe_function, digest_seed,
     },
 };
 
@@ -174,6 +174,7 @@ pub struct GraphicsIcbRecipe {
     pub ps_func: Option<RecipeFunction>,
     pub dual_source_blending: bool,
     pub capture_line: String,
+    pub shard_seed: u64,
     pub icb_pso: OnceLock<Option<Obj>>,
     pub superset_variants: Mutex<Vec<(SupersetPipelineKey, Option<Obj>)>>,
 }
@@ -211,7 +212,12 @@ impl GraphicsIcbRecipe {
         info.vertex_function = vs_obj.handle();
         info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
         let mut err_handle = 0u64;
-        let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
+        let pso_handle = dev.create_render_pso(
+            metal.handle(),
+            &info,
+            self.shard_seed ^ u64::from(key.disabled_color_mask),
+            &mut err_handle,
+        );
         drop(ps_obj);
         drop(vs_obj);
         // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
@@ -462,7 +468,8 @@ impl Graphics {
             info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
             info.support_indirect_command_buffers = 1;
             let mut err_handle = 0u64;
-            let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
+            let pso_handle =
+                dev.create_render_pso(metal.handle(), &info, recipe.shard_seed, &mut err_handle);
             drop(ps_obj);
             drop(vs_obj);
             // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
@@ -1391,7 +1398,12 @@ unsafe fn compile_geometry_variant(
             strip,
         ));
     let mut err_handle = 0u64;
-    let pso_handle = dev.create_mesh_pso(metal.handle(), &info, &mut err_handle);
+    let pso_handle = dev.create_mesh_pso(
+        metal.handle(),
+        &info,
+        digest_seed(state.vertex_shader.digest()),
+        &mut err_handle,
+    );
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
     // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
@@ -1507,7 +1519,12 @@ unsafe fn compile_tessellation_variant(
     let mut err_handle = 0u64;
     let pso_handle = {
         let _guard = lock(&TS_GLOBAL_MUTEX);
-        dev.create_mesh_pso(metal.handle(), &info, &mut err_handle)
+        dev.create_mesh_pso(
+            metal.handle(),
+            &info,
+            digest_seed(state.vertex_shader.digest()),
+            &mut err_handle,
+        )
     };
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
@@ -2279,8 +2296,9 @@ unsafe fn build_vertex_pso(
     info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
     info.immutable_vertex_buffers = IMMUTABLE_VERTEX_BUFFERS;
     info.immutable_fragment_buffers = IMMUTABLE_ROOT_BUFFERS;
+    let shard_seed = digest_seed(&vertex_digest) ^ digest_seed(&pixel_digest).rotate_left(13);
     let mut err_handle = 0u64;
-    let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
+    let pso_handle = dev.create_render_pso(metal.handle(), &info, shard_seed, &mut err_handle);
     drop(ps_obj);
     drop(vs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
@@ -2303,6 +2321,7 @@ unsafe fn build_vertex_pso(
         ps_func,
         dual_source_blending: dual_source,
         capture_line,
+        shard_seed,
         icb_pso: OnceLock::new(),
         superset_variants: Mutex::new(Vec::new()),
     });

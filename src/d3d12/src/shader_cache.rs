@@ -10,7 +10,7 @@ use core::{
 };
 use std::{
     ffi::CString,
-    sync::{Arc, LazyLock, Mutex, Once, PoisonError},
+    sync::{Arc, LazyLock, Mutex, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
 };
 
 use airconv_ir::container::Container;
@@ -752,112 +752,106 @@ fn host_fs_path(path: &str) -> String {
     path.to_owned()
 }
 
-/// Persistent `MTLBinaryArchive` cache storing compiled AGX machine-code PSOs across runs.
-pub struct BinaryArchiveCache {
-    archive: Obj,
-    path: String,
-    dirty_entries: AtomicU32,
-    flush_lock: Mutex<(u64, std::time::Instant)>,
+/// Number of independent `MTLBinaryArchive` shards used to avoid Apple's LMDB ~221 MiB cap.
+pub const ARCHIVE_SHARDS: usize = 16;
+
+/// Extracts a deterministic 64-bit seed from the first 8 bytes of a 20-byte SHA-1 digest.
+#[must_use]
+pub const fn digest_seed(d: &[u8; 20]) -> u64 {
+    u64::from_le_bytes([d[0], d[1], d[2], d[3], d[4], d[5], d[6], d[7]])
 }
 
-impl BinaryArchiveCache {
-    /// Opens an existing persistent `MTLBinaryArchive` or creates an empty one.
-    #[must_use]
-    pub fn open(mtl_device_handle: u64, metal_version: u32) -> Option<Arc<Self>> {
-        let (mut major, mut minor, mut patch) = (0_u64, 0_u64, 0_u64);
-        // SAFETY: all three pointers reference valid stack locals.
-        unsafe { WMTGetOSVersion(&raw mut major, &raw mut minor, &raw mut patch) };
-        let archive_path = dxmt_core::shader_cache::binary_archive_path(
-            metal_version,
-            cache_version(),
-            (major, minor, patch),
-        )?;
-        Self::open_at_path(mtl_device_handle, archive_path)
-    }
+fn shard_path(base_path: &str, shard: usize) -> String {
+    let stem = base_path.strip_suffix(".bin").unwrap_or(base_path);
+    format!("{stem}_s{shard:02}.bin")
+}
 
-    pub fn open_at_path(mtl_device_handle: u64, path: String) -> Option<Arc<Self>> {
-        let c_path = CString::new(path.as_str()).ok()?;
-        let fs_path = host_fs_path(&path);
-        let archive = if std::path::Path::new(&fs_path).exists() {
-            let mut err_handle = 0_u64;
-            // SAFETY: `mtl_device_handle` is a live `MTLDevice`; `c_path` and `err_handle` are valid.
-            let raw = unsafe {
-                MTLDevice_newBinaryArchive(mtl_device_handle, c_path.as_ptr(), &raw mut err_handle)
-            };
-            // SAFETY: adopts +1 reference returned via `err_handle`, if any.
-            let err_obj = unsafe { Obj::adopt(err_handle) };
-            // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
-            if let Some(loaded) = unsafe { Obj::adopt(raw) } {
-                loaded
-            } else {
-                let msg = err_obj
-                    .as_ref()
-                    .map_or_else(String::new, library::description);
-                crate::warn!("Failed to open MTLBinaryArchive at {path}: {msg}");
-                let _ = std::fs::remove_file(&fs_path);
-                let mut empty_err = 0_u64;
-                // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
-                let raw_empty = unsafe {
-                    MTLDevice_newBinaryArchive(mtl_device_handle, ptr::null(), &raw mut empty_err)
-                };
-                // SAFETY: adopts +1 reference returned via `empty_err`, if any.
-                let _ = unsafe { Obj::adopt(empty_err) };
-                // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
-                unsafe { Obj::adopt(raw_empty) }?
-            }
-        } else {
-            let mut empty_err = 0_u64;
-            // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
-            let raw_empty = unsafe {
-                MTLDevice_newBinaryArchive(mtl_device_handle, ptr::null(), &raw mut empty_err)
-            };
-            // SAFETY: adopts +1 reference returned via `empty_err`, if any.
-            let _ = unsafe { Obj::adopt(empty_err) };
-            // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
-            unsafe { Obj::adopt(raw_empty) }?
+fn open_or_create_archive(mtl_device_handle: u64, path: &str) -> Option<Obj> {
+    let c_path = CString::new(path).ok()?;
+    let fs_path = host_fs_path(path);
+    if std::path::Path::new(&fs_path).exists() {
+        let mut err_handle = 0_u64;
+        // SAFETY: `mtl_device_handle` is a live `MTLDevice`; `c_path` and `err_handle` are valid.
+        let raw = unsafe {
+            MTLDevice_newBinaryArchive(mtl_device_handle, c_path.as_ptr(), &raw mut err_handle)
         };
-        Some(Arc::new(Self {
-            archive,
-            path,
-            dirty_entries: AtomicU32::new(0),
-            flush_lock: Mutex::new((0, std::time::Instant::now())),
-        }))
+        // SAFETY: adopts +1 reference returned via `err_handle`, if any.
+        let err_obj = unsafe { Obj::adopt(err_handle) };
+        // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+        if let Some(loaded) = unsafe { Obj::adopt(raw) } {
+            return Some(loaded);
+        }
+        let msg = err_obj
+            .as_ref()
+            .map_or_else(String::new, library::description);
+        crate::warn!("Failed to open MTLBinaryArchive at {path}: {msg}");
+        let _ = std::fs::remove_file(&fs_path);
     }
+    let mut empty_err = 0_u64;
+    // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
+    let raw_empty =
+        unsafe { MTLDevice_newBinaryArchive(mtl_device_handle, ptr::null(), &raw mut empty_err) };
+    // SAFETY: adopts +1 reference returned via `empty_err`, if any.
+    let _ = unsafe { Obj::adopt(empty_err) };
+    // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+    unsafe { Obj::adopt(raw_empty) }
+}
 
+/// One `RwLock`-protected shard of [`BinaryArchiveCache`].
+pub struct ArchiveShard {
+    archive: Obj,
+    path: String,
+    rw: RwLock<()>,
+    dirty_entries: AtomicU32,
+    flush_meta: Mutex<(u64, std::time::Instant)>,
+}
+
+impl ArchiveShard {
     /// Raw handle of the underlying `MTLBinaryArchive`.
     #[must_use]
     pub const fn archive_handle(&self) -> u64 {
         self.archive.handle()
     }
 
-    /// Records a newly inserted pipeline and triggers a rate-limited non-blocking flush.
-    pub fn note_added(&self) {
-        let prev = self.dirty_entries.fetch_add(1, Ordering::Relaxed);
-        if prev.wrapping_add(1) >= 256 {
-            self.flush_if_dirty(false);
-        }
+    /// Acquires the shard's read lock for concurrent Step 1 archive probes.
+    pub fn read_lock(&self) -> RwLockReadGuard<'_, ()> {
+        self.rw.read().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Serializes pending additions atomically to disk when `dirty_entries > 0`.
+    /// Acquires the shard's exclusive write lock for Step 2 mutation or serialization.
+    pub fn write_lock(&self) -> RwLockWriteGuard<'_, ()> {
+        self.rw.write().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// Increments `dirty_entries` and returns `true` when the async flush threshold is reached.
+    #[must_use]
+    pub fn note_added_unlocked(&self) -> bool {
+        let prev = self.dirty_entries.fetch_add(1, Ordering::Relaxed);
+        prev.wrapping_add(1) >= 256
+    }
+
+    /// Serializes pending additions atomically to disk under `flush_meta` + exclusive `write_lock`.
     pub fn flush_if_dirty(&self, blocking: bool) {
-        let mut guard = if blocking {
-            self.flush_lock
+        let mut meta = if blocking {
+            self.flush_meta
                 .lock()
                 .unwrap_or_else(PoisonError::into_inner)
-        } else if let Ok(g) = self.flush_lock.try_lock() {
+        } else if let Ok(g) = self.flush_meta.try_lock() {
             g
         } else {
             return;
         };
-        if !blocking && guard.1.elapsed() < std::time::Duration::from_secs(30) {
+        if !blocking && meta.1.elapsed() < std::time::Duration::from_secs(90) {
             return;
         }
+        let w = self.write_lock();
         let dirty = self.dirty_entries.swap(0, Ordering::AcqRel);
         if dirty == 0 {
+            drop(w);
             return;
         }
-        let seq = guard.0;
-        guard.0 = seq.wrapping_add(1);
+        let seq = meta.0;
+        meta.0 = seq.wrapping_add(1);
         let tmp_path = format!("{}.tmp.{}.{}", self.path, std::process::id(), seq);
         if let Ok(c_tmp) = CString::new(tmp_path.as_str()) {
             let mut err_handle = 0_u64;
@@ -885,11 +879,70 @@ impl BinaryArchiveCache {
                 let _ = std::fs::remove_file(&tmp_fs);
                 self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
             }
-            guard.1 = std::time::Instant::now();
+            drop(w);
+            meta.1 = std::time::Instant::now();
         } else {
             self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
+            drop(w);
         }
-        drop(guard);
+        drop(meta);
+    }
+}
+
+/// Sharded persistent `MTLBinaryArchive` cache storing compiled AGX machine-code PSOs across runs.
+pub struct BinaryArchiveCache {
+    shards: Box<[ArchiveShard; ARCHIVE_SHARDS]>,
+}
+
+impl BinaryArchiveCache {
+    /// Opens an existing 16-shard persistent `MTLBinaryArchive` cache or creates empty shards.
+    #[must_use]
+    pub fn open(mtl_device_handle: u64, metal_version: u32) -> Option<Arc<Self>> {
+        let (mut major, mut minor, mut patch) = (0_u64, 0_u64, 0_u64);
+        // SAFETY: all three pointers reference valid stack locals.
+        unsafe { WMTGetOSVersion(&raw mut major, &raw mut minor, &raw mut patch) };
+        let base_path = dxmt_core::shader_cache::binary_archive_path(
+            metal_version,
+            cache_version(),
+            (major, minor, patch),
+        )?;
+        Self::open_at_path(mtl_device_handle, &base_path)
+    }
+
+    /// Opens or creates all 16 shards rooted at `base_path` (explicit path entry for tests).
+    #[must_use]
+    pub fn open_at_path(mtl_device_handle: u64, base_path: &str) -> Option<Arc<Self>> {
+        let mut shards = Vec::with_capacity(ARCHIVE_SHARDS);
+        let now = std::time::Instant::now();
+        for s in 0..ARCHIVE_SHARDS {
+            let path = shard_path(base_path, s);
+            let archive = open_or_create_archive(mtl_device_handle, &path)?;
+            shards.push(ArchiveShard {
+                archive,
+                path,
+                rw: RwLock::new(()),
+                dirty_entries: AtomicU32::new(0),
+                flush_meta: Mutex::new((0, now)),
+            });
+        }
+        let shards: Box<[ArchiveShard; ARCHIVE_SHARDS]> =
+            shards.into_boxed_slice().try_into().ok()?;
+        Some(Arc::new(Self { shards }))
+    }
+
+    /// Returns the deterministic shard for `seed`.
+    #[must_use]
+    pub fn shard(&self, seed: u64) -> &ArchiveShard {
+        let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        let idx = usize::try_from(mixed % (ARCHIVE_SHARDS as u64)).unwrap_or(0);
+        &self.shards[idx]
+    }
+
+    /// Flushes all 16 shards with dirty entries to disk.
+    pub fn flush_all(&self, blocking: bool) {
+        for shard in &*self.shards {
+            shard.flush_if_dirty(blocking);
+        }
     }
 }
 

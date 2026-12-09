@@ -56,7 +56,7 @@ const D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE: u32 = 1;
 impl Drop for Device {
     fn drop(&mut self) {
         if let Some(ba) = self.binary_archive.take() {
-            ba.flush_if_dirty(true);
+            ba.flush_all(true);
         }
         // Release every Metal object held by a cache while the MTLDevice that owns it is alive.
         self.shader_functions.clear();

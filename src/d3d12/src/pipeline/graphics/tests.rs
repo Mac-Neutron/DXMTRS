@@ -294,6 +294,7 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
             ps_func: None,
             dual_source_blending: false,
             capture_line: String::new(),
+            shard_seed: 0,
             icb_pso: OnceLock::new(),
             superset_variants: Mutex::new(Vec::new()),
         })),
@@ -723,13 +724,18 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     let dir = std::env::temp_dir().join(format!("dxmt-ba-test-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("create test temp dir");
-    let archive_path = dir.join("pipelines_test.bin");
-    let archive_str = archive_path.to_str().expect("utf8 path").to_owned();
+    let archive_base = dir.join("pipelines_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
 
-    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD001, archive_str)
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD001, &archive_str)
         .expect("BinaryArchiveCache opens cleanly");
     let mut dev = Device::new_dummy();
     dev.binary_archive = Some(Arc::clone(&ba));
+
+    let seed = crate::shader_cache::digest_seed(&[0x42; 20]);
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
+    let shard_path = dir.join(format!("pipelines_test_s{shard_idx:02}.bin"));
 
     // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
     let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
@@ -745,7 +751,7 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     // 1. Archive probe hit: Step 1 returns PSO directly; no serialize, no dirty entries.
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);
     let mut err = 123_u64;
-    let pso_hit = dev.create_render_pso(0xD001, &info, &mut err);
+    let pso_hit = dev.create_render_pso(0xD001, &info, seed, &mut err);
     assert_eq!(pso_hit, 0xA100);
     assert_eq!(err, 0);
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
@@ -753,52 +759,52 @@ fn binary_archive_two_step_hit_and_miss_flush() {
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
         0
     );
-    ba.flush_if_dirty(true);
+    ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
         0
     );
-    assert!(!archive_path.exists());
+    assert!(!shard_path.exists());
 
     // 2. Depth-only (`fragment_function == 0`) bypasses archive lookup and serialization.
     let mut depth_only = info;
     depth_only.fragment_function = 0;
     let mut err = 0_u64;
-    let pso_depth = dev.create_render_pso(0xD001, &depth_only, &mut err);
+    let pso_depth = dev.create_render_pso(0xD001, &depth_only, seed, &mut err);
     assert_eq!(pso_depth, 0xA100);
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
         0
     );
-    ba.flush_if_dirty(true);
+    ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
         0
     );
 
-    // 3. Archive probe miss: Step 2 compiles with `binary_archive_for_serialization`,
-    //    marks dirty, and `flush_if_dirty(true)` atomically serializes onto disk.
+    // 3. Archive probe miss: Step 1 + Step 2 re-probe fail, compile serializes into shard,
+    //    marks dirty, and `flush_all(true)` atomically writes the `_sXX.bin` shard file.
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
     let mut err = 0_u64;
-    let pso_miss = dev.create_render_pso(0xD001, &info, &mut err);
+    let pso_miss = dev.create_render_pso(0xD001, &info, seed, &mut err);
     assert_eq!(pso_miss, 0xA100);
-    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 3);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
         1
     );
     assert_eq!(
         crate::tests::LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
-        ba.archive_handle()
+        ba.shard(seed).archive_handle()
     );
-    ba.flush_if_dirty(true);
+    ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
         1
     );
-    assert!(archive_path.exists());
-    assert_eq!(std::fs::read(&archive_path).unwrap(), b"ARCHIVE");
+    assert!(shard_path.exists());
+    assert_eq!(std::fs::read(&shard_path).unwrap(), b"ARCHIVE");
 
     // Clean up test temp folder.
     let _ = std::fs::remove_dir_all(&dir);

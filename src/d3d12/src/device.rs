@@ -93,38 +93,65 @@ impl ComRefCounted for Device {
 }
 
 macro_rules! two_step_pso {
-    ($ba_opt:expr, $info:expr, $err_out:expr, |$arg:ident, $err:ident| $call:expr) => {{
+    ($ba_opt:expr, $shard_seed:expr, $info:expr, $err_out:expr, |$arg:ident, $err:ident| $call:expr) => {{
         if let Some(ba) = $ba_opt {
-            let arch_h = ba.archive_handle();
+            let shard = ba.shard($shard_seed);
+            let arch_h = shard.archive_handle();
             let mut probe_info = *$info;
             probe_info.binary_archives_for_lookup = MemPtr::from_ptr(&raw const arch_h);
             probe_info.num_binary_archives_for_lookup = 1;
             probe_info.fail_on_binary_archive_miss = 1;
             probe_info.binary_archive_for_serialization = 0;
+
+            let r_guard = shard.read_lock();
             let mut probe_err = 0_u64;
             let probe_pso = {
                 let $arg = &raw const probe_info;
                 let $err = &raw mut probe_err;
                 $call
             };
+            drop(r_guard);
             // SAFETY: adopts +1 reference returned via `probe_err`, if any.
             let _ = unsafe { Obj::adopt(probe_err) };
             if probe_pso != 0 {
                 *$err_out = 0;
                 return probe_pso;
             }
-            let mut compile_info = *$info;
-            compile_info.binary_archives_for_lookup = MemPtr::NULL;
-            compile_info.num_binary_archives_for_lookup = 0;
-            compile_info.fail_on_binary_archive_miss = 0;
-            compile_info.binary_archive_for_serialization = arch_h;
+
+            let mut want_flush = false;
             let pso = {
-                let $arg = &raw const compile_info;
-                let $err = &raw mut *$err_out;
-                $call
+                let w_guard = shard.write_lock();
+                let mut reprobe_err = 0_u64;
+                let reprobe_pso = {
+                    let $arg = &raw const probe_info;
+                    let $err = &raw mut reprobe_err;
+                    $call
+                };
+                // SAFETY: adopts +1 reference returned via `reprobe_err`, if any.
+                let _ = unsafe { Obj::adopt(reprobe_err) };
+                if reprobe_pso != 0 {
+                    drop(w_guard);
+                    *$err_out = 0;
+                    return reprobe_pso;
+                }
+                let mut compile_info = *$info;
+                compile_info.binary_archives_for_lookup = MemPtr::NULL;
+                compile_info.num_binary_archives_for_lookup = 0;
+                compile_info.fail_on_binary_archive_miss = 0;
+                compile_info.binary_archive_for_serialization = arch_h;
+                let pso = {
+                    let $arg = &raw const compile_info;
+                    let $err = &raw mut *$err_out;
+                    $call
+                };
+                if pso != 0 {
+                    want_flush = shard.note_added_unlocked();
+                }
+                drop(w_guard);
+                pso
             };
-            if pso != 0 {
-                ba.note_added();
+            if want_flush {
+                shard.flush_if_dirty(false);
             }
             pso
         } else {
@@ -256,6 +283,7 @@ impl Device {
         &self,
         metal_handle: u64,
         info: &WMTRenderPipelineInfo,
+        shard_seed: u64,
         err_out: &mut u64,
     ) -> u64 {
         let ba = if info.vertex_function != 0
@@ -268,7 +296,7 @@ impl Device {
         } else {
             None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
         };
-        two_step_pso!(ba, info, err_out, |arg, err| {
+        two_step_pso!(ba, shard_seed, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newRenderPipelineState(metal_handle, arg, err) }
         })
@@ -279,6 +307,7 @@ impl Device {
         &self,
         metal_handle: u64,
         info: &WMTMeshRenderPipelineInfo,
+        shard_seed: u64,
         err_out: &mut u64,
     ) -> u64 {
         let ba = if info.mesh_function != 0
@@ -291,7 +320,7 @@ impl Device {
         } else {
             None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
         };
-        two_step_pso!(ba, info, err_out, |arg, err| {
+        two_step_pso!(ba, shard_seed, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newMeshRenderPipelineState(metal_handle, arg, err) }
         })
@@ -303,6 +332,7 @@ impl Device {
         metal_handle: u64,
         info: &WMTComputePipelineInfo,
         threadgroup_size: WMTSize,
+        shard_seed: u64,
         err_out: &mut u64,
     ) -> u64 {
         let ba = if info.compute_function != 0 && info.support_indirect_command_buffers == 0 {
@@ -310,7 +340,7 @@ impl Device {
         } else {
             None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
         };
-        two_step_pso!(ba, info, err_out, |arg, err| {
+        two_step_pso!(ba, shard_seed, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe {
                 crate::pipeline::compute::create_compute_pipeline_state_with_hint(
