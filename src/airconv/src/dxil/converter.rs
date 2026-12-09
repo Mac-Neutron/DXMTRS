@@ -8,6 +8,8 @@
 //! (`ConvertDXILGeometryPipeline`) gives the DXBC geometry pipeline's two functions a DXIL body.
 //! [`strip_fast_math`] applies DXIL's float policy after the Metal helpers are linked.
 
+use std::collections::BTreeMap;
+
 use airconv_ir::binding::{FunctionInput, FunctionOutput};
 use rustc_hash::{FxHashMap, FxHashSet};
 
@@ -92,7 +94,6 @@ pub fn convert<'cx>(
     let (m, dxil_main) = load(shader, cx)?;
 
     let tcx = cx.tcx();
-    let mut desc = shader.io.func_signature.clone();
     let (metal_version, shader_flags) = args
         .common
         .map_or((SM50_SHADER_METAL_310, 0), |c| (c.metal_version, c.flags));
@@ -116,7 +117,43 @@ pub fn convert<'cx>(
         mask
     });
 
-    let replay = shader.io.record(
+    let pixel_pruned_io = if pixel && dead_ps_targets != 0 && crate::module::wave3_opt_enabled() {
+        if let (Some(full_used), Some(target_live)) = (
+            super::initialize::used_pixel_input_components(entry, &m),
+            live_pixel_input_components_for_fn(entry, dxil_main, dead_ps_targets),
+        ) {
+            let mut filtered_used = BTreeMap::new();
+            for ((id, r), &full_mask) in &full_used {
+                if target_live.get(&(*id, *r)).copied().unwrap_or(0) != 0 {
+                    filtered_used.insert((*id, *r), full_mask);
+                }
+            }
+            let ops = super::metadata::called_ops(&m);
+            let pull_mode = super::initialize::pull_mode_elements(&m)?;
+            let mut local_io = super::signature::Io::default();
+            local_io.add_signature_handlers_with_used_components(
+                entry,
+                &ops,
+                &pull_mode,
+                Some(&filtered_used),
+                false,
+                shader.gs_locks != 0,
+            )?;
+            let (lane_idx, lane_cnt) = local_io.add_wave_inputs(&ops, shader.program_type);
+            Some((local_io, lane_idx, lane_cnt))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let (active_io, lane_index_arg, lane_count_arg) = pixel_pruned_io.as_ref().map_or(
+        (&shader.io, shader.lane_index_arg, shader.lane_count_arg),
+        |(local_io, lane_idx, lane_cnt)| (local_io, *lane_idx, *lane_cnt),
+    );
+    let mut desc = active_io.func_signature.clone();
+
+    let replay = active_io.record(
         &mut desc,
         &Options {
             ia_layout,
@@ -173,7 +210,7 @@ pub fn convert<'cx>(
     }
     if vertex || pixel {
         // The register files `loadInput`/`storeOutput` address (element row, column).
-        let (inputs, outputs) = (shader.io.max_input_register, shader.io.max_output_register);
+        let (inputs, outputs) = (active_io.max_input_register, active_io.max_output_register);
         setup_io_registers(&mut res, &types, &b, inputs.max(1), outputs.max(1));
         res.input_element_count = inputs;
         res.output_element_count = outputs;
@@ -192,13 +229,13 @@ pub fn convert<'cx>(
         geometry: None,
     };
     let body = lower_body(
-        shader,
+        (shader, None),
         &conv,
         &m,
         dxil_main,
         epilogue_bb,
-        None,
         (Some(live_vertex_outputs), dead_ps_targets),
+        (active_io, lane_index_arg, lane_count_arg),
     )?;
     b.br(body);
 
@@ -258,13 +295,13 @@ pub fn convert_geometry_pipeline<'cx>(
     let vertex_outputs = (!object).then_some(&vs.entry);
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_body(
-            stage,
+            (stage, vertex_outputs),
             conv,
             &m,
             dxil_main,
             epilogue,
-            vertex_outputs,
             (None, 0),
+            (&stage.io, stage.lane_index_arg, stage.lane_count_arg),
         )
     };
     if object {
@@ -345,7 +382,15 @@ pub fn convert_tessellation_hull<'cx>(
     }
 
     let vertex_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
-        lower_body(vs, conv, &m, vs_entry, epilogue, None, (None, 0))
+        lower_body(
+            (vs, None),
+            conv,
+            &m,
+            vs_entry,
+            epilogue,
+            (None, 0),
+            (&vs.io, vs.lane_index_arg, vs.lane_count_arg),
+        )
     };
     let hull_body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_hull_body(vs, hs, conv, &m, (hs_cp_entry, hs_pcf_entry), epilogue)
@@ -394,13 +439,13 @@ pub fn convert_tessellation_domain<'cx>(
     let (m, dxil_main) = load(ds, cx)?;
     let body = |conv: &Converter<'_, 'cx>, epilogue: Block<'cx>| {
         lower_body(
-            ds,
+            (ds, Some(&hs.entry)),
             conv,
             &m,
             dxil_main,
             epilogue,
-            Some(&hs.entry),
             (None, 0),
+            (&ds.io, ds.lane_index_arg, ds.lane_count_arg),
         )
     };
     ts::convert_domain(Stage::Dxil(ds), Stage::Dxil(hs), name, &m, args, body)?;
@@ -433,7 +478,15 @@ fn lower_hull_body<'cx>(
         .function
         .append_block(cx, c"hs_pcf_end")
         .ok_or_else(no_block)?;
-    let pcf_entry = lower_body(hs, conv, m, pcf_fn, pcf_end, Some(&vs.entry), (None, 0))?;
+    let pcf_entry = lower_body(
+        (hs, Some(&vs.entry)),
+        conv,
+        m,
+        pcf_fn,
+        pcf_end,
+        (None, 0),
+        (&hs.io, hs.lane_index_arg, hs.lane_count_arg),
+    )?;
 
     let cp_start = conv
         .function
@@ -444,7 +497,15 @@ fn lower_hull_body<'cx>(
         .append_block(cx, c"hs_cp_end")
         .ok_or_else(no_block)?;
     let cp_entry = if let Some(cp_fn) = cp_fn {
-        lower_body(hs, conv, m, cp_fn, cp_end, Some(&vs.entry), (None, 0))?
+        lower_body(
+            (hs, Some(&vs.entry)),
+            conv,
+            m,
+            cp_fn,
+            cp_end,
+            (None, 0),
+            (&hs.io, hs.lane_index_arg, hs.lane_count_arg),
+        )?
     } else {
         let cp_copy = conv
             .function
@@ -939,13 +1000,13 @@ fn compute_rpo_and_idom(
 /// kept (the caller branches to the body from where its prologue ended; the prologue may have
 /// added blocks, e.g. vertex pulls).
 fn lower_body<'cx>(
-    dxil: &DxilShader,
+    (dxil, vertex_outputs): (&DxilShader, Option<&EntryInfo>),
     conv: &Converter<'_, 'cx>,
     m: &Module<'cx>,
     dxil_main: sys::ValueRef,
     epilogue: Block<'cx>,
-    vertex_outputs: Option<&EntryInfo>,
     output_mask: (Option<[u32; 4]>, u8),
+    io: (&super::signature::Io, u32, u32),
 ) -> Result<Block<'cx>, Error> {
     let (standalone_live_outputs, dead_ps_targets) = output_mask;
     let standalone_vertex = standalone_live_outputs.is_some();
@@ -1048,6 +1109,9 @@ fn lower_body<'cx>(
     let lowering = Lowering {
         conv,
         dxil,
+        io: io.0,
+        lane_index_arg: io.1,
+        lane_count_arg: io.2,
         entry: &dxil.entry,
         vertex_outputs,
         uav_fences,
@@ -1820,18 +1884,17 @@ fn compute_control_dependence(
     (succs, cd_parents)
 }
 
-/// Backward dependency slice of `SV_Position` `dx.op.storeOutput` calls in `blocks`.
+/// Generic backward dependency slice over `blocks` seeded by `seed_inst`.
 ///
-/// Includes value operands, `phi` incoming values and control-dependent branch terminators, and
-/// `store`s feeding local `alloca`s.
-#[must_use]
-fn position_fast_math_slice(
+/// Traces value operands, `phi` incoming values and control-dependent branch terminators, and
+/// `store`s feeding local `alloca`s. Returns `None` if `seed_inst` aborts conservatively.
+fn backward_slice(
     blocks: &[sys::BasicBlockRef],
-    pos_output_ids: &FxHashSet<u32>,
-) -> FxHashSet<sys::ValueRef> {
+    mut seed_inst: impl FnMut(sys::ValueRef) -> Option<bool>,
+) -> Option<FxHashSet<sys::ValueRef>> {
     let mut slice = FxHashSet::default();
-    if blocks.is_empty() || pos_output_ids.is_empty() {
-        return slice;
+    if blocks.is_empty() {
+        return Some(slice);
     }
 
     let n = blocks.len();
@@ -1888,8 +1951,12 @@ fn position_fast_math_slice(
         }
     };
 
+    let mut aborted = false;
     for (bb_i, &bb) in blocks.iter().enumerate() {
         for_each_instruction(bb, |inst| {
+            if aborted {
+                return;
+            }
             // SAFETY: `inst` is a live instruction of `bb`.
             if !unsafe { sys::is_a_store_inst(inst) }.is_null() {
                 // SAFETY: StoreInst operand 1 is the destination pointer.
@@ -1900,14 +1967,18 @@ fn position_fast_math_slice(
                     alloca_stores.entry(base).or_default().push(inst);
                 }
             }
-            if is_call(inst) && op_code(inst) == op::STORE_OUTPUT {
-                let sig_id = const_u32(raw_arg(inst, 1), u32::MAX);
-                if pos_output_ids.contains(&sig_id) {
+            match seed_inst(inst) {
+                Some(true) => {
                     push_inst(inst, &mut slice, &mut worklist);
                     push_block_cd(bb_i, &mut seeded_blocks, &mut slice, &mut worklist);
                 }
+                Some(false) => {}
+                None => aborted = true,
             }
         });
+        if aborted {
+            return None;
+        }
     }
 
     while let Some(inst) = worklist.pop() {
@@ -1955,7 +2026,152 @@ fn position_fast_math_slice(
         }
     }
 
-    slice
+    Some(slice)
+}
+
+/// Backward dependency slice of `SV_Position` `dx.op.storeOutput` calls in `blocks`.
+///
+/// Includes value operands, `phi` incoming values and control-dependent branch terminators, and
+/// `store`s feeding local `alloca`s.
+#[must_use]
+fn position_fast_math_slice(
+    blocks: &[sys::BasicBlockRef],
+    pos_output_ids: &FxHashSet<u32>,
+) -> FxHashSet<sys::ValueRef> {
+    if blocks.is_empty() || pos_output_ids.is_empty() {
+        return FxHashSet::default();
+    }
+    backward_slice(blocks, |inst| {
+        Some(
+            is_call(inst)
+                && op_code(inst) == op::STORE_OUTPUT
+                && pos_output_ids.contains(&const_u32(raw_arg(inst, 1), u32::MAX)),
+        )
+    })
+    .unwrap_or_default()
+}
+
+/// Live pixel input components `(id, row) -> component_mask` required by surviving effects.
+///
+/// Returns `None` if an unresolvable `dx.op` call forces conservative all-live retention.
+pub(super) fn live_pixel_input_components_for_targets(
+    entry: &EntryInfo,
+    m: &Module<'_>,
+    dead_ps_targets: u8,
+) -> Option<BTreeMap<(u32, u32), u8>> {
+    let entry_fn = llvm::name(&entry.name).ok().and_then(|name| {
+        // SAFETY: `m` is a live module; `name` is NUL-terminated.
+        let f = unsafe { sys::get_named_function(m.raw(), name.as_ptr()) };
+        (!f.is_null()).then_some(f)
+    })?;
+    live_pixel_input_components_for_fn(entry, entry_fn, dead_ps_targets)
+}
+
+/// Live pixel input components for `entry_fn`, ignoring stores to targets in `dead_ps_targets`.
+fn live_pixel_input_components_for_fn(
+    entry: &EntryInfo,
+    entry_fn: sys::ValueRef,
+    dead_ps_targets: u8,
+) -> Option<BTreeMap<(u32, u32), u8>> {
+    // SAFETY: `entry_fn` is a live function value in the module.
+    let first_bb = unsafe { sys::get_first_basic_block(entry_fn) };
+    if first_bb.is_null() {
+        return None;
+    }
+    let blocks: Vec<_> = walk_blocks(first_bb).collect();
+    let is_live_target = |t: u32| t >= 8 || (dead_ps_targets & (1u8 << t)) == 0;
+    let slice = backward_slice(&blocks, |inst| {
+        if is_call(inst) {
+            return match op_code(inst) {
+                op::STORE_OUTPUT => {
+                    let id = const_u32(raw_arg(inst, 1), u32::MAX);
+                    let e = entry.outputs.iter().find(|e| e.id == id)?;
+                    if e.kind != semantic_kind::TARGET {
+                        return Some(true);
+                    }
+                    let row = const_u32(raw_arg(inst, 2), u32::MAX);
+                    let target_for = |r: u32| {
+                        e.semantic_indices
+                            .get(r as usize)
+                            .copied()
+                            .unwrap_or_else(|| e.start_row.cast_unsigned().wrapping_add(r))
+                    };
+                    let live = if row < e.rows {
+                        is_live_target(target_for(row))
+                    } else {
+                        (0..e.rows).any(|r| is_live_target(target_for(r)))
+                    };
+                    Some(live)
+                }
+                op::DISCARD => Some(const_u32(raw_arg(inst, 1), u32::MAX) != 0),
+                op::TEXTURE_STORE
+                | op::BUFFER_STORE
+                | op::RAW_BUFFER_STORE
+                | op::BUFFER_UPDATE_COUNTER
+                | op::ATOMIC_BIN_OP
+                | op::ATOMIC_COMPARE_EXCHANGE
+                | op::BARRIER
+                | op::BARRIER_BY_MEMORY_TYPE
+                | op::BARRIER_BY_MEMORY_HANDLE
+                | op::BARRIER_BY_NODE_RECORD_HANDLE => Some(true),
+                _ => Some(false),
+            };
+        }
+        // SAFETY: `inst` is a live instruction of `entry_fn`.
+        if !unsafe { sys::is_a_store_inst(inst) }.is_null() {
+            // SAFETY: StoreInst operand 1 is the destination pointer.
+            let ptr = unsafe { sys::get_operand(inst, 1) };
+            return Some(addrspace_of(ptr) != 0);
+        }
+        // SAFETY: `inst` is a live instruction of `entry_fn`.
+        let is_rmw = !unsafe { sys::is_a_atomic_rmw_inst(inst) }.is_null();
+        // SAFETY: `inst` is a live instruction of `entry_fn`.
+        let is_cx = !unsafe { sys::is_a_atomic_cmp_xchg_inst(inst) }.is_null();
+        if is_rmw || is_cx {
+            // SAFETY: AtomicRMWInst and AtomicCmpXchgInst hold the pointer in operand 0.
+            let ptr = unsafe { sys::get_operand(inst, 0) };
+            return Some(addrspace_of(ptr) != 0);
+        }
+        Some(false)
+    })?;
+
+    let mut used: BTreeMap<(u32, u32), u8> = BTreeMap::new();
+    for &inst in &slice {
+        if !is_call(inst) {
+            continue;
+        }
+        if !matches!(
+            op_code(inst),
+            op::LOAD_INPUT | op::EVAL_SNAPPED | op::EVAL_SAMPLE_INDEX | op::EVAL_CENTROID | 137
+        ) {
+            continue;
+        }
+        let id = const_u32(raw_arg(inst, 1), u32::MAX);
+        if id == u32::MAX {
+            return None;
+        }
+        let e = entry.inputs.iter().find(|e| e.id == id)?;
+        let row_arg = const_u32(raw_arg(inst, 2), u32::MAX);
+        let col_arg = const_u32(raw_arg(inst, 3), u32::MAX);
+        let full_cols = if e.cols >= 4 {
+            0xf_u8
+        } else {
+            (1_u8 << e.cols).wrapping_sub(1)
+        };
+        let comp_bit = if col_arg < e.cols {
+            1_u8 << col_arg
+        } else {
+            full_cols
+        };
+        if row_arg < e.rows {
+            *used.entry((id, row_arg)).or_default() |= comp_bit;
+        } else {
+            for r in 0..e.rows {
+                *used.entry((id, r)).or_default() |= comp_bit;
+            }
+        }
+    }
+    Some(used)
 }
 
 /// The address space of the pointer value `v`.

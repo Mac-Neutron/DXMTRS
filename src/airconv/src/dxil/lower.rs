@@ -48,6 +48,19 @@ type TextureDescCache<'cx> = RefCell<FxHashMap<DescriptorKey, Option<TextureDesc
 type CbufferDescCache<'cx> = RefCell<FxHashMap<RangeKey, Option<ConstantBufferDescriptor<'cx>>>>;
 /// Per-basic-block sampler descriptor cache.
 type SamplerDescCache<'cx> = RefCell<FxHashMap<RangeKey, Option<SamplerDescriptor<'cx>>>>;
+/// Dominator-scoped `StructuredBuffer` element base pointer key.
+///
+/// Fields: `(block, cls, range, index, elem_idx, stride)`.
+type StructElemKey = (
+    sys::BasicBlockRef,
+    u32,
+    u32,
+    sys::ValueRef,
+    sys::ValueRef,
+    u32,
+);
+/// Cached pixel-shader wave-helper tuple `(participates, live_ballot, none)`.
+type WaveHelperTuple<'cx> = (Val<'cx>, Val<'cx>, Val<'cx>);
 
 /// Per-basic-block caches for DXIL resource lowering.
 #[derive(Default)]
@@ -64,6 +77,10 @@ pub struct LowerCaches<'cx> {
     pub in_bounds_cache: RefCell<FxHashMap<InBoundsKey, Val<'cx>>>,
     pub raw_base_ptrs:
         RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
+    pub struct_elem_ptrs: RefCell<FxHashMap<StructElemKey, Val<'cx>>>,
+    pub wave_helper: RefCell<FxHashMap<sys::BasicBlockRef, WaveHelperTuple<'cx>>>,
+    pub wave_lanes: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
+    pub wave_first_lane: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
 }
 
 impl LowerCaches<'_> {
@@ -95,6 +112,9 @@ impl LowerCaches<'_> {
 pub struct Lowering<'a, 'cx> {
     pub conv: &'a Converter<'a, 'cx>,
     pub dxil: &'a DxilShader,
+    pub io: &'a super::signature::Io,
+    pub lane_index_arg: u32,
+    pub lane_count_arg: u32,
     pub entry: &'a EntryInfo,
     pub vertex_outputs: Option<&'a EntryInfo>,
     pub uav_fences: Option<FxHashSet<sys::ValueRef>>,
@@ -439,12 +459,23 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
     /// P15's error for a name holding a NUL (none here).
     pub fn simd(&self, name: &[u8], ret: Ty, args: &[Val<'cx>]) -> Result<Val<'cx>, Error> {
         let cx = self.cx();
-        let attrs: &[(sys::AttributeIndex, &[u8])] = &[
-            (FN, b"convergent"),
-            (FN, b"mustprogress"),
-            (FN, b"nounwind"),
-            (FN, b"willreturn"),
-        ];
+        let attrs: &[(sys::AttributeIndex, &[u8])] = if crate::module::wave3_opt_enabled() {
+            &[
+                (FN, b"convergent"),
+                (FN, b"inaccessiblememonly"),
+                (FN, b"mustprogress"),
+                (FN, b"nofree"),
+                (FN, b"nounwind"),
+                (FN, b"willreturn"),
+            ]
+        } else {
+            &[
+                (FN, b"convergent"),
+                (FN, b"mustprogress"),
+                (FN, b"nounwind"),
+                (FN, b"willreturn"),
+            ]
+        };
         let params: Vec<Ty> = args.iter().map(|a| a.ty()).collect();
         let fn_ty = self.tcx().function(ret, &params, false);
         let callee = self
@@ -663,7 +694,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
     /// The value of an input in no register (`UnpackedInput`), `None` for any other.
     fn unpacked_input(&self, element_id: u32) -> Option<Val<'cx>> {
         let res = self.conv.res;
-        match *self.dxil.io.unpacked_inputs.get(&element_id)? {
+        match *self.io.unpacked_inputs.get(&element_id)? {
             UNPACKED_VERTEX_ID => res.vertex_id,
             UNPACKED_INSTANCE_ID => res.instance_id,
             arg => self.conv.function.param(self.tcx(), arg),
@@ -800,7 +831,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         self.conv
             .res
             .thread_index_in_simdgroup
-            .map_or_else(|| self.param(self.dxil.lane_index_arg), Ok)
+            .map_or_else(|| self.param(self.lane_index_arg), Ok)
     }
 
     /// Simdgroup lane count (`ThreadsPerSimdgroup`), using merged stage inputs when present.
@@ -808,7 +839,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         self.conv
             .res
             .threads_per_simdgroup
-            .map_or_else(|| self.param(self.dxil.lane_count_arg), Ok)
+            .map_or_else(|| self.param(self.lane_count_arg), Ok)
     }
 
     // Wave operations. A pixel shader whose entry lacks [WaveOpsIncludeHelperLanes] leaves its
@@ -827,6 +858,18 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
     fn wave_lanes(&self) -> Result<Option<Val<'cx>>, Error> {
         if !self.helpers_left_out() {
             return Ok(None);
+        }
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let bb = cur_bb.raw();
+            if let Some(&cached) = self.caches.wave_lanes.borrow().get(&bb) {
+                return Ok(Some(cached));
+            }
+            let (participates, live_ballot, none) = self.participates_and_lanes()?;
+            let lanes = self.wave_lanes_from(participates, live_ballot, none)?;
+            self.caches.wave_lanes.borrow_mut().insert(bb, lanes);
+            return Ok(Some(lanes));
         }
         let (participates, live_ballot, none) = self.participates_and_lanes()?;
         Ok(Some(self.wave_lanes_from(
@@ -863,6 +906,22 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             let yes = self.air().get_bool(true);
             let zero = self.cx().const_int(i64_ty, 0, false);
             return Ok((yes, zero, self.air().get_bool(false)));
+        }
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = b.insert_block()
+        {
+            let bb = cur_bb.raw();
+            if let Some(&cached) = self.caches.wave_helper.borrow().get(&bb) {
+                return Ok(cached);
+            }
+            let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
+            let live = b.not(helper);
+            let live_ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[live])?;
+            let none = b.icmp(sys::INT_EQ, b.trunc(live_ballot, tcx.int(32)), self.int(0));
+            let participates = b.or(live, none);
+            let res = (participates, live_ballot, none);
+            self.caches.wave_helper.borrow_mut().insert(bb, res);
+            return Ok(res);
         }
         let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
         let live = b.not(helper);
@@ -902,6 +961,18 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
 
     /// The lowest lane taking part (`first_lane`); lanes are 32 wide (`d3d12_device.cpp`).
     fn first_lane(&self, lanes: Val<'cx>) -> Result<Val<'cx>, Error> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let bb = cur_bb.raw();
+            if let Some(&cached) = self.caches.wave_first_lane.borrow().get(&bb) {
+                return Ok(cached);
+            }
+            let low = self.b().trunc(lanes, self.tcx().int(32));
+            let val = self.air().create_count_zero(low, true)?;
+            self.caches.wave_first_lane.borrow_mut().insert(bb, val);
+            return Ok(val);
+        }
         let low = self.b().trunc(lanes, self.tcx().int(32));
         self.air().create_count_zero(low, true)
     }
@@ -1355,12 +1426,9 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                 let v = arg(1)?;
                 let (first, participates) =
                     if self.helpers_left_out() && crate::module::wave3_opt_enabled() {
-                        let (participates, live_ballot, none) = self.participates_and_lanes()?;
-                        let lanes = self.wave_lanes_from(participates, live_ballot, none)?;
-                        (
-                            self.read_first_with_lanes(v, Some(lanes))?,
-                            Some(participates),
-                        )
+                        let (participates, _, _) = self.participates_and_lanes()?;
+                        let lanes = self.wave_lanes()?;
+                        (self.read_first_with_lanes(v, lanes)?, Some(participates))
                     } else {
                         (self.read_first(v)?, None)
                     };
@@ -1484,16 +1552,13 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             // (135/136, i1): lanes (below this one) where the value is true
             op::WAVE_ALL_BIT_COUNT | op::WAVE_PREFIX_BIT_COUNT => {
                 let v = self.masked(arg(1)?, air.get_bool(false))?;
-                let mut ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[v])?;
+                let ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[v])?;
+                let mut bits = b.trunc(ballot, i32_ty);
                 if opcode == op::WAVE_PREFIX_BIT_COUNT {
-                    let lane = b.zext(self.lane_index()?, i64_ty);
-                    let one = cx.const_int(i64_ty, 1, false);
-                    ballot = b.and(ballot, b.sub(b.shl(one, lane), one));
+                    let mask = b.sub(b.shl(self.int(1), self.lane_index()?), self.int(1));
+                    bits = b.and(bits, mask);
                 }
-                let lo = air.create_int_un_op(IntUnOp::Popcount, b.trunc(ballot, i32_ty))?;
-                let high = b.trunc(b.lshr(ballot, cx.const_int(i64_ty, 32, false)), i32_ty);
-                let hi = air.create_int_un_op(IntUnOp::Popcount, high)?;
-                Ok(Some(b.add(lo, hi)))
+                Ok(Some(air.create_int_un_op(IntUnOp::Popcount, bits)?))
             }
             // (165, T) -> %dx.types.fouri32 {lanes 0-31, 0, 0, 0}: the lanes whose value equals
             // this lane's. A loop over the distinct values: each pass reads the first remaining

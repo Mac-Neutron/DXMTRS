@@ -18,10 +18,10 @@ use winemetal_wire::{
 
 use super::{
     D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH, E_INVALIDARG, E_NOTIMPL, Graphics, GraphicsIcbRecipe,
-    PsoCommonTarget, compute_color_writes_mask, compute_live_vs_outputs, compute_max_tess_factor,
-    compute_patch_per_group, depth_stencil_access, embedded_root_signature,
-    geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode, initialize_pso_fields,
-    validate_shader_stages,
+    MtlShaderReflection, PsoCommonTarget, compute_color_writes_mask, compute_live_vs_outputs,
+    compute_max_tess_factor, compute_patch_per_group, depth_stencil_access,
+    embedded_root_signature, geometry_object_tgsize_is_multiple_of_sgwidth, has_bytecode,
+    initialize_pso_fields, prune_ps_inputs_by_row_deps, validate_shader_stages,
 };
 use crate::{
     abi::pipeline::{
@@ -808,4 +808,58 @@ fn binary_archive_two_step_hit_and_miss_flush() {
 
     // Clean up test temp folder.
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn build_vertex_pso_row_effect_deps_prunes_varyings_for_dead_targets() {
+    let vs_sig = build_v4_sig_blob(&[
+        (b"SV_Position", 0, 1, 0, 0b1111), // reg 0 -> bits 0..=3
+        (b"TEXCOORD", 0, 0, 1, 0b1111),    // reg 1 -> bits 4..=7
+        (b"NORMAL", 0, 0, 2, 0b1111),      // reg 2 -> bits 8..=11
+        (b"COLOR", 0, 0, 3, 0b1111),       // reg 3 -> bits 12..=15
+    ]);
+    let vs_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::OSGN, &vs_sig)])
+        .expect("vs dxil container");
+    let ps_sig = build_v4_sig_blob(&[
+        (b"TEXCOORD", 0, 0, 0, 0b1111), // row 0: target 0 + discard (bit 0 | bit 8)
+        (b"NORMAL", 0, 0, 1, 0b1111),   // row 1: target 1 only (bit 1)
+        (b"COLOR", 0, 0, 2, 0b1111),    // row 2: target 0 only (bit 0)
+    ]);
+    let ps_dxil = container::build(&[(fourcc::DXIL, b"dxil"), (fourcc::ISGN, &ps_sig)])
+        .expect("ps dxil container");
+
+    let packed_deps: u128 = (1_u128 << 127)
+        | u128::from((1_u16 << 0) | (1_u16 << 8))
+        | (u128::from(1_u16 << 1) << 9)
+        | (u128::from(1_u16 << 0) << 18);
+
+    // SAFETY: `MtlShaderReflection` is a POD struct of integer fields.
+    let mut refl: MtlShaderReflection = unsafe { core::mem::zeroed() };
+    refl.uav_slot_mask = u64::try_from(packed_deps & u128::from(u64::MAX)).unwrap();
+    refl.argument_table_qwords = u32::try_from((packed_deps >> 64) & u128::from(u32::MAX)).unwrap();
+    refl.constant_buffer_slot_mask =
+        u16::try_from((packed_deps >> 96) & u128::from(u16::MAX)).unwrap();
+    refl.sampler_slot_mask = u16::try_from((packed_deps >> 112) & u128::from(u16::MAX)).unwrap();
+
+    // 1. Partial MRT (`pixel_formats[1] == u32::MAX` -> dead_ps_targets = 0b10): NORMAL pruned.
+    let mut mask_mrt = 0b111_u32;
+    let mut scalars_mrt = [0x0fff_u32, 0, 0, 0];
+    prune_ps_inputs_by_row_deps(&refl, 0b10, &mut mask_mrt, &mut scalars_mrt);
+    assert_eq!(mask_mrt, 0b101);
+    assert_eq!(scalars_mrt, [0x0f0f, 0, 0, 0]);
+    assert_eq!(
+        compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, mask_mrt, scalars_mrt),
+        [0xf0ff, 0, 0, 0]
+    );
+
+    // 2. Alpha-masked (`dead_ps_targets == 0xFF`): only TEXCOORD0 (discard) stays live.
+    let mut mask_alpha = 0b111_u32;
+    let mut scalars_alpha = [0x0fff_u32, 0, 0, 0];
+    prune_ps_inputs_by_row_deps(&refl, u8::MAX, &mut mask_alpha, &mut scalars_alpha);
+    assert_eq!(mask_alpha, 0b001);
+    assert_eq!(scalars_alpha, [0x000f, 0, 0, 0]);
+    assert_eq!(
+        compute_live_vs_outputs(&vs_dxil, true, &ps_dxil, mask_alpha, scalars_alpha),
+        [0x00ff, 0, 0, 0]
+    );
 }

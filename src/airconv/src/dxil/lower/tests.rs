@@ -256,6 +256,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         };
         let bindings = NoBindings;
         let res = Resources::default();
@@ -274,6 +275,9 @@ fn i64_wave_ops_split_or_error_cleanly() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -495,6 +499,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -512,6 +517,9 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -721,6 +729,7 @@ fn eval_ops_reject_invalid_inputs() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let bindings = NoBindings;
     let conv = Converter {
@@ -738,6 +747,9 @@ fn eval_ops_reject_invalid_inputs() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -943,6 +955,7 @@ fn hull_and_domain_opcodes_lower() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let hull_conv = Converter {
         air: &air,
@@ -959,6 +972,9 @@ fn hull_and_domain_opcodes_lower() {
     let hull_lower = Lowering {
         conv: &hull_conv,
         dxil: &hull_shader,
+        io: &hull_shader.io,
+        lane_index_arg: hull_shader.lane_index_arg,
+        lane_count_arg: hull_shader.lane_count_arg,
         entry: &hull_shader.entry,
         vertex_outputs: Some(&vs_upstream),
         uav_fences: None,
@@ -1008,6 +1024,7 @@ fn hull_and_domain_opcodes_lower() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let domain_conv = Converter {
         air: &air,
@@ -1024,6 +1041,9 @@ fn hull_and_domain_opcodes_lower() {
     let domain_lower = Lowering {
         conv: &domain_conv,
         dxil: &domain_shader,
+        io: &domain_shader.io,
+        lane_index_arg: domain_shader.lane_index_arg,
+        lane_count_arg: domain_shader.lane_count_arg,
         entry: &domain_shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -1156,6 +1176,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     let load_clip0 = b.call(
@@ -1187,6 +1208,9 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
     let lower = Lowering {
         conv: &conv,
         dxil: &ds_shader,
+        io: &ds_shader.io,
+        lane_index_arg: ds_shader.lane_index_arg,
+        lane_count_arg: ds_shader.lane_count_arg,
         entry: &ds_shader.entry,
         vertex_outputs: Some(&upstream),
         uav_fences: None,
@@ -1282,6 +1306,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let res = Resources::default();
     let bindings = NoBindings;
@@ -1300,6 +1325,9 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -1408,6 +1436,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         };
         let res = Resources::default();
         let bindings = NoBindings;
@@ -1426,6 +1455,9 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -1608,6 +1640,7 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         };
         let res = Resources::default();
         let bindings = NoBindings;
@@ -1626,6 +1659,9 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -1764,6 +1800,7 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let res = Resources::default();
     let bindings = NoBindings;
@@ -1782,6 +1819,9 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -1807,4 +1847,166 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
         ),
         "{ir}"
     );
+}
+
+#[test]
+fn wave_read_lane_first_cse_and_post_discard_requery() {
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let int_ty = tcx.int(32);
+    let bool_ty = tcx.int(1);
+    let float_ty = tcx.float();
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(float_ty, &[float_ty, int_ty, int_ty, bool_ty], false),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0).with_fragment(true);
+    let valf = function.param(tcx, 0).unwrap();
+    let disc_flag = function.param(tcx, 3).unwrap();
+
+    let read_first_fn = declare(
+        &m,
+        b"dx.op.waveReadLaneFirst.f32",
+        float_ty,
+        &[int_ty, float_ty],
+    );
+    let discard_fn = declare(&m, b"dx.op.discard", tcx.void(), &[int_ty, bool_ty]);
+
+    let c0 = b.call(
+        read_first_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_READ_LANE_FIRST), false),
+            valf,
+        ],
+    );
+    let c1 = b.call(
+        read_first_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_READ_LANE_FIRST), false),
+            valf,
+        ],
+    );
+    let c2 = b.call(
+        read_first_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_READ_LANE_FIRST), false),
+            valf,
+        ],
+    );
+    let c3 = b.call(
+        read_first_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_READ_LANE_FIRST), false),
+            valf,
+        ],
+    );
+    let disc = b.call(
+        discard_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::DISCARD), false),
+            disc_flag,
+        ],
+    );
+    let c4 = b.call(
+        read_first_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::WAVE_READ_LANE_FIRST), false),
+            valf,
+        ],
+    );
+    let sum01 = b.fadd(c0, c1);
+    let sum23 = b.fadd(c2, c3);
+    let sum = b.fadd(b.fadd(sum01, sum23), c4);
+    b.ret(sum);
+
+    let entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        ..EntryInfo::default()
+    };
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: Io::default(),
+        bitcode: Vec::new(),
+        entry,
+        lane_index_arg: 1,
+        lane_count_arg: 2,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
+    };
+    let res = Resources::default();
+    let bindings = NoBindings;
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: shader_kind::PIXEL,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for c in [c0, c1, c2, c3, disc, c4] {
+        // SAFETY: `c` is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(c) });
+    }
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.matches("call i1 @air.simd_is_helper_thread()").count(),
+        2,
+        "expected 1 pre-discard and 1 post-discard simd_is_helper_thread:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("call i32 @air.ctz.i32(").count(),
+        2,
+        "expected 1 pre-discard and 1 post-discard ctz.i32:\n{ir}"
+    );
+    let (pre_ir, post_ir) = ir
+        .split_once("call void @air.discard_fragment()")
+        .expect(&ir);
+    assert_eq!(
+        pre_ir
+            .matches("call i1 @air.simd_is_helper_thread()")
+            .count(),
+        1,
+        "{ir}"
+    );
+    assert_eq!(pre_ir.matches("call i32 @air.ctz.i32(").count(), 1, "{ir}");
+    assert_eq!(
+        post_ir
+            .matches("call i1 @air.simd_is_helper_thread()")
+            .count(),
+        1,
+        "{ir}"
+    );
+    assert_eq!(post_ir.matches("call i32 @air.ctz.i32(").count(), 1, "{ir}");
 }

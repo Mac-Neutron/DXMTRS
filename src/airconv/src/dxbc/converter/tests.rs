@@ -432,8 +432,8 @@ fn vertex_pulling_caches_slot_entry_and_marks_invariant_load() {
         );
         assert_eq!(
             ir.matches("!invariant.load").count(),
-            2,
-            "expected !invariant.load on both base_addr and stride loads:\n{ir}"
+            4,
+            "expected !invariant.load on base_addr, stride, and two vertex element loads:\n{ir}"
         );
     }
 }

@@ -186,6 +186,7 @@ fn make_shader(entry: EntryInfo) -> DxilShader {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     }
 }
 
@@ -297,6 +298,9 @@ fn typed_buffer_store_emits_oob_guard() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -429,6 +433,9 @@ fn cbuffer_load_uses_byte_gep_and_aligned_load() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -611,6 +618,9 @@ fn lower_raw_buffer_case(
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -1098,6 +1108,7 @@ fn compile_rw_uav_cs(mode: &str) -> String {
         writes_uav: true,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     // RTS0 1.0: 1 descriptor table with 1 UAV range (u0..u{range_size - 1}).
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 1, range_size, 0, 0, 0];
@@ -1292,6 +1303,9 @@ fn lower_i16_uav_store(typed_buffer: bool, is_signed: bool) -> String {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -1770,6 +1784,7 @@ fn compile_static_sampler_ps(mip_lod_bias: f32) -> String {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with 2 SRVs (t0..t1) + 1 static sampler (s0).
@@ -2014,6 +2029,9 @@ fn cbuffer_load_legacy_uses_align16_and_invariant_only_on_constant_space() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -2290,6 +2308,9 @@ fn calculate_lod_and_compute_coarse_respect_dx_precise_and_safe_fmf() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -2475,6 +2496,9 @@ fn gep_byte_offsets_use_zext_not_sext() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -2609,6 +2633,9 @@ fn structured_buffer_same_element_shares_single_bounds_check() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -2634,6 +2661,330 @@ fn structured_buffer_same_element_shares_single_bounds_check() {
     assert!(
         !ir.contains("cluster.fast"),
         "same-element must stay branchless:\n{ir}"
+    );
+}
+
+#[test]
+fn known_max_u32_proves_no_wrap_for_raw_buffer_mul_add() {
+    assert!(module::wave3_opt_enabled());
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(int_ty, 1)],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let packed = function.param(tcx, 2).unwrap();
+    // Non-nuw mul: `(packed & 0x003f_ffff) * 704 = 0xafff_fd40` (+ 80) stays within `u32::MAX`.
+    let masked = b.and(packed, cx.const_int(int_ty, 0x003f_ffff, false));
+    let base = b.mul(masked, cx.const_int(int_ty, 704, false));
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+
+    let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+    let raw_fn = declare_dx_op(
+        &m,
+        b"dx.op.rawBufferLoad.i32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+    let addr_zero = base;
+    let addr_eighty = b.add(base, cx.const_int(int_ty, 80, false));
+    let c0 = b.call(
+        raw_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            addr_zero,
+            cx.undef(int_ty),
+            cx.const_int(byte_ty, 0xf, false),
+            cx.const_int(int_ty, 4, false),
+        ],
+    );
+    let c1 = b.call(
+        raw_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            addr_eighty,
+            cx.undef(int_ty),
+            cx.const_int(byte_ty, 0xf, false),
+            cx.const_int(int_ty, 4, false),
+        ],
+    );
+    let sum = b.add(b.extract_value(c0, 0), b.extract_value(c1, 0));
+    b.aligned_store(sum, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources.push(Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::RAW_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    });
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in [c0, c1] {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    assert_module_verified(&m);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(!ir.contains("raw.fast") && !ir.contains("raw.slow"), "{ir}");
+    assert_eq!(
+        ir.matches("zext i32").count(),
+        1,
+        "expected known_max_u32 to share one base_ptr_i8 zext across +0 and +80:\n{ir}"
+    );
+}
+
+#[test]
+fn structured_buffer_srv_elem_ptr_reused_across_dominating_branch() {
+    assert!(module::wave3_opt_enabled());
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, long_ty, int_ty, bool_ty, tcx.ptr(int_ty, 1)],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let then_bb = function.append_block(&cx, c"then_bb").unwrap();
+    let done_bb = function.append_block(&cx, c"done_bb").unwrap();
+
+    let elem_idx = function.param(tcx, 2).unwrap();
+    let branch_flag = function.param(tcx, 3).unwrap();
+    let out_ptr = function.param(tcx, 4).unwrap();
+
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+    let raw_fn = declare_dx_op(
+        &m,
+        b"dx.op.rawBufferLoad.i32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+    let c0 = b.call(
+        raw_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            elem_idx,
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(byte_ty, 0x3, false),
+            cx.const_int(int_ty, 8, false),
+        ],
+    );
+    let v0 = b.extract_value(c0, 0);
+    b.cond_br(branch_flag, then_bb, done_bb);
+
+    b.position_at_end(then_bb);
+    let c1 = b.call(
+        raw_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            elem_idx,
+            cx.const_int(int_ty, 8, false),
+            cx.const_int(byte_ty, 0x3, false),
+            cx.const_int(int_ty, 8, false),
+        ],
+    );
+    let v1 = b.extract_value(c1, 0);
+    let sum_then = b.add(v0, v1);
+    b.br(done_bb);
+
+    b.position_at_end(done_bb);
+    let phi = b.phi(int_ty);
+    b.add_incoming(phi, v0, entry_bb);
+    b.add_incoming(phi, sum_then, then_bb);
+    b.aligned_store(phi, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources.push(Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::STRUCTURED_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 16,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    });
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let caches = LowerCaches::default();
+    caches
+        .idom
+        .borrow_mut()
+        .insert(then_bb.raw(), entry_bb.raw());
+    caches
+        .idom
+        .borrow_mut()
+        .insert(done_bb.raw(), entry_bb.raw());
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches,
+    };
+    for call in [c0, c1] {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    assert_module_verified(&m);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.matches(" select i1 ").count(),
+        1,
+        "expected cross-block dominator sharing to emit ONE bounds check:\n{ir}"
+    );
+    let (_, then_part) = ir.split_once("then_bb:").expect(&ir);
+    let (then_body, _) = then_part.split_once("done_bb:").expect(&ir);
+    assert_eq!(
+        then_body.matches("select ").count(),
+        0,
+        "expected dominated branch to reuse entry bounds check:\n{ir}"
+    );
+    assert!(
+        then_body.contains("load <2 x i32>, ptr addrspace(1)"),
+        "expected dominated branch load from shared base pointer:\n{ir}"
     );
 }
 
@@ -2768,6 +3119,9 @@ fn raw_buffer_loads_same_base_add_coalesce_bounds_check() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -2784,14 +3138,13 @@ fn raw_buffer_loads_same_base_add_coalesce_bounds_check() {
     unsafe { Lowering::cleanup(function.val().raw()) };
     let ir = String::from_utf8(m.print()).unwrap();
     assert_module_verified(&m);
-    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
-    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
-    let (slow_bb, _) = after_slow.split_once("\n\n").unwrap_or((after_slow, ""));
-    let (slow_body, _) = slow_bb.split_once("br label").unwrap_or((slow_bb, ""));
-    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
-    assert_eq!(fast_bb.matches("load <2 x i32>").count(), 3, "{ir}");
-    assert_eq!(fast_bb.matches("zext i32").count(), 1, "{ir}");
-    assert_eq!(slow_body.matches("select i1 ").count(), 3, "{ir}");
+    assert!(!ir.contains("raw.fast") && !ir.contains("raw.slow"), "{ir}");
+    assert!(
+        !ir.contains("cluster.fast") && !ir.contains("cluster.slow"),
+        "{ir}"
+    );
+    assert_eq!(ir.matches("load <2 x i32>").count(), 3, "{ir}");
+    assert_eq!(ir.matches("select i1 ").count(), 3, "{ir}");
 }
 
 #[test]
@@ -2905,6 +3258,9 @@ fn raw_buffer_loads_or_shl_coalesce_bounds_check() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -2921,14 +3277,10 @@ fn raw_buffer_loads_or_shl_coalesce_bounds_check() {
     unsafe { Lowering::cleanup(function.val().raw()) };
     let ir = String::from_utf8(m.print()).unwrap();
     assert_module_verified(&m);
-    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
-    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
-    let (slow_bb, _) = after_slow
-        .split_once("br label")
-        .unwrap_or((after_slow, ""));
-    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
-    assert_eq!(fast_bb.matches("load <4 x i32>").count(), 3, "{ir}");
-    assert_eq!(slow_bb.matches("select i1 ").count(), 3, "{ir}");
+    assert!(!ir.contains("raw.fast") && !ir.contains("raw.slow"), "{ir}");
+    assert_eq!(ir.matches("zext i32").count(), 1, "{ir}");
+    assert_eq!(ir.matches("load <4 x i32>").count(), 3, "{ir}");
+    assert_eq!(ir.matches("select i1 ").count(), 3, "{ir}");
 }
 
 #[test]
@@ -3044,6 +3396,9 @@ fn raw_buffer_loads_do_not_emit_cluster_cfg_diamonds() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -3184,6 +3539,9 @@ fn structured_buffer_load_uses_natural_alignment_up_to_16_bytes() {
         let lowering = Lowering {
             conv: &conv,
             dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
             entry: &shader.entry,
             vertex_outputs: None,
             uav_fences: None,
@@ -3361,6 +3719,9 @@ entry:
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -3392,35 +3753,25 @@ entry:
     assert_eq!(broken, 0);
 
     let ir = String::from_utf8(m.print()).unwrap();
-    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
-    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
-    let (slow_bb, _) = after_slow
-        .split_once("br label")
-        .unwrap_or((after_slow, ""));
-    assert_eq!(
-        fast_bb.matches("zext i32 %base to i64").count(),
-        1,
-        "expected a single shared zext on fast path:\n{ir}"
-    );
-    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
-    assert!(
-        ir.lines()
-            .any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 480")),
-        "expected hoisted 480-byte bounds check in entry:\n{ir}"
-    );
+    assert!(!ir.contains("raw.fast") && !ir.contains("raw.slow"), "{ir}");
     assert!(
         !ir.contains("cluster.fast") && !ir.contains("cluster.slow"),
         "must not emit old cluster CFG diamonds:\n{ir}"
     );
     assert_eq!(
-        slow_bb.matches("select i1 ").count(),
-        4,
-        "expected exact per-load fallback checks on slow path:\n{ir}"
+        ir.matches("zext i32 %base to i64").count(),
+        1,
+        "expected a single shared base zext across all 4 nuw offsets:\n{ir}"
     );
     assert_eq!(
-        slow_bb.matches("icmp uge i32 ").count(),
+        ir.matches("select i1 ").count(),
         4,
-        "expected 4 individual fallback bounds checks on slow path:\n{ir}"
+        "expected exact per-load bounds checks without CFG splits:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("icmp uge i32 ").count(),
+        4,
+        "expected 4 individual bounds checks:\n{ir}"
     );
 }
 
@@ -3628,6 +3979,9 @@ fn typed_buffer_loads_in_same_block_share_descriptor_and_metadata_unpack() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -3829,6 +4183,9 @@ fn cbuffer_load_legacy_same_row_in_block_reuses_constant_load() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -4100,6 +4457,9 @@ fn sample_calls_in_same_block_share_sampler_descriptor() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,
@@ -4236,6 +4596,9 @@ fn structured_buffer_stride_16_shares_bounds_check() {
     let lowering = Lowering {
         conv: &conv,
         dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
         entry: &shader.entry,
         vertex_outputs: None,
         uav_fences: None,

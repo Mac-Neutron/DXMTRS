@@ -234,6 +234,7 @@ pub mod op {
     pub const QUAD_VOTE: u32 = 222;
     pub const BARRIER_BY_MEMORY_TYPE: u32 = 244;
     pub const BARRIER_BY_MEMORY_HANDLE: u32 = 245;
+    pub const BARRIER_BY_NODE_RECORD_HANDLE: u32 = 246;
     pub const SAMPLE_CMP_GRAD: u32 = 254;
     pub const SAMPLE_CMP_BIAS: u32 = 255;
     pub const START_VERTEX_LOCATION: u32 = 256;

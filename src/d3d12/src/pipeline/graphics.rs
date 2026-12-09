@@ -2122,6 +2122,31 @@ unsafe fn build_tessellation_pso(
     })
 }
 
+fn prune_ps_inputs_by_row_deps(
+    pixel_refl: &MtlShaderReflection,
+    dead_ps_targets: u8,
+    effective_ps_used_input_mask: &mut u32,
+    ps_used_input_scalars: &mut [u32; 4],
+) {
+    let packed_deps = u128::from(pixel_refl.uav_slot_mask)
+        | (u128::from(pixel_refl.argument_table_qwords) << 64)
+        | (u128::from(pixel_refl.constant_buffer_slot_mask) << 96)
+        | (u128::from(pixel_refl.sampler_slot_mask) << 112);
+    if dead_ps_targets == 0 || (packed_deps >> 127) == 0 {
+        return;
+    }
+    let live_mask = u16::from(!dead_ps_targets) | (1_u16 << 8);
+    for r in 0..14_usize {
+        let row_deps = u16::try_from((packed_deps >> (r * 9)) & 0x1ff).unwrap_or(0);
+        if (row_deps & live_mask) == 0 {
+            *effective_ps_used_input_mask &= !(1_u32 << r);
+            if let Some(word) = ps_used_input_scalars.get_mut(r / 8) {
+                *word &= !(0xf_u32 << ((r % 8) * 4));
+            }
+        }
+    }
+}
+
 unsafe fn build_vertex_pso(
     dev: &Device,
     metal: &Obj,
@@ -2225,7 +2250,7 @@ unsafe fn build_vertex_pso(
             && (pixel_refl.writes_uav & (REFL_WRITES_UAV | REFL_PS_NON_TARGET_EFFECT)) == 0
             && full_sample_mask);
 
-    let ps_used_input_scalars = if ps_refl.used_input_mask != 0
+    let mut ps_used_input_scalars = if ps_refl.used_input_mask != 0
         && pixel_refl.srv_slot_mask_lo == 0
         && pixel_refl.srv_slot_mask_hi == 0
     {
@@ -2238,11 +2263,34 @@ unsafe fn build_vertex_pso(
             u32::try_from(pixel_refl.srv_slot_mask_hi >> 32).unwrap_or(0),
         ]
     };
+    let dead_ps_targets = if dual_source {
+        0_u8
+    } else {
+        let mut mask = u8::MAX;
+        let num_rt = (d.num_render_targets as usize).min(8);
+        for (i, color) in info.colors.iter().take(num_rt).enumerate() {
+            if color.pixel_format != WMT_PIXEL_FORMAT_INVALID
+                && color.write_mask != WMT_COLOR_WRITE_MASK_NONE
+            {
+                mask &= !(1_u8 << i);
+            }
+        }
+        mask
+    };
+    let mut effective_ps_used_input_mask = ps_refl.used_input_mask;
+    if effective_has_ps && !dual_source && dead_ps_targets != 0 {
+        prune_ps_inputs_by_row_deps(
+            &pixel_refl,
+            dead_ps_targets,
+            &mut effective_ps_used_input_mask,
+            &mut ps_used_input_scalars,
+        );
+    }
     let live_vs_outputs = compute_live_vs_outputs(
         vertex_bytes,
         effective_has_ps,
         pixel_bytes,
-        ps_refl.used_input_mask,
+        effective_ps_used_input_mask,
         ps_used_input_scalars,
     );
     let mut vs_pso = Sm50ShaderPsoVertexShaderData {

@@ -39,8 +39,6 @@ const ATOMIC64_LOCKS: u32 = 1 << 16;
 const DEVICE: u32 = 1;
 /// Same-element `StructuredBuffer` cached pointer metadata attachment.
 const MD_STRUCT_ELEM: &[u8] = b"dxmt.struct_elem";
-/// Same-base `ByteAddressBuffer` coalesced load PHI metadata attachment.
-const MD_RAW_SHARED: &[u8] = b"dxmt.raw.shared";
 
 impl<'cx> Lowering<'_, 'cx> {
     /// The resource operations (`LowerResource`).
@@ -169,9 +167,6 @@ impl<'cx> Lowering<'_, 'cx> {
                 if let Some(shared) =
                     self.try_shared_struct_buffer_load(call, &view, mask, align)?
                 {
-                    return Ok(Some(shared));
-                }
-                if let Some(shared) = self.try_shared_raw_buffer_load(call, &view, mask, align)? {
                     return Ok(Some(shared));
                 }
                 let offset = byte_offset(2)?;
@@ -716,32 +711,20 @@ impl<'cx> Lowering<'_, 'cx> {
         // Reuse an already bounds-checked same-element StructuredBuffer base pointer if present.
         if let Some(elem_ptr_i8) = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)? {
             let c_eoff = const_i32_val(metadata::arg(call.raw(), 3)).unwrap_or(0);
-            let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
-            let off64 = cx.const_int(tcx.int(64), u64::from(c_eoff), false);
-            let ptr_i8 = if c_eoff == 0 {
-                elem_ptr_i8
-            } else {
-                b.gep(tcx.int(8), elem_ptr_i8, &[off64])
-            };
-            let base = b.bitcast(ptr_i8, tcx.ptr(elem, space));
-            let invariant = crate::module::wave3_opt_enabled()
-                && !bounds::off()
-                && view.cls == resource_class::SRV
+            let invariant = view.cls == resource_class::SRV
                 && !view
                     .resource
                     .flags
                     .contains(ResourceFlags::GLOBALLY_COHERENT)
                 && !self.dxil.writes_uav;
-            return Ok(Some(self.load_from_base(
+            return Ok(Some(self.load_from_struct_elem_ptr(
+                elem_ptr_i8,
                 ty,
                 elem,
-                base,
+                c_eoff,
                 mask,
                 align,
-                &BufferLoadMode {
-                    global_coherent: false,
-                    invariant,
-                },
+                invariant,
             )?));
         }
 
@@ -770,8 +753,39 @@ impl<'cx> Lowering<'_, 'cx> {
             .is_some_and(|end| end <= stride)
         {
             let raw_index_arg = self.arg(call, 2)?;
+            let is_srv_ro = view.cls == resource_class::SRV && !self.dxil.writes_uav;
+            if is_srv_ro
+                && let Some(cur_bb) = b.insert_block()
+                && let Some(elem_ptr_i8) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                    self.caches
+                        .struct_elem_ptrs
+                        .borrow()
+                        .get(&(
+                            bb,
+                            view.cls,
+                            view.range,
+                            view.index.raw(),
+                            raw_index_arg.raw(),
+                            stride,
+                        ))
+                        .copied()
+                })
+            {
+                return Ok(Some(self.load_from_struct_elem_ptr(
+                    elem_ptr_i8,
+                    ty,
+                    elem,
+                    c_eoff,
+                    mask,
+                    align,
+                    true,
+                )?));
+            }
             let peers = self.scan_same_element_peers(call, view, raw_index_arg, stride);
-            if !peers.is_empty() {
+            let has_cross_block_peer = is_srv_ro
+                && peers.is_empty()
+                && self.has_other_func_struct_peer(call, view, raw_index_arg, stride);
+            if !peers.is_empty() || has_cross_block_peer {
                 return self.emit_struct_elem_shared(
                     call,
                     view,
@@ -792,214 +806,110 @@ impl<'cx> Lowering<'_, 'cx> {
         Ok(None)
     }
 
-    /// Shares a single hoisted bounds check across same-base `ByteAddressBuffer` loads.
-    fn try_shared_raw_buffer_load(
+    /// Loads `mask` elements at byte offset `c_eoff` off a checked `elem_ptr_i8`.
+    #[expect(clippy::too_many_arguments, reason = "internal element load helper")]
+    fn load_from_struct_elem_ptr(
         &self,
-        call: Val<'cx>,
-        view: &Handle<'_, 'cx>,
+        elem_ptr_i8: Val<'cx>,
+        ty: crate::llvm::Ty,
+        elem: crate::llvm::Ty,
+        c_eoff: u32,
         mask: u32,
-        alignment: Option<u32>,
-    ) -> Result<Option<Val<'cx>>, Error> {
-        if !crate::module::wave3_opt_enabled() || bounds::off() || bounds::per_component() {
-            return Ok(None);
-        }
+        align: u32,
+        invariant: bool,
+    ) -> Result<Val<'cx>, Error> {
+        let b = self.b();
         let cx = self.cx();
-        if let Some(precomputed) = take_value_md(cx, call.raw(), MD_RAW_SHARED)? {
-            return Ok(Some(precomputed));
-        }
-        if view.resource.kind != resource_kind::RAW_BUFFER
-            || view
-                .resource
-                .flags
-                .contains(ResourceFlags::GLOBALLY_COHERENT)
-            || mask == 0
-        {
-            return Ok(None);
-        }
         let tcx = self.tcx();
-        let first_ty = call.ty();
-        let Some(first_elem) = tcx.field(first_ty, 0) else {
-            return Ok(None);
+        let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
+        let ptr_i8 = if c_eoff == 0 {
+            elem_ptr_i8
+        } else {
+            let off64 = cx.const_int(tcx.int(64), u64::from(c_eoff), false);
+            b.gep(tcx.int(8), elem_ptr_i8, &[off64])
         };
-        let first_elem_bytes = primitive_bits(tcx, first_elem) / 8;
-        if first_elem_bytes == 0 {
-            return Ok(None);
-        }
-        let first_count = 32 - mask.leading_zeros();
-        let Some(first_bytes) = first_count.checked_mul(first_elem_bytes) else {
-            return Ok(None);
-        };
-        let Some((base_val, first_off, first_is_or)) =
-            split_raw_base_offset(cx, self.arg(call, 2)?)
-        else {
-            return Ok(None);
-        };
-        let Some(first_end) = first_off.checked_add(first_bytes) else {
-            return Ok(None);
-        };
-        let mut specs = vec![RawLoadSpec {
-            call,
-            ty: first_ty,
-            elem: first_elem,
-            c_off: first_off,
-            is_or: first_is_or,
+        let base = b.bitcast(ptr_i8, tcx.ptr(elem, space));
+        self.load_from_base(
+            ty,
+            elem,
+            base,
             mask,
-            raw_align: alignment.unwrap_or(first_elem_bytes),
-            end_bytes: first_end,
-        }];
-        let check_writes = view.cls == resource_class::UAV || self.dxil.writes_uav;
-        let kind_raw = md_kind(cx, MD_RAW_SHARED);
-        // SAFETY: `call` is a live instruction in a basic block.
-        let mut cur = unsafe { sys::get_next_instruction(call.raw()) };
-        while !cur.is_null() && specs.len() < 32 {
-            // SAFETY: `cur` is a live instruction of the basic block.
-            let next = unsafe { sys::get_next_instruction(cur) };
-            if check_writes && is_raw_load_barrier(cur) {
-                break;
+            align,
+            &BufferLoadMode {
+                global_coherent: false,
+                invariant,
+            },
+        )
+    }
+
+    /// Returns whether another `StructuredBuffer` load in the same function shares `index_val`.
+    fn has_other_func_struct_peer(
+        &self,
+        first_call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        index_val: Val<'cx>,
+        stride: u32,
+    ) -> bool {
+        let cx = self.cx();
+        let tcx = self.tcx();
+        let fn_raw = self.conv.function.val().raw();
+        // SAFETY: `index_val` is a live value of the module.
+        let mut next_use = unsafe { sys::get_first_use(index_val.raw()) };
+        while !next_use.is_null() {
+            // SAFETY: `next_use` is a live use entry.
+            let user = unsafe { sys::get_user(next_use) };
+            // SAFETY: `next_use` is a live use entry.
+            next_use = unsafe { sys::get_next_use(next_use) };
+            if user == first_call.raw() || user.is_null() {
+                continue;
             }
-            // SAFETY: `cur` is a live instruction of the basic block.
-            let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
-            if is_call
-                && op_code(cur) == op::RAW_BUFFER_LOAD
-                && !has_md(cur, kind_raw)
-                && let Ok(other_call) = super::lower::lift(cx, cur)
+            // SAFETY: `user` is a live value.
+            if unsafe { sys::is_a_call_inst(user) }.is_null() {
+                continue;
+            }
+            // SAFETY: `user` is a live `CallInst`.
+            let bb = unsafe { sys::get_instruction_parent(user) };
+            let parent_fn = if bb.is_null() {
+                core::ptr::null_mut()
+            } else {
+                // SAFETY: `bb` is a live basic block.
+                unsafe { sys::get_basic_block_parent(bb) }
+            };
+            if parent_fn != fn_raw {
+                continue;
+            }
+            let op = op_code(user);
+            if (op == op::RAW_BUFFER_LOAD || op == op::BUFFER_LOAD)
+                && metadata::arg(user, 2) == index_val.raw()
+                && let Ok(other_call) = super::lower::lift(cx, user)
                 && let Ok(other_view) = self.handle(other_call, 1)
                 && other_view.cls == view.cls
                 && other_view.range == view.range
                 && other_view.index.raw() == view.index.raw()
-                && other_view.resource.kind == resource_kind::RAW_BUFFER
-                && let other_mask = const_arg(other_call, 4, 0xf)
-                && other_mask != 0
-                && let Ok(other_off_val) = self.arg(other_call, 2)
-                && let Some((other_base, other_off, other_is_or)) =
-                    split_raw_base_offset(cx, other_off_val)
-                && other_base.raw() == base_val.raw()
-                && let Some(other_elem) = tcx.field(other_call.ty(), 0)
-                && let other_elem_bytes = primitive_bits(tcx, other_elem) / 8
-                && other_elem_bytes > 0
-                && let other_count = 32 - other_mask.leading_zeros()
-                && let Some(other_bytes) = other_count.checked_mul(other_elem_bytes)
-                && let Some(other_end) = other_off.checked_add(other_bytes)
+                && other_view.resource.kind == resource_kind::STRUCTURED_BUFFER
+                && other_view.resource.stride == stride
+                && let Some(eoff) = const_i32_val(metadata::arg(user, 3))
             {
-                specs.push(RawLoadSpec {
-                    call: other_call,
-                    ty: other_call.ty(),
-                    elem: other_elem,
-                    c_off: other_off,
-                    is_or: other_is_or,
-                    mask: other_mask,
-                    raw_align: const_arg(other_call, 5, 1),
-                    end_bytes: other_end,
-                });
-            }
-            cur = next;
-        }
-        if specs.len() < 2 {
-            return Ok(None);
-        }
-        let max_end = specs.iter().map(|s| s.end_bytes).max().unwrap_or(0);
-        if max_end == 0 || max_end > 8192 {
-            return Ok(None);
-        }
-        let Some(buffer) = self.buffer(view)? else {
-            return Ok(None);
-        };
-        if buffer.global_coherent {
-            return Ok(None);
-        }
-        let Some(metadata) = buffer.metadata else {
-            return Ok(None);
-        };
-        if metadata.const_u64() == Some(0xffff_ffff) {
-            return Ok(None);
-        }
-        let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
-        let all_ok = self.in_bounds(metadata, base_val, max_end);
-        let b = self.b();
-        let head = self.insert_block()?;
-        let done = super::lower::split(head, call);
-        // SAFETY: `head`'s branch to `done` is immediately replaced by `cond_br` below.
-        unsafe { super::lower::erase_terminator(head) };
-        let fast_bb = done.insert_before(cx, c"raw.fast");
-        let slow_bb = done.insert_before(cx, c"raw.slow");
-        {
-            let mut idom = self.caches.idom.borrow_mut();
-            idom.insert(done.raw(), head.raw());
-            idom.insert(fast_bb.raw(), head.raw());
-            idom.insert(slow_bb.raw(), head.raw());
-        }
-        b.position_at_end(head);
-        b.cond_br(all_ok, fast_bb, slow_bb);
-
-        b.position_at_end(fast_bb);
-        let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(DEVICE);
-        let i8_ty = tcx.int(8);
-        let i64_ty = tcx.int(64);
-        let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
-        let base_ptr_i8 = b.gep(i8_ty, bytes, &[b.zext(base_val, i64_ty)]);
-        let mode = BufferLoadMode {
-            global_coherent: false,
-            invariant,
-        };
-        let mut fast_vals = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let ptr_i8 = if spec.c_off == 0 {
-                base_ptr_i8
-            } else {
-                b.gep(
-                    i8_ty,
-                    base_ptr_i8,
-                    &[cx.const_int(i64_ty, u64::from(spec.c_off), false)],
-                )
-            };
-            let base = b.bitcast(ptr_i8, tcx.ptr(spec.elem, space));
-            fast_vals.push(self.load_from_base(
-                spec.ty,
-                spec.elem,
-                base,
-                spec.mask,
-                sanitize_buffer_alignment(spec.raw_align),
-                &mode,
-            )?);
-        }
-        b.br(done);
-
-        b.position_at_end(slow_bb);
-        let mut slow_vals = Vec::with_capacity(specs.len());
-        for spec in &specs {
-            let offset = if spec.c_off == 0 {
-                base_val
-            } else if spec.is_or {
-                b.or(base_val, self.int(spec.c_off))
-            } else {
-                b.add(base_val, self.int(spec.c_off))
-            };
-            slow_vals.push(self.buffer_load_with_descriptor(
-                spec.call,
-                &buffer,
-                offset,
-                spec.mask,
-                Some(spec.raw_align),
-                invariant,
-            )?);
-        }
-        b.br(done);
-
-        b.position_before(call);
-        let mut first_phi = None;
-        for (i, ((spec, fast_val), slow_val)) in
-            specs.iter().zip(fast_vals).zip(slow_vals).enumerate()
-        {
-            let phi = b.phi(spec.ty);
-            b.add_incoming(phi, fast_val, fast_bb);
-            b.add_incoming(phi, slow_val, slow_bb);
-            if i == 0 {
-                first_phi = Some(phi);
-            } else {
-                attach_value_md(cx, spec.call.raw(), kind_raw, phi);
+                let mask = if op == op::RAW_BUFFER_LOAD {
+                    const_arg(other_call, 4, 0xf)
+                } else {
+                    extracted_components(other_call)
+                };
+                if mask != 0
+                    && let Some(elem) = tcx.field(other_call.ty(), 0)
+                {
+                    let size = primitive_bits(tcx, elem) / 8;
+                    let count = 32 - mask.leading_zeros();
+                    if size > 0
+                        && let Some(bytes) = count.checked_mul(size)
+                        && eoff.checked_add(bytes).is_some_and(|end| end <= stride)
+                    {
+                        return true;
+                    }
+                }
             }
         }
-        Ok(first_phi)
+        false
     }
 
     /// Scans forward in `call`'s basic block for matching same-element `StructuredBuffer` loads.
@@ -1098,31 +1008,34 @@ impl<'cx> Lowering<'_, 'cx> {
 
         let i8_ty = tcx.int(8);
         let elem_ptr_i8 = self.access_pointer(&buffer, elem_base, i8_ty, stride);
+        if view.cls == resource_class::SRV
+            && !self.dxil.writes_uav
+            && let Some(cur_bb) = b.insert_block()
+        {
+            self.caches.struct_elem_ptrs.borrow_mut().insert(
+                (
+                    cur_bb.raw(),
+                    view.cls,
+                    view.range,
+                    view.index.raw(),
+                    spec.raw_index_arg.raw(),
+                    stride,
+                ),
+                elem_ptr_i8,
+            );
+        }
         let kind_struct = md_kind(cx, MD_STRUCT_ELEM);
         for &peer in peers {
             attach_value_md(cx, peer.raw(), kind_struct, elem_ptr_i8);
         }
-        let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
-        let ptr_i8 = if spec.c_eoff == 0 {
-            elem_ptr_i8
-        } else {
-            b.gep(
-                i8_ty,
-                elem_ptr_i8,
-                &[cx.const_int(tcx.int(64), u64::from(spec.c_eoff), false)],
-            )
-        };
-        let base = b.bitcast(ptr_i8, tcx.ptr(spec.elem, space));
-        Ok(Some(self.load_from_base(
+        Ok(Some(self.load_from_struct_elem_ptr(
+            elem_ptr_i8,
             spec.ty,
             spec.elem,
-            base,
+            spec.c_eoff,
             spec.mask,
             spec.align,
-            &BufferLoadMode {
-                global_coherent: false,
-                invariant,
-            },
+            invariant,
         )?))
     }
 
@@ -2654,48 +2567,6 @@ const fn clone_texture_descriptor<'cx>(d: &TextureDescriptor<'cx>) -> TextureDes
     }
 }
 
-/// One `ByteAddressBuffer` load collected for hoisted bounds coalescing.
-struct RawLoadSpec<'cx> {
-    call: Val<'cx>,
-    ty: crate::llvm::Ty,
-    elem: crate::llvm::Ty,
-    c_off: u32,
-    is_or: bool,
-    mask: u32,
-    raw_align: u32,
-    end_bytes: u32,
-}
-
-/// Whether `inst` may write or synchronize memory across UAV/raw buffer operations.
-fn is_raw_load_barrier(inst: sys::ValueRef) -> bool {
-    // SAFETY: `inst` is a live instruction of the basic block.
-    if !unsafe { sys::is_a_store_inst(inst) }.is_null()
-        // SAFETY: as above.
-        || !unsafe { sys::is_a_atomic_cmp_xchg_inst(inst) }.is_null()
-        // SAFETY: as above.
-        || !unsafe { sys::is_a_atomic_rmw_inst(inst) }.is_null()
-        // SAFETY: as above.
-        || unsafe { sys::get_instruction_opcode(inst) } == sys::FENCE
-    {
-        return true;
-    }
-    // SAFETY: `inst` is a live instruction of the basic block.
-    if !unsafe { sys::is_a_call_inst(inst) }.is_null() {
-        return matches!(
-            op_code(inst),
-            op::RAW_BUFFER_STORE
-                | op::BUFFER_STORE
-                | op::TEXTURE_STORE
-                | op::ATOMIC_BIN_OP
-                | op::ATOMIC_COMPARE_EXCHANGE
-                | op::BARRIER
-                | op::BARRIER_BY_MEMORY_TYPE
-                | op::BARRIER_BY_MEMORY_HANDLE
-        );
-    }
-    false
-}
-
 /// Conservative bitmask of low bits guaranteed to be zero in an `i32` value.
 fn known_low_zero_mask(val: sys::ValueRef, depth: u32) -> u32 {
     if depth == 0 || val.is_null() {
@@ -2749,13 +2620,118 @@ fn known_low_zero_mask(val: sys::ValueRef, depth: u32) -> u32 {
     }
 }
 
+/// Conservative upper bound of an unsigned 32-bit `i32` value (`u32::MAX` when unknown).
+fn known_max_u32(val: sys::ValueRef, depth: u32) -> u32 {
+    if depth == 0 || val.is_null() {
+        return u32::MAX;
+    }
+    if let Some(c) = const_i32_val(val) {
+        return c;
+    }
+    // SAFETY: `val` is a live value of the module.
+    if unsafe { sys::is_a_instruction(val) }.is_null() {
+        return u32::MAX;
+    }
+    // SAFETY: `val` is a live instruction.
+    let op = unsafe { sys::get_instruction_opcode(val) };
+    // SAFETY: `val` is a live instruction.
+    let n_ops = unsafe { sys::get_num_operands(val) };
+    if op == sys::Z_EXT && n_ops >= 1 {
+        // SAFETY: `val` has at least 1 operand.
+        let src = unsafe { sys::get_operand(val, 0) };
+        // SAFETY: `src` is a live value.
+        let src_ty = unsafe { sys::type_of(src) };
+        // SAFETY: `src_ty` is a live type.
+        if unsafe { sys::get_type_kind(src_ty) } == sys::INTEGER_TYPE_KIND {
+            // SAFETY: `src_ty` is an integer type.
+            let bits = unsafe { sys::get_int_type_width(src_ty) };
+            if bits == 0 {
+                return 0;
+            }
+            if bits < 32 {
+                return (1_u32 << bits) - 1;
+            }
+            return known_max_u32(src, depth - 1);
+        }
+        return u32::MAX;
+    }
+    if n_ops < 2 {
+        return u32::MAX;
+    }
+    // SAFETY: `val` has at least 2 operands.
+    let lhs = unsafe { sys::get_operand(val, 0) };
+    // SAFETY: `val` has at least 2 operands.
+    let rhs = unsafe { sys::get_operand(val, 1) };
+    match op {
+        sys::L_SHR => {
+            if let Some(s) = const_i32_val(rhs)
+                && (1..32).contains(&s)
+            {
+                known_max_u32(lhs, depth - 1) >> s
+            } else {
+                u32::MAX
+            }
+        }
+        sys::AND => known_max_u32(lhs, depth - 1).min(known_max_u32(rhs, depth - 1)),
+        sys::U_REM => {
+            if let Some(m) = const_i32_val(rhs)
+                && m > 0
+            {
+                m - 1
+            } else {
+                u32::MAX
+            }
+        }
+        sys::ADD => {
+            let sum =
+                u64::from(known_max_u32(lhs, depth - 1)) + u64::from(known_max_u32(rhs, depth - 1));
+            u32::try_from(sum).unwrap_or(u32::MAX)
+        }
+        sys::OR => {
+            let lhs_max = known_max_u32(lhs, depth - 1);
+            let rhs_max = known_max_u32(rhs, depth - 1);
+            if (lhs_max & rhs_max) == 0 {
+                lhs_max | rhs_max
+            } else {
+                let combined = u64::from(lhs_max) | u64::from(rhs_max);
+                if combined == 0 {
+                    0
+                } else {
+                    let bits = 64 - combined.leading_zeros();
+                    if bits >= 32 {
+                        u32::MAX
+                    } else {
+                        u32::try_from((1_u64 << bits) - 1).unwrap_or(u32::MAX)
+                    }
+                }
+            }
+        }
+        sys::SHL => {
+            if let Some(s) = const_i32_val(rhs)
+                && s < 32
+            {
+                let shifted = u64::from(known_max_u32(lhs, depth - 1)) << s;
+                u32::try_from(shifted).unwrap_or(u32::MAX)
+            } else {
+                u32::MAX
+            }
+        }
+        sys::MUL => {
+            let prod = u64::from(known_max_u32(lhs, depth - 1))
+                .saturating_mul(u64::from(known_max_u32(rhs, depth - 1)));
+            u32::try_from(prod).unwrap_or(u32::MAX)
+        }
+        _ => u32::MAX,
+    }
+}
+
 /// Splits a binary op with one non-constant `i32` operand and one constant `i32` operand.
 fn split_commuted_i32_const(
     cx: &crate::llvm::Context,
     lhs_raw: sys::ValueRef,
     rhs_raw: sys::ValueRef,
 ) -> Option<(Val<'_>, u32)> {
-    // SAFETY: `lhs_raw` and `rhs_raw` are live values.
+    // SAFETY: `lhs_raw` is a live value.
     let lhs_is_const = !unsafe { sys::is_a_constant_int(lhs_raw) }.is_null();
     // SAFETY: `rhs_raw` is a live value.
     let rhs_is_const = !unsafe { sys::is_a_constant_int(rhs_raw) }.is_null();
@@ -2771,45 +2747,6 @@ fn split_commuted_i32_const(
         return None;
     }
     Some((base_val, c_off))
-}
-
-/// Splits a raw-buffer offset into `(base, constant_offset, is_or)`.
-fn split_raw_base_offset<'cx>(
-    cx: &'cx crate::llvm::Context,
-    byte_offset: Val<'cx>,
-) -> Option<(Val<'cx>, u32, bool)> {
-    if cx.tcx().int_bits(byte_offset.ty()) != Some(32) {
-        return None;
-    }
-    let raw = byte_offset.raw();
-    // SAFETY: `raw` is a live value of `cx`.
-    if !unsafe { sys::is_a_constant_int(raw) }.is_null() {
-        return None;
-    }
-    // SAFETY: `raw` is a live value of `cx`.
-    let is_inst = !unsafe { sys::is_a_instruction(raw) }.is_null();
-    // SAFETY: if `is_inst`, `raw` is a live instruction.
-    if is_inst && unsafe { sys::get_num_operands(raw) } == 2 {
-        // SAFETY: `raw` is a live instruction.
-        let op = unsafe { sys::get_instruction_opcode(raw) };
-        if op == sys::ADD || op == sys::OR {
-            // SAFETY: `raw` has 2 operands.
-            let lhs_raw = unsafe { sys::get_operand(raw, 0) };
-            // SAFETY: `raw` has 2 operands.
-            let rhs_raw = unsafe { sys::get_operand(raw, 1) };
-            if let Some((base_val, c_off)) = split_commuted_i32_const(cx, lhs_raw, rhs_raw)
-                && (1..=4096).contains(&c_off)
-            {
-                if op == sys::ADD {
-                    return Some((base_val, c_off, false));
-                }
-                if (c_off & known_low_zero_mask(base_val.raw(), 4)) == c_off {
-                    return Some((base_val, c_off, true));
-                }
-            }
-        }
-    }
-    Some((byte_offset, 0, false))
 }
 
 /// Splits a non-wrapping `add`/`or` `i32` offset with `0 < C <= 65536` and dynamic `%base`.
@@ -2839,8 +2776,12 @@ fn split_add_nuw_const<'cx>(
         return None;
     }
     // SAFETY: when `op == sys::ADD`, `val` is an `ADD` binary operator supporting `get_nuw`.
-    let no_wrap = (op == sys::ADD && unsafe { sys::get_nuw(val.raw()) } != 0)
-        || (c_off & known_low_zero_mask(base_val.raw(), 4)) == c_off;
+    let has_nuw = op == sys::ADD && unsafe { sys::get_nuw(val.raw()) } != 0;
+    let no_wrap = has_nuw
+        || (known_low_zero_mask(base_val.raw(), 4) & c_off) == c_off
+        || (op == sys::ADD
+            && u32::try_from(u64::from(known_max_u32(base_val.raw(), 5)) + u64::from(c_off))
+                .is_ok());
     no_wrap.then_some((base_val, c_off))
 }
 

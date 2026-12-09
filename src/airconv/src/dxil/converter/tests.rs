@@ -405,6 +405,7 @@ fn standalone_convert_rejects_hull_and_domain() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         };
         let Err(err) = convert(&shader, b"main", &cx, &args) else {
             panic!("expected linked-stage refusal for kind {kind}");
@@ -533,6 +534,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -665,6 +667,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
                 writes_uav: false,
                 vs_reads_texture_bit: 0,
                 ps_non_target_effect_bit: 0,
+                ps_row_effect_deps: 0,
             },
             entry: empty_view(shader_kind::HULL),
         })
@@ -766,6 +769,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -960,6 +964,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1109,6 +1114,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::HULL),
     });
@@ -1193,6 +1199,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::DOMAIN),
     });
@@ -1445,6 +1452,7 @@ fn vs_fast_math_strips_position_slice_and_keeps_uv_fma() {
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         };
         // SAFETY: a null chain is the empty one.
         let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1637,6 +1645,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     // SAFETY: a null chain is the empty one.
     let args = unsafe { ArgChain::walk(core::ptr::null()) };
@@ -1687,6 +1696,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::VERTEX),
     });
@@ -1726,6 +1736,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             writes_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         },
         entry: empty_view(shader_kind::GEOMETRY),
     });
@@ -2092,6 +2103,7 @@ fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
         writes_uav: true,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with CBV(b0 @ offset 0) + UAV(u0 @ offset 1).
@@ -2324,6 +2336,7 @@ fn dxil_vs_prunes_dead_arbitrary_outputs_and_dead_branches() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     // RTS0 1.0: 1 descriptor table with SRV(t0 @ offset 0).
@@ -2634,6 +2647,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     // SAFETY: a null chain is empty.
@@ -2761,6 +2775,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let pixel_compiled = ok(convert(&ps_shader, b"psmain", &cx, &args));
     let pixel_ir_text = String::from_utf8(pixel_compiled.print()).unwrap();
@@ -2965,6 +2980,7 @@ fn wave3_bounded_srv_buffer_load_emits_invariant_and_csees() {
             writes_uav,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
         }
     };
 
@@ -3223,6 +3239,7 @@ fn wave3_dynamic_bindless_ssa_descriptor_caching() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     // RTS0 1.0: 0 root params, flags = 0x400 (`CBV_SRV_UAV_HEAP_DIRECTLY_INDEXED`).
@@ -3456,6 +3473,7 @@ fn wave3_loop_diamond_sinks_buffer_read_and_hoists_descriptor_to_preheader() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
 
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
@@ -3677,6 +3695,7 @@ fn wave3_dead_sv_target_and_discard_prune_dead_loads_and_loops() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 4,
+        ps_row_effect_deps: 0,
     };
     assert_eq!(shader.reflection().writes_uav & 4, 4);
 
@@ -3826,6 +3845,7 @@ fn wave3_per_component_varying_pruning_and_shifted_start_col_trimming() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let ps_refl = ps_shader.reflection();
     // reg 0: cols 0,1 (bits 0,1); reg 1: start_col=1 + rel 1 => abs col 2 (bit 6).
@@ -3910,6 +3930,7 @@ fn wave3_per_component_varying_pruning_and_shifted_start_col_trimming() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
     };
     let live_vs = Sm50ShaderPsoVertexShaderData {
         next: core::ptr::null_mut(),
@@ -4121,6 +4142,7 @@ fn wave3_dominator_cache_reuses_descriptors_across_if_and_discard() {
         writes_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 4,
+        ps_row_effect_deps: 0,
     };
 
     let rts0: Vec<u32> = vec![1, 1, 24, 0, 0, 0, 0, 0, 36, 1, 44, 0, 1, 0, 0, 0, 0];
@@ -4149,4 +4171,207 @@ fn wave3_dominator_cache_reuses_descriptors_across_if_and_discard() {
         1,
         "expected dominator cache to reuse descriptor metadata across discard and if/else:\n{pre_ir}"
     );
+}
+
+#[test]
+fn wave3_dead_ps_targets_prunes_fragment_stage_in_for_mrt_alpha_discard_and_wave_ops() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{Declarations, ShaderInfo};
+
+    use crate::{
+        abi::{
+            SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_ROOT_SIGNATURE, Sm50ShaderPsoPixelShaderData,
+            Sm50ShaderRootSignatureData,
+        },
+        dxil::{
+            initialize::{DxilShader, compute_ps_row_effect_deps},
+            metadata::called_ops,
+            signature::Io,
+            types::{EntryInfo, SignatureElement, component_type, semantic_kind, shader_kind},
+        },
+    };
+
+    assert!(module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = crate::llvm::Module::new(&cx, c"dead_ps_targets_stage_in");
+    let tcx = cx.tcx();
+    let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+    let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+
+    let ps_fn = ok(m.add_function(b"psmain", tcx.function(tcx.void(), &[], false)));
+    let entry_bb = ps_fn.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+
+    let load_in = ok(m.get_or_insert_function(
+        b"dx.op.loadInput.f32",
+        tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        &[],
+    ));
+    let store_out = ok(m.get_or_insert_function(
+        b"dx.op.storeOutput.f32",
+        tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        &[],
+    ));
+    let discard_op = ok(m.get_or_insert_function(
+        b"dx.op.discard",
+        tcx.function(tcx.void(), &[i32_ty, i1_ty], false),
+        &[],
+    ));
+    let wave_first = ok(m.get_or_insert_function(
+        b"dx.op.waveReadLaneFirst.f32",
+        tcx.function(f32_ty, &[i32_ty, f32_ty], false),
+        &[],
+    ));
+
+    // TEXCOORD0 (id 0): .w feeds discard, .x feeds waveReadLaneFirst -> SV_Target0.
+    let in0_x = b.call(load_in, &[c32(4), c32(0), c32(0), c8(0), cx.undef(i32_ty)]);
+    let in0_w = b.call(load_in, &[c32(4), c32(0), c32(0), c8(3), cx.undef(i32_ty)]);
+    let disc_cond = b.fcmp(sys::REAL_OLT, in0_w, cx.const_real(f32_ty, 0.5));
+    let _ = b.call(discard_op, &[c32(82), disc_cond]);
+    let w0 = b.call(wave_first, &[c32(118), in0_x]);
+
+    // TEXCOORD1 (id 1): feeds only SV_Target1.
+    let in1_x = b.call(load_in, &[c32(4), c32(1), c32(0), c8(0), cx.undef(i32_ty)]);
+    let _ = b.call(store_out, &[c32(5), c32(1), c32(0), c8(0), in1_x]);
+
+    // TEXCOORD2 (id 2): feeds only SV_Target0.
+    let in2_x = b.call(load_in, &[c32(4), c32(2), c32(0), c8(0), cx.undef(i32_ty)]);
+    let out0 = b.fadd(w0, in2_x);
+    let _ = b.call(store_out, &[c32(5), c32(0), c32(0), c8(0), out0]);
+    b.ret_void();
+
+    let ml = ok(writer::write(&m, &[]));
+    let bc = metallib::parse(&ml).unwrap().0;
+    let sig_in = |id, start_row| SignatureElement {
+        id,
+        name: b"TEXCOORD".to_vec(),
+        semantic_indices: vec![id],
+        ty: component_type::F32,
+        kind: semantic_kind::ARBITRARY,
+        interpolation: 2,
+        rows: 1,
+        cols: 4,
+        start_row,
+        start_col: 0,
+    };
+    let sig_rt = |id| SignatureElement {
+        id,
+        name: b"SV_Target".to_vec(),
+        semantic_indices: vec![id],
+        ty: component_type::F32,
+        kind: semantic_kind::TARGET,
+        interpolation: 0,
+        rows: 1,
+        cols: 4,
+        start_row: id.cast_signed(),
+        start_col: 0,
+    };
+    let entry = EntryInfo {
+        kind: shader_kind::PIXEL,
+        sm_major: 6,
+        sm_minor: 0,
+        name: b"psmain".to_vec(),
+        inputs: vec![sig_in(0, 0), sig_in(1, 1), sig_in(2, 2)],
+        outputs: vec![sig_rt(0), sig_rt(1)],
+        ..EntryInfo::default()
+    };
+    let ops = called_ops(&m);
+    let mut io = Io::default();
+    ok(io.add_signature_handlers(&entry, &ops, &BTreeSet::new(), false, false));
+    let (lane_index_arg, lane_count_arg) = io.add_wave_inputs(&ops, shader_kind::PIXEL);
+    let ps_row_effect_deps = compute_ps_row_effect_deps(&entry, &m, io.pso_valid_output_reg_mask);
+    assert_ne!(ps_row_effect_deps >> 127, 0);
+    // Row 0 feeds DISCARD (always live, bit 8) so it appears under every live target mask too.
+    assert_eq!(
+        (ps_row_effect_deps & 0x1ff) as u16,
+        (1 << 0) | (1 << 1) | (1 << 8)
+    );
+    assert_eq!(((ps_row_effect_deps >> 9) & 0x1ff) as u16, 1 << 1);
+    assert_eq!(((ps_row_effect_deps >> 18) & 0x1ff) as u16, 1 << 0);
+
+    let shader = DxilShader {
+        program_type: shader_kind::PIXEL,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io,
+        bitcode: bc,
+        entry,
+        lane_index_arg,
+        lane_count_arg,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 4,
+        ps_row_effect_deps,
+    };
+    let refl = shader.reflection();
+    let unpacked = u128::from(refl.uav_slot_mask)
+        | (u128::from(refl.argument_table_qwords) << 64)
+        | (u128::from(refl.constant_buffer_slot_mask) << 96)
+        | (u128::from(refl.sampler_slot_mask) << 112);
+    assert_eq!(unpacked, ps_row_effect_deps);
+
+    let rts0: Vec<u32> = vec![1, 0, 24, 0, 0, 0, 0, 0];
+    let part: Vec<u8> = rts0.iter().flat_map(|w| w.to_le_bytes()).collect();
+    let rs = container::build(&[(fourcc::RTS0, &part)]).unwrap();
+
+    let compile_ps = |pixel_formats: [u32; 8]| -> String {
+        let mut ps_node = Sm50ShaderPsoPixelShaderData {
+            next: core::ptr::null_mut(),
+            r#type: SM50_SHADER_PSO_PIXEL_SHADER,
+            sample_mask: u32::MAX,
+            dual_source_blending: 0,
+            disable_depth_output: 1,
+            unorm_output_reg_mask: 0,
+            pixel_formats,
+        };
+        let root = Sm50ShaderRootSignatureData {
+            next: (&raw mut ps_node).cast(),
+            r#type: SM50_SHADER_ROOT_SIGNATURE,
+            bytecode: rs.as_ptr().cast(),
+            bytecode_length: rs.len(),
+        };
+        // SAFETY: `root` and `ps_node` form a valid null-terminated chain.
+        let args = unsafe { ArgChain::walk((&raw const root).cast()) };
+        let compiled = ok(convert(&shader, b"psmain", &cx, &args));
+        ok(module::optimize(&compiled));
+        let _written = ok(writer::write(&compiled, &[]));
+        String::from_utf8(compiled.print()).unwrap()
+    };
+
+    // Baseline: all targets live -> TEXCOORD0, TEXCOORD1, TEXCOORD2 all in FragmentStageIn.
+    let all_live = compile_ps([0; 8]);
+    assert!(all_live.contains("TEXCOORD0"), "{all_live}");
+    assert!(all_live.contains("TEXCOORD1"), "{all_live}");
+    assert!(all_live.contains("TEXCOORD2"), "{all_live}");
+    assert_eq!(
+        all_live.matches("air.render_target").count(),
+        2,
+        "{all_live}"
+    );
+
+    // Partial MRT: target 1 dead -> TEXCOORD1 pruned, TEXCOORD0 & TEXCOORD2 kept + wave ops ok.
+    let partial_mrt = compile_ps([80, u32::MAX, 0, 0, 0, 0, 0, 0]);
+    assert!(partial_mrt.contains("TEXCOORD0"), "{partial_mrt}");
+    assert!(!partial_mrt.contains("TEXCOORD1"), "{partial_mrt}");
+    assert!(partial_mrt.contains("TEXCOORD2"), "{partial_mrt}");
+    assert_eq!(
+        partial_mrt.matches("air.render_target").count(),
+        1,
+        "{partial_mrt}"
+    );
+
+    // Alpha-masked (`dead_ps_targets = 0xFF`): only TEXCOORD0 (discard) stays in FragmentStageIn.
+    let alpha_only = compile_ps([u32::MAX; 8]);
+    assert!(alpha_only.contains("TEXCOORD0"), "{alpha_only}");
+    assert!(!alpha_only.contains("TEXCOORD1"), "{alpha_only}");
+    assert!(!alpha_only.contains("TEXCOORD2"), "{alpha_only}");
+    assert!(!alpha_only.contains("air.render_target"), "{alpha_only}");
+    assert!(alpha_only.contains("air.discard_fragment"), "{alpha_only}");
 }

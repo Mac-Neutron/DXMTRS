@@ -77,6 +77,8 @@ pub struct DxilShader {
     pub vs_reads_texture_bit: u32,
     /// Bit 2 (`4`) when a pixel shader discards or writes depth, coverage, or stencil.
     pub ps_non_target_effect_bit: u32,
+    /// Per-row target/non-target dependency bitmask packed as `(row * 9)` + validity bit 127.
+    pub ps_row_effect_deps: u128,
 }
 
 /// `llvm-c/Target.h`'s `LLVMTargetDataRef`.
@@ -292,6 +294,11 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
     }
     let include_helper_lanes =
         entry.kind == shader_kind::PIXEL && helper_lanes_included(&m, &entry.name);
+    let ps_row_effect_deps = if entry.kind == shader_kind::PIXEL {
+        compute_ps_row_effect_deps(&entry, &m, io.pso_valid_output_reg_mask)
+    } else {
+        0
+    };
     Ok(DxilShader {
         program_type,
         info,
@@ -309,6 +316,7 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         writes_uav,
         vs_reads_texture_bit,
         ps_non_target_effect_bit,
+        ps_row_effect_deps,
     })
 }
 
@@ -359,19 +367,33 @@ impl DxilShader {
         } else {
             (0, 0)
         };
+        let (uav_slot_mask, argument_table_qwords, constant_buffer_slot_mask, sampler_slot_mask) =
+            if self.program_type == shader_kind::PIXEL && self.ps_row_effect_deps != 0 {
+                (
+                    u64::try_from(self.ps_row_effect_deps & u128::from(u64::MAX)).unwrap_or(0),
+                    u32::try_from((self.ps_row_effect_deps >> 64) & u128::from(u32::MAX))
+                        .unwrap_or(0),
+                    u16::try_from((self.ps_row_effect_deps >> 96) & u128::from(u16::MAX))
+                        .unwrap_or(0),
+                    u16::try_from((self.ps_row_effect_deps >> 112) & u128::from(u16::MAX))
+                        .unwrap_or(0),
+                )
+            } else {
+                (0, 0, 0, 0)
+            };
         Reflection {
             constant_buffer_table_bind_index: u32::MAX,
             argument_buffer_bind_index: u32::MAX,
             num_constant_buffers: 0,
             num_arguments: 0,
             stage,
-            constant_buffer_slot_mask: 0,
-            sampler_slot_mask: 0,
-            uav_slot_mask: 0,
+            constant_buffer_slot_mask,
+            sampler_slot_mask,
+            uav_slot_mask,
             srv_slot_mask_hi,
             srv_slot_mask_lo,
             num_output_element: self.io.max_output_register,
-            argument_table_qwords: 0,
+            argument_table_qwords,
             writes_uav: u32::from(self.writes_uav)
                 | self.vs_reads_texture_bit
                 | self.ps_non_target_effect_bit,
@@ -809,7 +831,7 @@ fn uses_atomic64_locks(m: &Module<'_>) -> bool {
 /// # Errors
 ///
 /// `DXIL: non-constant eval index` if an eval op's input element ID is not a constant integer.
-fn pull_mode_elements(m: &Module<'_>) -> Result<BTreeSet<u32>, Error> {
+pub(super) fn pull_mode_elements(m: &Module<'_>) -> Result<BTreeSet<u32>, Error> {
     let mut elements = BTreeSet::new();
     for call in dx_op_functions(m).into_iter().flat_map(call_users) {
         if matches!(
@@ -889,6 +911,56 @@ pub fn used_pixel_input_components(
         }
     }
     Some(used)
+}
+
+/// Packs per-row target (bits 0..8) and non-target (bit 8) dependencies into 128 bits.
+pub(super) fn compute_ps_row_effect_deps(
+    entry: &EntryInfo,
+    m: &Module<'_>,
+    valid_targets: u32,
+) -> u128 {
+    let all_nonneg = entry
+        .inputs
+        .iter()
+        .all(|e| e.kind != semantic_kind::ARBITRARY || e.start_row >= 0);
+    if !all_nonneg {
+        return 0;
+    }
+    let mut deps = [0_u16; 14];
+    let mut record = |map: BTreeMap<(u32, u32), u8>, bit: u32| {
+        for ((id, r), mask) in map {
+            if mask == 0 {
+                continue;
+            }
+            if let Some(e) = entry.inputs.iter().find(|e| e.id == id) {
+                let row = e.start_row.cast_unsigned().wrapping_add(r);
+                if let Some(slot) = deps.get_mut(row as usize) {
+                    *slot |= 1_u16 << bit;
+                }
+            }
+        }
+    };
+    let Some(non_target) =
+        super::converter::live_pixel_input_components_for_targets(entry, m, 0xff)
+    else {
+        return 0;
+    };
+    record(non_target, 8);
+    for t in 0..8_u32 {
+        if (valid_targets & (1_u32 << t)) != 0 {
+            let Some(live) =
+                super::converter::live_pixel_input_components_for_targets(entry, m, !(1_u8 << t))
+            else {
+                return 0;
+            };
+            record(live, t);
+        }
+    }
+    let mut packed = 1_u128 << 127;
+    for (row, &d) in deps.iter().enumerate() {
+        packed |= u128::from(d & 0x1ff) << (row * 9);
+    }
+    packed
 }
 
 /// Whether the entry function `name` has `"waveops-include-helper-lanes"`.

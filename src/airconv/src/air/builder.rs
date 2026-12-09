@@ -95,6 +95,16 @@ const PURE: &Attrs = &[
 ];
 /// Derivatives and discard.
 const PLAIN: &Attrs = &[(FN, b"nounwind"), (FN, b"willreturn")];
+/// Screen-space derivatives (`air.dfdx`/`air.dfdy`): read-only, inaccessible memory only.
+const DERIVATIVE: &Attrs = &[
+    (FN, b"convergent"),
+    (FN, b"inaccessiblememonly"),
+    (FN, b"readonly"),
+    (FN, b"mustprogress"),
+    (FN, b"nofree"),
+    (FN, b"nounwind"),
+    (FN, b"willreturn"),
+];
 /// Barriers (the barrier pass declares `air.simdgroup.barrier` with the same list).
 const BARRIER: &Attrs = &[(FN, b"convergent"), (FN, b"nounwind"), (FN, b"willreturn")];
 /// The device-coherent load.
@@ -1090,7 +1100,18 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
         name.extend(self.type_overload_suffix(v.ty(), Signedness::DontCare));
         let mut call = Call::new(self);
         call.push(v.ty(), v);
-        call.finish(&name, v.ty(), PLAIN)
+        let attrs = if crate::module::wave3_opt_enabled() {
+            DERIVATIVE
+        } else {
+            PLAIN
+        };
+        let result = call.finish(&name, v.ty(), attrs)?;
+        if crate::module::wave3_opt_enabled() {
+            let convergent = self.b.cx().enum_attribute(b"convergent", 0)?;
+            // SAFETY: `result` is a call just created; `convergent` is of `self.b.cx()`.
+            unsafe { sys::add_call_site_attribute(result.raw(), FN, convergent) };
+        }
+        Ok(result)
     }
 
     /// `air.discard_fragment` (`CreateDiscard`).

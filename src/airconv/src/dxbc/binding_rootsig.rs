@@ -919,7 +919,14 @@ fn descriptor_index<'cx>(
     offset: u32,
 ) -> Val<'cx> {
     let b = air.builder();
-    b.add(b.sub(index, air.get_int(range)), air.get_int(offset))
+    let idx = b.add(b.sub(index, air.get_int(range)), air.get_int(offset));
+    if crate::module::wave3_opt_enabled() {
+        let tcx = b.cx().tcx();
+        if tcx.int_bits(idx.ty()) == Some(32) {
+            return b.zext(idx, tcx.int(64));
+        }
+    }
+    idx
 }
 
 /// A buffer descriptor's pointer of `handle_ty` and its metadata (`GetBufferDescriptor`).

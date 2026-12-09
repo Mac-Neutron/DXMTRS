@@ -951,7 +951,12 @@ fn pull_vertex_input<'cx>(
         *slot.get_or_insert_with(|| {
             let entry_ptr = b.const_gep1_32(entry_ty, vertex_buffer_table, entry_index);
             let base_addr_ptr = b.struct_gep(entry_ty, entry_ptr, 0);
-            let base_addr = b.aligned_load(tcx.ptr(t.byte, DEVICE), base_addr_ptr, 8);
+            let base_addr_align = if crate::module::wave3_opt_enabled() {
+                16
+            } else {
+                8
+            };
+            let base_addr = b.aligned_load(tcx.ptr(t.byte, DEVICE), base_addr_ptr, base_addr_align);
             b.mark_invariant_load(base_addr);
             let stride_ptr = b.struct_gep(entry_ty, entry_ptr, 1);
             let stride = b.aligned_load(t.int, stride_ptr, 4);
@@ -1140,7 +1145,11 @@ fn load_from_device_buffer<'cx>(
     };
     let bytes = b.gep(air.types().byte, base_addr, &[offset]);
     let typed = b.bitcast(bytes, tcx.ptr(ty, DEVICE));
-    b.aligned_load(ty, b.const_gep1_32(ty, typed, element), align)
+    let load = b.aligned_load(ty, b.const_gep1_32(ty, typed, element), align);
+    if crate::module::wave3_opt_enabled() {
+        b.mark_invariant_load_in_space(load, DEVICE);
+    }
+    load
 }
 
 /// `v` widened to four lanes of `vec4`: the missing ones `zero`, `zero`, `one` (x, y, z, w).
