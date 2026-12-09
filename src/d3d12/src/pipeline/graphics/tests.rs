@@ -742,6 +742,8 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     info.vertex_function = 0x1001;
     info.fragment_function = 0x1002;
     info.rasterization_enabled = 1;
+    info.colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    info.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
 
     crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
     crate::tests::RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
@@ -772,6 +774,23 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     let mut err = 0_u64;
     let pso_depth = dev.create_render_pso(0xD001, &depth_only, seed, &mut err);
     assert_eq!(pso_depth, 0xA100);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+
+    // 2b. Zero-color-write (`color_writes_mask == 0`) bypasses archive lookup and serialization.
+    let mut zero_color = info;
+    zero_color.colors[0].write_mask = WMT_COLOR_WRITE_MASK_NONE;
+    let mut err = 0_u64;
+    let pso_zero_color = dev.create_render_pso(0xD001, &zero_color, seed, &mut err);
+    assert_eq!(pso_zero_color, 0xA100);
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),

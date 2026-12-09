@@ -291,6 +291,10 @@ impl Device {
             && info.rasterization_enabled != 0
             && info.logic_operation_enabled == 0
             && info.support_indirect_command_buffers == 0
+            && crate::pipeline::graphics::compute_color_writes_mask(
+                &info.colors,
+                info.rasterization_enabled,
+            ) != 0
         {
             self.binary_archive.as_ref()
         } else {
@@ -315,6 +319,10 @@ impl Device {
             && info.rasterization_enabled != 0
             && info.logic_operation_enabled == 0
             && info.support_indirect_command_buffers == 0
+            && crate::pipeline::graphics::compute_color_writes_mask(
+                &info.colors,
+                info.rasterization_enabled,
+            ) != 0
         {
             self.binary_archive.as_ref()
         } else {
