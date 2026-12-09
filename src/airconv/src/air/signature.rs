@@ -203,6 +203,9 @@ pub fn create_function<'cx>(
         tcx.literal_struct(&output_tys, true)
     };
     let func = m.add_function(name, tcx.function(ret, &input_tys, false))?;
+    if crate::module::wave3_opt_enabled() {
+        add_entry_pointer_attrs(cx, m, &func, desc, handles)?;
+    }
     let mut entry = vec![
         func.val().as_metadata(),
         cx.md_node(&output_mds),
@@ -249,6 +252,46 @@ pub fn create_function<'cx>(
         cx: PhantomData,
     };
     Ok((func, entry))
+}
+
+/// Attaches `readonly`/`noalias`/`nonnull`/`align` parameter attributes to constant buffer inputs.
+fn add_entry_pointer_attrs(
+    cx: &Context,
+    m: &Module<'_>,
+    func: &Func<'_>,
+    desc: &FunctionSignatureDesc,
+    handles: &Handles,
+) -> Result<(), Error> {
+    let raw = func.val().raw();
+    let add = |param_idx: u32, name: &[u8], val: u64| -> Result<(), Error> {
+        let attr = cx.enum_attribute(name, val)?;
+        // SAFETY: `func` was just created with `param_idx` in range; `attr` is of `cx`.
+        unsafe { sys::add_attribute_at_index(raw, param_idx, attr) };
+        Ok(())
+    };
+    for (i, input) in (0_u32..).zip(desc.inputs()) {
+        let param_idx = 1 + i;
+        match input {
+            FunctionInput::IndirectBuffer(b)
+                if matches!(b.address_space, airconv_ir::binding::AddressSpace::Constant)
+                    && matches!(b.memory_access, MemoryAccess::Read) =>
+            {
+                let align = u64::from(layout::abi_align(m, handles.ty(b.struct_type)?).max(8));
+                add(param_idx, b"readonly", 0)?;
+                add(param_idx, b"noalias", 0)?;
+                add(param_idx, b"nonnull", 0)?;
+                add(param_idx, b"align", align)?;
+            }
+            FunctionInput::Buffer(b)
+                if matches!(b.address_space, airconv_ir::binding::AddressSpace::Constant)
+                    && matches!(b.memory_access, MemoryAccess::Read) =>
+            {
+                add(param_idx, b"readonly", 0)?;
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 /// A metadata tuple made operand by operand (`StreamMDHelper`).

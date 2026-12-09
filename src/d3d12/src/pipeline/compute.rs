@@ -103,16 +103,12 @@ impl Compute {
             info.compute_function = cs_obj.handle();
             info.support_indirect_command_buffers = 1;
             let mut err_handle = 0u64;
-            // SAFETY: `metal` is a live `MTLDevice`; `cs_obj` retains the compute
-            // function referenced by `info`; `err_handle` is a stack out-pointer.
-            let pso_handle = unsafe {
-                create_compute_pipeline_state_with_hint(
-                    metal.handle(),
-                    &raw const info,
-                    self.threadgroup_size,
-                    &raw mut err_handle,
-                )
-            };
+            let pso_handle = dev.create_compute_pso(
+                metal.handle(),
+                &info,
+                self.threadgroup_size,
+                &mut err_handle,
+            );
             drop(cs_obj);
             // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
             let err_obj = unsafe { Obj::adopt(err_handle) };
@@ -298,7 +294,7 @@ pub(super) fn max_threads_hint(threadgroup_size: WMTSize, enabled: bool) -> u32 
 ///
 /// `device` must be a live `MTLDevice`, `info` must point to a valid `WMTComputePipelineInfo`,
 /// and `err_out` must point to writable `u64` storage.
-unsafe fn create_compute_pipeline_state_with_hint(
+pub unsafe fn create_compute_pipeline_state_with_hint(
     device: u64,
     info: *const WMTComputePipelineInfo,
     threadgroup_size: WMTSize,
@@ -431,15 +427,8 @@ unsafe fn initialize_compute(
 
     let info = compute_pipeline_info(cs_obj.handle(), threadgroup_size);
     let mut err_handle = 0u64;
-    // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
-    let pso_handle = unsafe {
-        create_compute_pipeline_state_with_hint(
-            metal.handle(),
-            &raw const info,
-            threadgroup_size,
-            &raw mut err_handle,
-        )
-    };
+    let pso_handle =
+        dev.create_compute_pso(metal.handle(), &info, threadgroup_size, &mut err_handle);
     drop(cs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };

@@ -21,13 +21,13 @@ use dxmt_core::{
 use dxmt_util::{com::ComObject, private_data::PrivateData};
 use rustc_hash::FxHashMap;
 use winemetal_sys::{
-    MTLDevice_newBuffer, MTLDevice_newComputePipelineState, MTLDevice_sampleTimestamps, Obj,
-    sm50::SM50_SHADER_METAL_310,
+    MTLDevice_newBuffer, MTLDevice_newComputePipelineState, MTLDevice_newMeshRenderPipelineState,
+    MTLDevice_newRenderPipelineState, MTLDevice_sampleTimestamps, Obj, sm50::SM50_SHADER_METAL_310,
 };
 use winemetal_wire::{
     MemPtr, WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
     WMTBufferInfo, WMTComputePipelineInfo, WMTFXTemporalDenoisedScalerInfo,
-    WMTFXTemporalScalerInfo,
+    WMTFXTemporalScalerInfo, WMTMeshRenderPipelineInfo, WMTRenderPipelineInfo, WMTSize,
 };
 
 use crate::{
@@ -68,6 +68,7 @@ pub struct Device {
     pub default_depth_stencil_state: Option<Obj>,
     pub depth_stencil_states: dxmt_core::library::DepthStencilCache,
     pub shader_functions: crate::shader_cache::ShaderFunctionCache,
+    pub binary_archive: Option<Arc<crate::shader_cache::BinaryArchiveCache>>,
     pub graphics_psos: Mutex<FxHashMap<u64, crate::pipeline::graphics::CachedGraphicsPso>>,
     pub compute_psos: Mutex<FxHashMap<u64, crate::pipeline::compute::CachedComputePso>>,
     pub events: Option<EventListener>,
@@ -89,6 +90,49 @@ impl ComRefCounted for Device {
     fn com(&self) -> &ComObject {
         &self.com
     }
+}
+
+macro_rules! two_step_pso {
+    ($ba_opt:expr, $info:expr, $err_out:expr, |$arg:ident, $err:ident| $call:expr) => {{
+        if let Some(ba) = $ba_opt {
+            let arch_h = ba.archive_handle();
+            let mut probe_info = *$info;
+            probe_info.binary_archives_for_lookup = MemPtr::from_ptr(&raw const arch_h);
+            probe_info.num_binary_archives_for_lookup = 1;
+            probe_info.fail_on_binary_archive_miss = 1;
+            probe_info.binary_archive_for_serialization = 0;
+            let mut probe_err = 0_u64;
+            let probe_pso = {
+                let $arg = &raw const probe_info;
+                let $err = &raw mut probe_err;
+                $call
+            };
+            // SAFETY: adopts +1 reference returned via `probe_err`, if any.
+            let _ = unsafe { Obj::adopt(probe_err) };
+            if probe_pso != 0 {
+                *$err_out = 0;
+                return probe_pso;
+            }
+            let mut compile_info = *$info;
+            compile_info.binary_archives_for_lookup = MemPtr::NULL;
+            compile_info.num_binary_archives_for_lookup = 0;
+            compile_info.fail_on_binary_archive_miss = 0;
+            compile_info.binary_archive_for_serialization = arch_h;
+            let pso = {
+                let $arg = &raw const compile_info;
+                let $err = &raw mut *$err_out;
+                $call
+            };
+            if pso != 0 {
+                ba.note_added();
+            }
+            pso
+        } else {
+            let $arg = &raw const *$info;
+            let $err = &raw mut *$err_out;
+            $call
+        }
+    }};
 }
 
 impl Device {
@@ -117,6 +161,7 @@ impl Device {
             default_depth_stencil_state: None,
             depth_stencil_states: dxmt_core::library::DepthStencilCache::default(),
             shader_functions: crate::shader_cache::ShaderFunctionCache::new(),
+            binary_archive: None,
             graphics_psos: Mutex::new(FxHashMap::default()),
             compute_psos: Mutex::new(FxHashMap::default()),
             events: None,
@@ -204,5 +249,52 @@ impl Device {
     #[must_use]
     pub fn format_capability(&self, format: u32) -> u32 {
         self.formats.get(&format).copied().unwrap_or(0)
+    }
+
+    /// Creates a `MTLRenderPipelineState`, probing `self.binary_archive` lock-free first.
+    pub fn create_render_pso(
+        &self,
+        metal_handle: u64,
+        info: &WMTRenderPipelineInfo,
+        err_out: &mut u64,
+    ) -> u64 {
+        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+            // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
+            unsafe { MTLDevice_newRenderPipelineState(metal_handle, arg, err) }
+        })
+    }
+
+    /// Creates a mesh `MTLRenderPipelineState`, probing `self.binary_archive` lock-free first.
+    pub fn create_mesh_pso(
+        &self,
+        metal_handle: u64,
+        info: &WMTMeshRenderPipelineInfo,
+        err_out: &mut u64,
+    ) -> u64 {
+        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+            // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
+            unsafe { MTLDevice_newMeshRenderPipelineState(metal_handle, arg, err) }
+        })
+    }
+
+    /// Creates a `MTLComputePipelineState`, probing `self.binary_archive` lock-free first.
+    pub fn create_compute_pso(
+        &self,
+        metal_handle: u64,
+        info: &WMTComputePipelineInfo,
+        threadgroup_size: WMTSize,
+        err_out: &mut u64,
+    ) -> u64 {
+        two_step_pso!(self.binary_archive.as_ref(), info, err_out, |arg, err| {
+            // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
+            unsafe {
+                crate::pipeline::compute::create_compute_pipeline_state_with_hint(
+                    metal_handle,
+                    arg,
+                    threadgroup_size,
+                    err,
+                )
+            }
+        })
     }
 }

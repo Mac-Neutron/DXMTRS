@@ -6,19 +6,20 @@ use core::{
     ffi::c_void,
     mem::{size_of, zeroed},
     ptr,
-    sync::atomic::{AtomicU64, Ordering},
+    sync::atomic::{AtomicU32, AtomicU64, Ordering},
 };
 use std::{
     ffi::CString,
-    sync::{Arc, LazyLock, Mutex, Once},
+    sync::{Arc, LazyLock, Mutex, Once, PoisonError},
 };
 
 use airconv_ir::container::Container;
-use dxmt_core::{shader::Entry, shader_cache::Store};
+use dxmt_core::{library, shader::Entry, shader_cache::Store};
 use dxmt_util::{sha1::Sha1, sync::lock};
 use rustc_hash::FxHashMap;
 use winemetal_sys::{
-    DispatchData_alloc_init, DispatchData_copyBytes, Obj,
+    DispatchData_alloc_init, DispatchData_copyBytes, MTLBinaryArchive_serialize,
+    MTLDevice_newBinaryArchive, Obj, WMTGetOSVersion,
     sm50::{
         AIRCONV_VERSION, MtlShaderReflection, SM50_SHADER_COMMON, SM50_SHADER_IA_INPUT_LAYOUT,
         SM50_SHADER_PSO_GEOMETRY_SHADER, SM50_SHADER_PSO_PIXEL_SHADER, SM50_SHADER_PSO_TESSELLATOR,
@@ -741,6 +742,151 @@ pub fn log_counters() {
     crate::info!(
         "d3d12 shader cache: functions {fh} hit {fm} missed, reflections {rh} hit {rm} missed"
     );
+}
+
+fn host_fs_path(path: &str) -> String {
+    #[cfg(windows)]
+    if path.starts_with('/') {
+        return format!("Z:{path}");
+    }
+    path.to_owned()
+}
+
+/// Persistent `MTLBinaryArchive` cache storing compiled AGX machine-code PSOs across runs.
+pub struct BinaryArchiveCache {
+    archive: Obj,
+    path: String,
+    dirty_entries: AtomicU32,
+    flush_lock: Mutex<u64>,
+}
+
+impl BinaryArchiveCache {
+    /// Opens an existing persistent `MTLBinaryArchive` or creates an empty one.
+    #[must_use]
+    pub fn open(mtl_device_handle: u64, metal_version: u32) -> Option<Arc<Self>> {
+        let (mut major, mut minor, mut patch) = (0_u64, 0_u64, 0_u64);
+        // SAFETY: all three pointers reference valid stack locals.
+        unsafe { WMTGetOSVersion(&raw mut major, &raw mut minor, &raw mut patch) };
+        let archive_path = dxmt_core::shader_cache::binary_archive_path(
+            metal_version,
+            cache_version(),
+            (major, minor, patch),
+        )?;
+        Self::open_at_path(mtl_device_handle, archive_path)
+    }
+
+    pub fn open_at_path(mtl_device_handle: u64, path: String) -> Option<Arc<Self>> {
+        let c_path = CString::new(path.as_str()).ok()?;
+        let fs_path = host_fs_path(&path);
+        let archive = if std::path::Path::new(&fs_path).exists() {
+            let mut err_handle = 0_u64;
+            // SAFETY: `mtl_device_handle` is a live `MTLDevice`; `c_path` and `err_handle` are valid.
+            let raw = unsafe {
+                MTLDevice_newBinaryArchive(mtl_device_handle, c_path.as_ptr(), &raw mut err_handle)
+            };
+            // SAFETY: adopts +1 reference returned via `err_handle`, if any.
+            let err_obj = unsafe { Obj::adopt(err_handle) };
+            // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+            if let Some(loaded) = unsafe { Obj::adopt(raw) } {
+                loaded
+            } else {
+                let msg = err_obj
+                    .as_ref()
+                    .map_or_else(String::new, library::description);
+                crate::warn!("Failed to open MTLBinaryArchive at {path}: {msg}");
+                let _ = std::fs::remove_file(&fs_path);
+                let mut empty_err = 0_u64;
+                // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
+                let raw_empty = unsafe {
+                    MTLDevice_newBinaryArchive(mtl_device_handle, ptr::null(), &raw mut empty_err)
+                };
+                // SAFETY: adopts +1 reference returned via `empty_err`, if any.
+                let _ = unsafe { Obj::adopt(empty_err) };
+                // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+                unsafe { Obj::adopt(raw_empty) }?
+            }
+        } else {
+            let mut empty_err = 0_u64;
+            // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
+            let raw_empty = unsafe {
+                MTLDevice_newBinaryArchive(mtl_device_handle, ptr::null(), &raw mut empty_err)
+            };
+            // SAFETY: adopts +1 reference returned via `empty_err`, if any.
+            let _ = unsafe { Obj::adopt(empty_err) };
+            // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+            unsafe { Obj::adopt(raw_empty) }?
+        };
+        Some(Arc::new(Self {
+            archive,
+            path,
+            dirty_entries: AtomicU32::new(0),
+            flush_lock: Mutex::new(0),
+        }))
+    }
+
+    /// Raw handle of the underlying `MTLBinaryArchive`.
+    #[must_use]
+    pub const fn archive_handle(&self) -> u64 {
+        self.archive.handle()
+    }
+
+    /// Records a newly inserted pipeline and flushes asynchronously at every 512 entries.
+    pub fn note_added(&self) {
+        let prev = self.dirty_entries.fetch_add(1, Ordering::Relaxed);
+        if prev.wrapping_add(1) >= 512 {
+            self.flush_if_dirty(false);
+        }
+    }
+
+    /// Serializes pending additions atomically to disk when `dirty_entries > 0`.
+    pub fn flush_if_dirty(&self, blocking: bool) {
+        let mut seq_guard = if blocking {
+            self.flush_lock
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+        } else if let Ok(g) = self.flush_lock.try_lock() {
+            g
+        } else {
+            return;
+        };
+        let dirty = self.dirty_entries.swap(0, Ordering::AcqRel);
+        if dirty == 0 {
+            return;
+        }
+        let seq = *seq_guard;
+        *seq_guard = seq.wrapping_add(1);
+        let tmp_path = format!("{}.tmp.{}.{}", self.path, std::process::id(), seq);
+        if let Ok(c_tmp) = CString::new(tmp_path.as_str()) {
+            let mut err_handle = 0_u64;
+            // SAFETY: `self.archive` is a live `MTLBinaryArchive`; `c_tmp` and `err_handle` are valid.
+            unsafe {
+                MTLBinaryArchive_serialize(
+                    self.archive.handle(),
+                    c_tmp.as_ptr(),
+                    &raw mut err_handle,
+                );
+            }
+            // SAFETY: adopts +1 reference returned via `err_handle`, if any.
+            let err_obj = unsafe { Obj::adopt(err_handle) };
+            let tmp_fs = host_fs_path(&tmp_path);
+            let dst_fs = host_fs_path(&self.path);
+            if let Some(err) = err_obj {
+                crate::warn!(
+                    "Failed to serialize MTLBinaryArchive: {}",
+                    library::description(&err)
+                );
+                let _ = std::fs::remove_file(&tmp_fs);
+                self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
+            } else if let Err(err) = std::fs::rename(&tmp_fs, &dst_fs) {
+                crate::warn!("Failed to commit serialized MTLBinaryArchive: {err}");
+                let _ = std::fs::remove_file(&tmp_fs);
+                self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
+            }
+        } else {
+            self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
+        }
+        drop(seq_guard);
+    }
 }
 
 #[cfg(test)]

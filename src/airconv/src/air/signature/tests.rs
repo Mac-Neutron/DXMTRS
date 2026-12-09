@@ -269,7 +269,7 @@ fn top_level_texture_sampler_buffer_metadata() {
     metadata::add_entry(&m, c"air.fragment", entry);
     let text = String::from_utf8_lossy(&m.print()).into_owned();
     let line = "declare void @main(ptr addrspace(1), ptr addrspace(1), ptr addrspace(1), \
-                ptr addrspace(1), ptr addrspace(2), ptr addrspace(2))";
+                ptr addrspace(1), ptr addrspace(2), ptr addrspace(2) readonly)";
     assert!(text.contains(line), "{text}");
     let md = named(&text, "air.fragment");
     for (slot, name) in [

@@ -488,12 +488,18 @@ fn with_error<T: Message>(
     (object, unsafe { Retained::retain(error) })
 }
 
+/// Serializes mutations (`addFunction...` / `serializeToURL:`) to an `MTLBinaryArchive`.
+static ARCHIVE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Adds the functions of a pipeline to the serialisation archive, whatever the result.
 fn add_functions(
     handle: u64,
     add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>, &mut *mut NSError) -> bool,
 ) {
     if let Some(archive) = archive(handle) {
+        let _guard = ARCHIVE_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         let mut error: *mut NSError = ptr::null_mut();
         add(archive, &mut error);
     }
@@ -1050,6 +1056,9 @@ pub unsafe extern "C-unwind" fn mtl_binary_archive_serialize(args: *mut c_void) 
     let url = file_url(string_from_c_str(path).as_deref());
     let mut error: *mut NSError = ptr::null_mut();
     if let Some(archive) = archive(p.archive) {
+        let _guard = ARCHIVE_WRITE_LOCK
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         archive.serialize_to_url(url.as_deref(), &mut error);
     }
     // SAFETY: `error` is null or the autoreleased error the send set.

@@ -25,7 +25,6 @@ use dxmt_util::{
 };
 use rustc_hash::FxHasher;
 use winemetal_sys::{
-    MTLDevice_newMeshRenderPipelineState, MTLDevice_newRenderPipelineState,
     MTLDevice_supportsFamily, Obj,
     sm50::{
         MTL_TESSELLATOR_OUTPUT_TRIANGLE_CW, MTL_TESSELLATOR_TRIANGLE_CCW, MtlShaderReflection,
@@ -212,11 +211,7 @@ impl GraphicsIcbRecipe {
         info.vertex_function = vs_obj.handle();
         info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
         let mut err_handle = 0u64;
-        // SAFETY: `metal` is a live `MTLDevice`; `vs_obj` and `ps_obj` retain the shader
-        // functions referenced by `info`, and `err_handle` is a stack out-pointer.
-        let pso_handle = unsafe {
-            MTLDevice_newRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
-        };
+        let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
         drop(ps_obj);
         drop(vs_obj);
         // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
@@ -467,15 +462,7 @@ impl Graphics {
             info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
             info.support_indirect_command_buffers = 1;
             let mut err_handle = 0u64;
-            // SAFETY: `metal` is a live `MTLDevice`; `vs_obj` and `ps_obj` retain the Metal
-            // functions referenced by `info`; `err_handle` is a stack out-pointer.
-            let pso_handle = unsafe {
-                MTLDevice_newRenderPipelineState(
-                    metal.handle(),
-                    &raw const info,
-                    &raw mut err_handle,
-                )
-            };
+            let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
             drop(ps_obj);
             drop(vs_obj);
             // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
@@ -1404,10 +1391,7 @@ unsafe fn compile_geometry_variant(
             strip,
         ));
     let mut err_handle = 0u64;
-    // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
-    let pso_handle = unsafe {
-        MTLDevice_newMeshRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
-    };
+    let pso_handle = dev.create_mesh_pso(metal.handle(), &info, &mut err_handle);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
     // SAFETY: `pso_handle` is 0 or a newly retained `MTLRenderPipelineState` handle.
@@ -1523,14 +1507,7 @@ unsafe fn compile_tessellation_variant(
     let mut err_handle = 0u64;
     let pso_handle = {
         let _guard = lock(&TS_GLOBAL_MUTEX);
-        // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
-        unsafe {
-            MTLDevice_newMeshRenderPipelineState(
-                metal.handle(),
-                &raw const info,
-                &raw mut err_handle,
-            )
-        }
+        dev.create_mesh_pso(metal.handle(), &info, &mut err_handle)
     };
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.
     let err_obj = unsafe { Obj::adopt(err_handle) };
@@ -2303,10 +2280,7 @@ unsafe fn build_vertex_pso(
     info.immutable_vertex_buffers = IMMUTABLE_VERTEX_BUFFERS;
     info.immutable_fragment_buffers = IMMUTABLE_ROOT_BUFFERS;
     let mut err_handle = 0u64;
-    // SAFETY: `metal` is a live `MTLDevice`; `info` and `err_handle` are valid for the call.
-    let pso_handle = unsafe {
-        MTLDevice_newRenderPipelineState(metal.handle(), &raw const info, &raw mut err_handle)
-    };
+    let pso_handle = dev.create_render_pso(metal.handle(), &info, &mut err_handle);
     drop(ps_obj);
     drop(vs_obj);
     // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.

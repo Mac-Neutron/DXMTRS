@@ -4755,6 +4755,8 @@ impl Queue {
         if handed {
             let fg = lock(&self.frame_gen);
             fg.notify();
+        } else {
+            presenter.request_drawable_prefetch();
         }
         S_OK
     }

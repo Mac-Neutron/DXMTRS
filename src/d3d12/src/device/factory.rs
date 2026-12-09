@@ -55,6 +55,9 @@ const D3D12_DRIVER_MATCHING_IDENTIFIER_UNSUPPORTED_TYPE: u32 = 1;
 
 impl Drop for Device {
     fn drop(&mut self) {
+        if let Some(ba) = self.binary_archive.take() {
+            ba.flush_if_dirty(true);
+        }
         // Release every Metal object held by a cache while the MTLDevice that owns it is alive.
         self.shader_functions.clear();
         self.graphics_psos
@@ -187,6 +190,7 @@ pub unsafe fn create(
         supports_apple7,
     );
     let advertise_numa = settings().enabled(Flags::ADVERTISE_NUMA);
+    let binary_archive = crate::shader_cache::BinaryArchiveCache::open(h, metal_version);
 
     let mut dev_residency = residency::Residency::new();
     dev_residency.set = Some(residency_set);
@@ -215,6 +219,7 @@ pub unsafe fn create(
         default_depth_stencil_state,
         depth_stencil_states: dxmt_core::library::DepthStencilCache::default(),
         shader_functions: crate::shader_cache::ShaderFunctionCache::new(),
+        binary_archive,
         graphics_psos: Mutex::new(FxHashMap::default()),
         compute_psos: Mutex::new(FxHashMap::default()),
         events: Some(EventListener::new()),

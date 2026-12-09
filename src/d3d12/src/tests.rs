@@ -1,9 +1,10 @@
 use core::{
     alloc::{GlobalAlloc, Layout},
     cell::Cell,
-    ffi::c_void,
+    ffi::{CStr, c_char, c_void},
     mem::size_of,
     ptr,
+    sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering},
 };
 use std::alloc::System;
 
@@ -87,6 +88,61 @@ extern "C-unwind" fn fake_nsstring_string(_data: *const core::ffi::c_char, _enco
 #[unsafe(export_name = "WMTGetWsiHooks")]
 extern "C-unwind" fn fake_wmt_get_wsi_hooks() -> *const core::ffi::c_void {
     core::ptr::null()
+}
+
+pub static BINARY_ARCHIVE_SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static SIMULATE_ARCHIVE_PROBE_MISS: AtomicBool = AtomicBool::new(false);
+pub static LAST_RENDER_COMPILE_ARCHIVE: AtomicU64 = AtomicU64::new(0);
+pub static RENDER_PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static RENDER_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(export_name = "WMTGetOSVersion")]
+extern "C-unwind" fn fake_wmt_get_os_version(major: *mut u64, minor: *mut u64, patch: *mut u64) {
+    if !major.is_null() {
+        // SAFETY: test caller passed a writable `major` local.
+        unsafe { *major = 15 };
+    }
+    if !minor.is_null() {
+        // SAFETY: test caller passed a writable `minor` local.
+        unsafe { *minor = 0 };
+    }
+    if !patch.is_null() {
+        // SAFETY: test caller passed a writable `patch` local.
+        unsafe { *patch = 0 };
+    }
+}
+
+#[unsafe(export_name = "MTLDevice_newBinaryArchive")]
+extern "C-unwind" fn fake_new_binary_archive(
+    _device: u64,
+    _url: *const c_char,
+    err_out: *mut u64,
+) -> u64 {
+    if !err_out.is_null() {
+        // SAFETY: `err_out` is a writable stack pointer.
+        unsafe { *err_out = 0 };
+    }
+    0xC100
+}
+
+#[unsafe(export_name = "MTLBinaryArchive_serialize")]
+extern "C-unwind" fn fake_binary_archive_serialize(
+    _archive: u64,
+    url: *const c_char,
+    err_out: *mut u64,
+) {
+    BINARY_ARCHIVE_SERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+    if !err_out.is_null() {
+        // SAFETY: `err_out` is a writable stack pointer.
+        unsafe { *err_out = 0 };
+    }
+    if !url.is_null() {
+        // SAFETY: `url` is a valid NUL-terminated C string from `BinaryArchiveCache`.
+        let raw = unsafe { CStr::from_ptr(url) };
+        if let Ok(path) = raw.to_str() {
+            let _ = std::fs::write(path, b"ARCHIVE");
+        }
+    }
 }
 
 use super::{

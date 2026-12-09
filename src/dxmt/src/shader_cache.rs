@@ -176,6 +176,45 @@ pub fn path(
     Some(format!("{folder}shaders_{metal_version}.db"))
 }
 
+/// Persistent `MTLBinaryArchive` path for `metal_version`, translator `version`, and `os_version`.
+///
+/// Returns `None` when `DXMT_SHADER_CACHE == "0"` or `DXMT_BINARY_ARCHIVE == "0"`.
+#[must_use]
+pub fn binary_archive_path(
+    metal_version: u32,
+    version: u64,
+    os_version: (u64, u64, u64),
+) -> Option<String> {
+    if std::env::var("DXMT_SHADER_CACHE").ok().as_deref() == Some("0")
+        || std::env::var("DXMT_BINARY_ARCHIVE").ok().as_deref() == Some("0")
+    {
+        return None;
+    }
+    let env_folder = std::env::var("DXMT_SHADER_CACHE_PATH").ok();
+    let cache_exe = cache_exe_name();
+    let mut folder = match env_folder.as_deref() {
+        Some(folder) if folder.starts_with('/') => folder.to_owned(),
+        _ => format!("dxmt/{cache_exe}/"),
+    };
+    while folder.len() > 1 && folder.ends_with('/') {
+        folder.pop();
+    }
+    #[cfg(windows)]
+    let fs_folder = if folder.starts_with('/') {
+        format!("Z:{folder}")
+    } else {
+        folder.clone()
+    };
+    #[cfg(not(windows))]
+    let fs_folder = folder.clone();
+    let _ = std::fs::create_dir_all(&fs_folder);
+    let (major, minor, patch) = os_version;
+    let sep = if folder == "/" { "" } else { "/" };
+    Some(format!(
+        "{folder}{sep}pipelines_{metal_version}_{version:016x}_{major}_{minor}_{patch}.bin"
+    ))
+}
+
 crate::seam_export! {
     /// A store for `metal_version`, writer opened first, then reader.
     ///

@@ -938,7 +938,12 @@ fn buffer_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let field = |i: u32, ty: Ty| {
         let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
-        let load = b.aligned_load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]), 8);
+        let align = if i == 0 { 16 } else { 8 };
+        let load = b.aligned_load(
+            ty,
+            b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]),
+            align,
+        );
         b.mark_invariant_load(load);
         load
     };
@@ -993,7 +998,12 @@ fn sampler_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let field = |i: u32, ty: Ty| {
         let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
-        let load = b.aligned_load(ty, b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]), 8);
+        let align = if i == 0 { 16 } else { 8 };
+        let load = b.aligned_load(
+            ty,
+            b.gep(descriptor_ty, cast, &[idx, air.get_int(i)]),
+            align,
+        );
         b.mark_invariant_load(load);
         load
     };
@@ -1029,7 +1039,12 @@ fn texture_descriptor<'cx>(
     let idx = descriptor_index(air, index, range, offset);
     let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
     let field = b.gep(descriptor_ty, cast, &[idx, air.get_int(handle_field)]);
-    let handle = b.aligned_load(handle_ty, b.pointer_cast(field, tcx.ptr(handle_ty, 2)), 8);
+    let handle_align = if handle_field == 0 { 16 } else { 8 };
+    let handle = b.aligned_load(
+        handle_ty,
+        b.pointer_cast(field, tcx.ptr(handle_ty, 2)),
+        handle_align,
+    );
     b.mark_invariant_load(handle);
     let cast = b.pointer_cast(heap, tcx.ptr(descriptor_ty, 2));
     let metadata = b.aligned_load(long, b.gep(descriptor_ty, cast, &[idx, air.get_int(1)]), 8);

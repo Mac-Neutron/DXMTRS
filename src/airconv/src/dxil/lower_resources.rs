@@ -39,6 +39,8 @@ const ATOMIC64_LOCKS: u32 = 1 << 16;
 const DEVICE: u32 = 1;
 /// Same-element `StructuredBuffer` cached pointer metadata attachment.
 const MD_STRUCT_ELEM: &[u8] = b"dxmt.struct_elem";
+/// Same-base `ByteAddressBuffer` coalesced load PHI metadata attachment.
+const MD_RAW_SHARED: &[u8] = b"dxmt.raw.shared";
 
 impl<'cx> Lowering<'_, 'cx> {
     /// The resource operations (`LowerResource`).
@@ -167,6 +169,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 if let Some(shared) =
                     self.try_shared_struct_buffer_load(call, &view, mask, align)?
                 {
+                    return Ok(Some(shared));
+                }
+                if let Some(shared) = self.try_shared_raw_buffer_load(call, &view, mask, align)? {
                     return Ok(Some(shared));
                 }
                 let offset = byte_offset(2)?;
@@ -785,6 +790,216 @@ impl<'cx> Lowering<'_, 'cx> {
         }
 
         Ok(None)
+    }
+
+    /// Shares a single hoisted bounds check across same-base `ByteAddressBuffer` loads.
+    fn try_shared_raw_buffer_load(
+        &self,
+        call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        mask: u32,
+        alignment: Option<u32>,
+    ) -> Result<Option<Val<'cx>>, Error> {
+        if !crate::module::wave3_opt_enabled() || bounds::off() || bounds::per_component() {
+            return Ok(None);
+        }
+        let cx = self.cx();
+        if let Some(precomputed) = take_value_md(cx, call.raw(), MD_RAW_SHARED)? {
+            return Ok(Some(precomputed));
+        }
+        if view.resource.kind != resource_kind::RAW_BUFFER
+            || view
+                .resource
+                .flags
+                .contains(ResourceFlags::GLOBALLY_COHERENT)
+            || mask == 0
+        {
+            return Ok(None);
+        }
+        let tcx = self.tcx();
+        let first_ty = call.ty();
+        let Some(first_elem) = tcx.field(first_ty, 0) else {
+            return Ok(None);
+        };
+        let first_elem_bytes = primitive_bits(tcx, first_elem) / 8;
+        if first_elem_bytes == 0 {
+            return Ok(None);
+        }
+        let first_count = 32 - mask.leading_zeros();
+        let Some(first_bytes) = first_count.checked_mul(first_elem_bytes) else {
+            return Ok(None);
+        };
+        let Some((base_val, first_off, first_is_or)) =
+            split_raw_base_offset(cx, self.arg(call, 2)?)
+        else {
+            return Ok(None);
+        };
+        let Some(first_end) = first_off.checked_add(first_bytes) else {
+            return Ok(None);
+        };
+        let mut specs = vec![RawLoadSpec {
+            call,
+            ty: first_ty,
+            elem: first_elem,
+            c_off: first_off,
+            is_or: first_is_or,
+            mask,
+            raw_align: alignment.unwrap_or(first_elem_bytes),
+            end_bytes: first_end,
+        }];
+        let check_writes = view.cls == resource_class::UAV || self.dxil.writes_uav;
+        let kind_raw = md_kind(cx, MD_RAW_SHARED);
+        // SAFETY: `call` is a live instruction in a basic block.
+        let mut cur = unsafe { sys::get_next_instruction(call.raw()) };
+        while !cur.is_null() && specs.len() < 32 {
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let next = unsafe { sys::get_next_instruction(cur) };
+            if check_writes && is_raw_load_barrier(cur) {
+                break;
+            }
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
+            if is_call
+                && op_code(cur) == op::RAW_BUFFER_LOAD
+                && !has_md(cur, kind_raw)
+                && let Ok(other_call) = super::lower::lift(cx, cur)
+                && let Ok(other_view) = self.handle(other_call, 1)
+                && other_view.cls == view.cls
+                && other_view.range == view.range
+                && other_view.index.raw() == view.index.raw()
+                && other_view.resource.kind == resource_kind::RAW_BUFFER
+                && let other_mask = const_arg(other_call, 4, 0xf)
+                && other_mask != 0
+                && let Ok(other_off_val) = self.arg(other_call, 2)
+                && let Some((other_base, other_off, other_is_or)) =
+                    split_raw_base_offset(cx, other_off_val)
+                && other_base.raw() == base_val.raw()
+                && let Some(other_elem) = tcx.field(other_call.ty(), 0)
+                && let other_elem_bytes = primitive_bits(tcx, other_elem) / 8
+                && other_elem_bytes > 0
+                && let other_count = 32 - other_mask.leading_zeros()
+                && let Some(other_bytes) = other_count.checked_mul(other_elem_bytes)
+                && let Some(other_end) = other_off.checked_add(other_bytes)
+            {
+                specs.push(RawLoadSpec {
+                    call: other_call,
+                    ty: other_call.ty(),
+                    elem: other_elem,
+                    c_off: other_off,
+                    is_or: other_is_or,
+                    mask: other_mask,
+                    raw_align: const_arg(other_call, 5, 1),
+                    end_bytes: other_end,
+                });
+            }
+            cur = next;
+        }
+        if specs.len() < 2 {
+            return Ok(None);
+        }
+        let max_end = specs.iter().map(|s| s.end_bytes).max().unwrap_or(0);
+        if max_end == 0 || max_end > 8192 {
+            return Ok(None);
+        }
+        let Some(buffer) = self.buffer(view)? else {
+            return Ok(None);
+        };
+        if buffer.global_coherent {
+            return Ok(None);
+        }
+        let Some(metadata) = buffer.metadata else {
+            return Ok(None);
+        };
+        if metadata.const_u64() == Some(0xffff_ffff) {
+            return Ok(None);
+        }
+        let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
+        let all_ok = self.in_bounds(metadata, base_val, max_end);
+        let b = self.b();
+        let head = self.insert_block()?;
+        let done = super::lower::split(head, call);
+        // SAFETY: `head`'s branch to `done` is immediately replaced by `cond_br` below.
+        unsafe { super::lower::erase_terminator(head) };
+        let fast_bb = done.insert_before(cx, c"raw.fast");
+        let slow_bb = done.insert_before(cx, c"raw.slow");
+        {
+            let mut idom = self.caches.idom.borrow_mut();
+            idom.insert(done.raw(), head.raw());
+            idom.insert(fast_bb.raw(), head.raw());
+            idom.insert(slow_bb.raw(), head.raw());
+        }
+        b.position_at_end(head);
+        b.cond_br(all_ok, fast_bb, slow_bb);
+
+        b.position_at_end(fast_bb);
+        let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(DEVICE);
+        let i8_ty = tcx.int(8);
+        let i64_ty = tcx.int(64);
+        let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
+        let base_ptr_i8 = b.gep(i8_ty, bytes, &[b.zext(base_val, i64_ty)]);
+        let mode = BufferLoadMode {
+            global_coherent: false,
+            invariant,
+        };
+        let mut fast_vals = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let ptr_i8 = if spec.c_off == 0 {
+                base_ptr_i8
+            } else {
+                b.gep(
+                    i8_ty,
+                    base_ptr_i8,
+                    &[cx.const_int(i64_ty, u64::from(spec.c_off), false)],
+                )
+            };
+            let base = b.bitcast(ptr_i8, tcx.ptr(spec.elem, space));
+            fast_vals.push(self.load_from_base(
+                spec.ty,
+                spec.elem,
+                base,
+                spec.mask,
+                sanitize_buffer_alignment(spec.raw_align),
+                &mode,
+            )?);
+        }
+        b.br(done);
+
+        b.position_at_end(slow_bb);
+        let mut slow_vals = Vec::with_capacity(specs.len());
+        for spec in &specs {
+            let offset = if spec.c_off == 0 {
+                base_val
+            } else if spec.is_or {
+                b.or(base_val, self.int(spec.c_off))
+            } else {
+                b.add(base_val, self.int(spec.c_off))
+            };
+            slow_vals.push(self.buffer_load_with_descriptor(
+                spec.call,
+                &buffer,
+                offset,
+                spec.mask,
+                Some(spec.raw_align),
+                invariant,
+            )?);
+        }
+        b.br(done);
+
+        b.position_before(call);
+        let mut first_phi = None;
+        for (i, ((spec, fast_val), slow_val)) in
+            specs.iter().zip(fast_vals).zip(slow_vals).enumerate()
+        {
+            let phi = b.phi(spec.ty);
+            b.add_incoming(phi, fast_val, fast_bb);
+            b.add_incoming(phi, slow_val, slow_bb);
+            if i == 0 {
+                first_phi = Some(phi);
+            } else {
+                attach_value_md(cx, spec.call.raw(), kind_raw, phi);
+            }
+        }
+        Ok(first_phi)
     }
 
     /// Scans forward in `call`'s basic block for matching same-element `StructuredBuffer` loads.
@@ -2439,7 +2654,165 @@ const fn clone_texture_descriptor<'cx>(d: &TextureDescriptor<'cx>) -> TextureDes
     }
 }
 
-/// Splits an `add nuw i32 %base, C` instruction with `0 < C <= 65536` and dynamic `%base`.
+/// One `ByteAddressBuffer` load collected for hoisted bounds coalescing.
+struct RawLoadSpec<'cx> {
+    call: Val<'cx>,
+    ty: crate::llvm::Ty,
+    elem: crate::llvm::Ty,
+    c_off: u32,
+    is_or: bool,
+    mask: u32,
+    raw_align: u32,
+    end_bytes: u32,
+}
+
+/// Whether `inst` may write or synchronize memory across UAV/raw buffer operations.
+fn is_raw_load_barrier(inst: sys::ValueRef) -> bool {
+    // SAFETY: `inst` is a live instruction of the basic block.
+    if !unsafe { sys::is_a_store_inst(inst) }.is_null()
+        // SAFETY: as above.
+        || !unsafe { sys::is_a_atomic_cmp_xchg_inst(inst) }.is_null()
+        // SAFETY: as above.
+        || !unsafe { sys::is_a_atomic_rmw_inst(inst) }.is_null()
+        // SAFETY: as above.
+        || unsafe { sys::get_instruction_opcode(inst) } == sys::FENCE
+    {
+        return true;
+    }
+    // SAFETY: `inst` is a live instruction of the basic block.
+    if !unsafe { sys::is_a_call_inst(inst) }.is_null() {
+        return matches!(
+            op_code(inst),
+            op::RAW_BUFFER_STORE
+                | op::BUFFER_STORE
+                | op::TEXTURE_STORE
+                | op::ATOMIC_BIN_OP
+                | op::ATOMIC_COMPARE_EXCHANGE
+                | op::BARRIER
+                | op::BARRIER_BY_MEMORY_TYPE
+                | op::BARRIER_BY_MEMORY_HANDLE
+        );
+    }
+    false
+}
+
+/// Conservative bitmask of low bits guaranteed to be zero in an `i32` value.
+fn known_low_zero_mask(val: sys::ValueRef, depth: u32) -> u32 {
+    if depth == 0 || val.is_null() {
+        return 0;
+    }
+    // SAFETY: `val` is a live value of the module.
+    if !unsafe { sys::is_a_constant_int(val) }.is_null() {
+        // SAFETY: `val` is verified to be a `ConstantInt`.
+        let z = unsafe { sys::const_int_get_z_ext_value(val) };
+        return u32::try_from(z & u64::from(u32::MAX)).map_or(0, |v| !v);
+    }
+    // SAFETY: `val` is a live value of the module.
+    if unsafe { sys::is_a_instruction(val) }.is_null() {
+        return 0;
+    }
+    // SAFETY: `val` is a live instruction.
+    if unsafe { sys::get_num_operands(val) } < 2 {
+        return 0;
+    }
+    // SAFETY: `val` is a live instruction.
+    let op = unsafe { sys::get_instruction_opcode(val) };
+    // SAFETY: `val` has at least 2 operands.
+    let lhs = unsafe { sys::get_operand(val, 0) };
+    // SAFETY: `val` has at least 2 operands.
+    let rhs = unsafe { sys::get_operand(val, 1) };
+    match op {
+        sys::SHL => {
+            if let Some(k) = const_i32_val(rhs)
+                && (1..32).contains(&k)
+            {
+                ((1_u32 << k) - 1) | known_low_zero_mask(lhs, depth - 1).wrapping_shl(k)
+            } else {
+                0
+            }
+        }
+        sys::AND => known_low_zero_mask(lhs, depth - 1) | known_low_zero_mask(rhs, depth - 1),
+        sys::OR | sys::XOR => {
+            known_low_zero_mask(lhs, depth - 1) & known_low_zero_mask(rhs, depth - 1)
+        }
+        sys::MUL => {
+            if let Some(s) = const_i32_val(rhs).or_else(|| const_i32_val(lhs))
+                && s != 0
+            {
+                let tz = s.trailing_zeros();
+                if tz == 0 { 0 } else { (1_u32 << tz) - 1 }
+            } else {
+                0
+            }
+        }
+        _ => 0,
+    }
+}
+
+/// Splits a binary op with one non-constant `i32` operand and one constant `i32` operand.
+fn split_commuted_i32_const(
+    cx: &crate::llvm::Context,
+    lhs_raw: sys::ValueRef,
+    rhs_raw: sys::ValueRef,
+) -> Option<(Val<'_>, u32)> {
+    // SAFETY: `lhs_raw` and `rhs_raw` are live values.
+    let lhs_is_const = !unsafe { sys::is_a_constant_int(lhs_raw) }.is_null();
+    // SAFETY: `rhs_raw` is a live value.
+    let rhs_is_const = !unsafe { sys::is_a_constant_int(rhs_raw) }.is_null();
+    let (base_raw, c_off) = if !lhs_is_const && let Some(c) = const_i32_val(rhs_raw) {
+        (lhs_raw, c)
+    } else if !rhs_is_const && let Some(c) = const_i32_val(lhs_raw) {
+        (rhs_raw, c)
+    } else {
+        return None;
+    };
+    let base_val = super::lower::lift(cx, base_raw).ok()?;
+    if cx.tcx().int_bits(base_val.ty()) != Some(32) {
+        return None;
+    }
+    Some((base_val, c_off))
+}
+
+/// Splits a raw-buffer offset into `(base, constant_offset, is_or)`.
+fn split_raw_base_offset<'cx>(
+    cx: &'cx crate::llvm::Context,
+    byte_offset: Val<'cx>,
+) -> Option<(Val<'cx>, u32, bool)> {
+    if cx.tcx().int_bits(byte_offset.ty()) != Some(32) {
+        return None;
+    }
+    let raw = byte_offset.raw();
+    // SAFETY: `raw` is a live value of `cx`.
+    if !unsafe { sys::is_a_constant_int(raw) }.is_null() {
+        return None;
+    }
+    // SAFETY: `raw` is a live value of `cx`.
+    let is_inst = !unsafe { sys::is_a_instruction(raw) }.is_null();
+    // SAFETY: if `is_inst`, `raw` is a live instruction.
+    if is_inst && unsafe { sys::get_num_operands(raw) } == 2 {
+        // SAFETY: `raw` is a live instruction.
+        let op = unsafe { sys::get_instruction_opcode(raw) };
+        if op == sys::ADD || op == sys::OR {
+            // SAFETY: `raw` has 2 operands.
+            let lhs_raw = unsafe { sys::get_operand(raw, 0) };
+            // SAFETY: `raw` has 2 operands.
+            let rhs_raw = unsafe { sys::get_operand(raw, 1) };
+            if let Some((base_val, c_off)) = split_commuted_i32_const(cx, lhs_raw, rhs_raw)
+                && (1..=4096).contains(&c_off)
+            {
+                if op == sys::ADD {
+                    return Some((base_val, c_off, false));
+                }
+                if (c_off & known_low_zero_mask(base_val.raw(), 4)) == c_off {
+                    return Some((base_val, c_off, true));
+                }
+            }
+        }
+    }
+    Some((byte_offset, 0, false))
+}
+
+/// Splits a non-wrapping `add`/`or` `i32` offset with `0 < C <= 65536` and dynamic `%base`.
 fn split_add_nuw_const<'cx>(
     cx: &'cx crate::llvm::Context,
     val: Val<'cx>,
@@ -2449,31 +2822,26 @@ fn split_add_nuw_const<'cx>(
         return None;
     }
     // SAFETY: `val` is a live instruction.
-    if unsafe { sys::get_instruction_opcode(val.raw()) } != sys::ADD
-        // SAFETY: `val` is an `ADD` instruction.
-        || unsafe { sys::get_nuw(val.raw()) } == 0
-        // SAFETY: `val` is a live instruction.
-        || unsafe { sys::get_num_operands(val.raw()) } != 2
-    {
+    if unsafe { sys::get_num_operands(val.raw()) } != 2 {
+        return None;
+    }
+    // SAFETY: `val` is a live instruction.
+    let op = unsafe { sys::get_instruction_opcode(val.raw()) };
+    if op != sys::ADD && op != sys::OR {
         return None;
     }
     // SAFETY: `val` has 2 operands.
     let lhs_raw = unsafe { sys::get_operand(val.raw(), 0) };
     // SAFETY: `val` has 2 operands.
     let rhs_raw = unsafe { sys::get_operand(val.raw(), 1) };
-    // SAFETY: `lhs_raw` is a live value.
-    if !unsafe { sys::is_a_constant_int(lhs_raw) }.is_null() {
+    let (base_val, c_off) = split_commuted_i32_const(cx, lhs_raw, rhs_raw)?;
+    if !(1..=65536).contains(&c_off) {
         return None;
     }
-    let c_off = const_i32_val(rhs_raw)?;
-    if c_off == 0 || c_off > 65536 {
-        return None;
-    }
-    let base_val = super::lower::lift(cx, lhs_raw).ok()?;
-    if cx.tcx().int_bits(base_val.ty()) != Some(32) {
-        return None;
-    }
-    Some((base_val, c_off))
+    // SAFETY: when `op == sys::ADD`, `val` is an `ADD` binary operator supporting `get_nuw`.
+    let no_wrap = (op == sys::ADD && unsafe { sys::get_nuw(val.raw()) } != 0)
+        || (c_off & known_low_zero_mask(base_val.raw(), 4)) == c_off;
+    no_wrap.then_some((base_val, c_off))
 }
 
 #[cfg(test)]

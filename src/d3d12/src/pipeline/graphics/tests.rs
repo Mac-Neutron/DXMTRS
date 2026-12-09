@@ -147,12 +147,27 @@ static LAST_COMPUTE_MAX_THREADS: AtomicUsize = AtomicUsize::new(usize::MAX);
 extern "C-unwind" fn fake_new_render_pso(
     _device: u64,
     info: *const WMTRenderPipelineInfo,
-    _err: *mut u64,
+    err: *mut u64,
 ) -> u64 {
     RENDER_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
     // SAFETY: `info` is a valid `WMTRenderPipelineInfo` from the caller.
-    let icb = unsafe { (*info).support_indirect_command_buffers };
+    let info_val = unsafe { *info };
+    let icb = info_val.support_indirect_command_buffers;
     LAST_RENDER_ICB.store(usize::from(icb), Ordering::Relaxed);
+    if !err.is_null() {
+        // SAFETY: `err` is writable when non-null.
+        unsafe { *err = 0 };
+    }
+    if info_val.fail_on_binary_archive_miss != 0 {
+        crate::tests::RENDER_PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
+        if crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.load(Ordering::Relaxed) {
+            return 0;
+        }
+    } else if info_val.binary_archive_for_serialization != 0 {
+        crate::tests::RENDER_COMPILE_CALLS.fetch_add(1, Ordering::Relaxed);
+        crate::tests::LAST_RENDER_COMPILE_ARCHIVE
+            .store(info_val.binary_archive_for_serialization, Ordering::Relaxed);
+    }
     0xA100 + u64::from(icb)
 }
 
@@ -698,4 +713,73 @@ fn compute_live_vs_outputs_prunes_per_component_with_shifted_start_col() {
     // - TEXCOORD0 (reg 1): relative c=1 => q_col = 2 + 1 = 3 -> bit 7 (0x0080)
     // - COLOR0 (reg 2): cols 1,2 -> bits 9,10 (0x0600)
     assert_eq!(live, [0x068f, 0, 0, 0]);
+}
+
+#[test]
+fn binary_archive_two_step_hit_and_miss_flush() {
+    static ARCHIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-ba-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_path = dir.join("pipelines_test.bin");
+    let archive_str = archive_path.to_str().expect("utf8 path").to_owned();
+
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD001, archive_str)
+        .expect("BinaryArchiveCache opens cleanly");
+    let mut dev = Device::new_dummy();
+    dev.binary_archive = Some(Arc::clone(&ba));
+
+    // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
+    let info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+
+    crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_COMPILE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::LAST_RENDER_COMPILE_ARCHIVE.store(0, Ordering::Relaxed);
+
+    // 1. Archive probe hit: Step 1 returns PSO directly; no serialize, no dirty entries.
+    crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);
+    let mut err = 123_u64;
+    let pso_hit = dev.create_render_pso(0xD001, &info, &mut err);
+    assert_eq!(pso_hit, 0xA100);
+    assert_eq!(err, 0);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    ba.flush_if_dirty(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    assert!(!archive_path.exists());
+
+    // 2. Archive probe miss: Step 2 compiles with `binary_archive_for_serialization`,
+    //    marks dirty, and `flush_if_dirty(true)` atomically serializes onto disk.
+    crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
+    let mut err = 0_u64;
+    let pso_miss = dev.create_render_pso(0xD001, &info, &mut err);
+    assert_eq!(pso_miss, 0xA100);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        crate::tests::LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
+        ba.archive_handle()
+    );
+    ba.flush_if_dirty(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert!(archive_path.exists());
+    assert_eq!(std::fs::read(&archive_path).unwrap(), b"ARCHIVE");
+
+    // Clean up test temp folder.
+    let _ = std::fs::remove_dir_all(&dir);
 }

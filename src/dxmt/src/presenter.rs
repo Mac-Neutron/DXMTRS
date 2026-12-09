@@ -825,7 +825,18 @@ impl Presenter {
     ) -> Option<Obj> {
         let drawable = self.acquire_drawable();
         // SAFETY: the caller's promises, forwarded unchanged.
-        unsafe { self.encode_with_drawable(drawable, cmdbuf, backbuffer, metadata, wait, update) }
+        let out = unsafe {
+            self.encode_with_drawable(drawable, cmdbuf, backbuffer, metadata, wait, update)
+        };
+        self.request_drawable_prefetch();
+        out
+    }
+
+    /// Requests the background prefetcher to acquire the next frame's drawable ahead of time.
+    pub fn request_drawable_prefetch(&self) {
+        if let Some(p) = &self.prefetcher {
+            p.request();
+        }
     }
 
     /// Takes the next drawable for a present, without encoding anything yet.
@@ -1049,6 +1060,25 @@ impl Presenter {
     ///
     /// `cmdbuf` and `backbuffer` are live.
     pub unsafe fn encode_d3d9(
+        &self,
+        cmdbuf: u64,
+        backbuffer: u64,
+        args: &D3d9PresentArgs,
+        wait: impl FnOnce(PresentFenceEncoder),
+        update: impl FnOnce(PresentFenceEncoder),
+    ) -> Option<Obj> {
+        // SAFETY: the caller's promises, forwarded unchanged.
+        let out = unsafe { self.encode_d3d9_inner(cmdbuf, backbuffer, args, wait, update) };
+        self.request_drawable_prefetch();
+        out
+    }
+
+    /// Inner helper for [`Self::encode_d3d9`] so every exit path triggers post-encode prefetch.
+    ///
+    /// # Safety
+    ///
+    /// `cmdbuf` and `backbuffer` are live.
+    unsafe fn encode_d3d9_inner(
         &self,
         cmdbuf: u64,
         backbuffer: u64,
@@ -1496,9 +1526,7 @@ impl DrawablePrefetcher {
                 return None;
             }
             if state.prefetched.is_some() && state.prefetched_generation == state.generation {
-                let drawable = state.prefetched.take();
-                Self::request_locked(&mut state, &self.shared.cv);
-                return drawable;
+                return state.prefetched.take();
             }
             let discarded = state.prefetched.take();
             Self::request_locked(&mut state, &self.shared.cv);

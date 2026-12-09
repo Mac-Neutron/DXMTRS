@@ -2637,6 +2637,300 @@ fn structured_buffer_same_element_shares_single_bounds_check() {
     );
 }
 
+fn assert_module_verified(m: &crate::llvm::Module<'_>) {
+    let mut verify_msg = core::ptr::null_mut();
+    // SAFETY: `m` is live and `verify_msg` is writable.
+    let broken =
+        unsafe { sys::verify_module(m.raw(), sys::RETURN_STATUS_ACTION, &raw mut verify_msg) };
+    if !verify_msg.is_null() {
+        // SAFETY: `verify_msg` is a NUL-terminated error message.
+        let text = unsafe { core::ffi::CStr::from_ptr(verify_msg) }
+            .to_string_lossy()
+            .into_owned();
+        // SAFETY: `verify_msg` is disposed once.
+        unsafe { sys::dispose_message(verify_msg) };
+        assert_eq!(broken, 0, "{text}");
+    }
+    assert_eq!(broken, 0);
+}
+
+#[test]
+fn raw_buffer_loads_same_base_add_coalesce_bounds_check() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(int_ty, 1)],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let base = function.param(tcx, 2).unwrap();
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+
+    let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+    let raw_fn = declare_dx_op(
+        &m,
+        b"dx.op.rawBufferLoad.i32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+
+    let mut calls = Vec::new();
+    let mut acc = cx.const_int(int_ty, 0, false);
+    for off in [0_u64, 16, 32] {
+        let addr = if off == 0 {
+            base
+        } else {
+            b.add(base, cx.const_int(int_ty, off, false))
+        };
+        let c = b.call(
+            raw_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                srv_h,
+                addr,
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(byte_ty, 0x3, false),
+                cx.const_int(int_ty, 8, false),
+            ],
+        );
+        acc = b.add(acc, b.extract_value(c, 0));
+        calls.push(c);
+    }
+    b.aligned_store(acc, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources.push(Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::RAW_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    });
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in calls {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_module_verified(&m);
+    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
+    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
+    let (slow_bb, _) = after_slow.split_once("\n\n").unwrap_or((after_slow, ""));
+    let (slow_body, _) = slow_bb.split_once("br label").unwrap_or((slow_bb, ""));
+    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
+    assert_eq!(fast_bb.matches("load <2 x i32>").count(), 3, "{ir}");
+    assert_eq!(fast_bb.matches("zext i32").count(), 1, "{ir}");
+    assert_eq!(slow_body.matches("select i1 ").count(), 3, "{ir}");
+}
+
+#[test]
+fn raw_buffer_loads_or_shl_coalesce_bounds_check() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(int_ty, 1)],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let idx = function.param(tcx, 2).unwrap();
+    let base = b.shl(idx, cx.const_int(int_ty, 6, false));
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+
+    let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+    let raw_fn = declare_dx_op(
+        &m,
+        b"dx.op.rawBufferLoad.i32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+
+    let mut calls = Vec::new();
+    let mut acc = cx.const_int(int_ty, 0, false);
+    for off in [16_u64, 32, 48] {
+        let addr = b.or(base, cx.const_int(int_ty, off, false));
+        let c = b.call(
+            raw_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                srv_h,
+                addr,
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(byte_ty, 0xf, false),
+                cx.const_int(int_ty, 16, false),
+            ],
+        );
+        acc = b.add(acc, b.extract_value(c, 0));
+        calls.push(c);
+    }
+    b.aligned_store(acc, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources.push(Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::RAW_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    });
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in calls {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_module_verified(&m);
+    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
+    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
+    let (slow_bb, _) = after_slow
+        .split_once("br label")
+        .unwrap_or((after_slow, ""));
+    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
+    assert_eq!(fast_bb.matches("load <4 x i32>").count(), 3, "{ir}");
+    assert_eq!(slow_bb.matches("select i1 ").count(), 3, "{ir}");
+}
+
 #[test]
 fn raw_buffer_loads_do_not_emit_cluster_cfg_diamonds() {
     let cx = Context::new();
@@ -3098,36 +3392,36 @@ entry:
     assert_eq!(broken, 0);
 
     let ir = String::from_utf8(m.print()).unwrap();
+    let (_, after_fast) = ir.split_once("raw.fast:").expect(&ir);
+    let (fast_bb, after_slow) = after_fast.split_once("raw.slow:").expect(&ir);
+    let (slow_bb, _) = after_slow
+        .split_once("br label")
+        .unwrap_or((after_slow, ""));
     assert_eq!(
-        ir.matches("zext i32 %base to i64").count(),
+        fast_bb.matches("zext i32 %base to i64").count(),
         1,
-        "expected a single shared zext for all 4 loads:\n{ir}"
+        "expected a single shared zext on fast path:\n{ir}"
     );
-    assert_eq!(
-        ir.matches("trunc i64 %meta to i32").count(),
-        1,
-        "expected single cached metadata trunc:\n{ir}"
-    );
-    for c_off in [16, 448, 464] {
-        let pat = format!(", i64 {c_off}");
-        assert!(
-            ir.lines()
-                .any(|l| l.contains("getelementptr i8, ptr addrspace(1) ") && l.contains(&pat)),
-            "expected constant-offset GEP +{c_off}:\n{ir}"
-        );
-    }
+    assert_eq!(fast_bb.matches("select ").count(), 0, "{ir}");
     assert!(
-        !ir.contains("cluster.fast") && !ir.contains("cluster.slow") && !ir.contains("br "),
-        "raw buffer loads must emit zero CFG diamonds:\n{ir}"
+        ir.lines()
+            .any(|l| l.contains("icmp uge i32 ") && l.ends_with(", 480")),
+        "expected hoisted 480-byte bounds check in entry:\n{ir}"
     );
-    for end_bytes in [16, 32, 464, 480] {
-        let bound = format!(", {end_bytes}");
-        assert!(
-            ir.lines()
-                .any(|l| l.contains("icmp uge i32 ") && l.ends_with(&bound)),
-            "expected exact per-field bounds check for {end_bytes} bytes:\n{ir}"
-        );
-    }
+    assert!(
+        !ir.contains("cluster.fast") && !ir.contains("cluster.slow"),
+        "must not emit old cluster CFG diamonds:\n{ir}"
+    );
+    assert_eq!(
+        slow_bb.matches("select i1 ").count(),
+        4,
+        "expected exact per-load fallback checks on slow path:\n{ir}"
+    );
+    assert_eq!(
+        slow_bb.matches("icmp uge i32 ").count(),
+        4,
+        "expected 4 individual fallback bounds checks on slow path:\n{ir}"
+    );
 }
 
 #[test]
