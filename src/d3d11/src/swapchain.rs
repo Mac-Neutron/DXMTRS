@@ -753,6 +753,9 @@ impl Drop for SwapChain {
             unsafe { crate::com::release(st.gamma_output) };
         }
         drop(st);
+        // Drop the presenter first so `DrawablePrefetcher` stops and releases any prefetched
+        // `CAMetalDrawable` before `ReleaseMetalView` tears down the `CAMetalLayer`.
+        drop(self.core.presenter.take());
         if self.native_view != 0 {
             // SAFETY: `self.native_view` was created by `CreateMetalViewFromHWND`.
             unsafe { ReleaseMetalView(self.native_view) };

@@ -291,9 +291,12 @@ impl ComRefCounted for SwapChain {
 impl Drop for SwapChain {
     fn drop(&mut self) {
         if !self.queue.is_null() {
-            // SAFETY: `self.queue` outlives `SwapChain` backbuffers.
-            unsafe { (*self.queue).flush_deferred_present_copy() };
+            // SAFETY: `self.queue` outlives `SwapChain` backbuffers and in-flight presents.
+            unsafe { (*self.queue).flush_and_wait_idle() };
         }
+        // Drop the presenter first so `DrawablePrefetcher` stops and releases any prefetched
+        // `CAMetalDrawable` before `ReleaseMetalView` tears down the `CAMetalLayer`.
+        drop(self.core.presenter.take());
         if self.native_view != 0 {
             // SAFETY: `self.native_view` was created by `CreateMetalViewFromHWND`.
             unsafe { ReleaseMetalView(self.native_view) };

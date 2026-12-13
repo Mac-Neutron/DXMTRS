@@ -9848,3 +9848,50 @@ fn stage_precise_simultaneous_or_null_uav_barrier_waits_at_vertex() {
         );
     }
 }
+
+#[test]
+fn flush_and_wait_idle_commits_open_cmdbuf_and_waits_retired() {
+    let mut dev_box = Device::new_dummy();
+    // SAFETY: fake live `MTLDevice` handle for test queue creation.
+    dev_box.mtl = unsafe { Obj::adopt(0xE107) };
+    let dev = Box::into_raw(dev_box);
+    // SAFETY: fake non-zero `MTLCommandQueue` handle.
+    let q_mtl = unsafe { Obj::adopt(0xE207) }.expect("non-zero");
+    let q = Queue::new_with_timeline_for_test(dev, q_mtl, true);
+
+    {
+        let mut commit = q.commit.lock().expect("commit");
+        let _ = q.open_cmdbuf(&mut commit);
+        assert!(commit.open, "open_cmdbuf must mark commit.open = true");
+        assert_eq!(commit.last_committed_seq, 0);
+    }
+    assert_eq!(q.pool.retired_seq(), 0);
+
+    q.flush_and_wait_idle();
+
+    let last_committed = {
+        let commit = q.commit.lock().expect("commit");
+        assert!(
+            !commit.open,
+            "flush_and_wait_idle must commit any open command buffer"
+        );
+        assert!(commit.last_committed_seq >= 1);
+        commit.last_committed_seq
+    };
+    assert!(
+        q.pool.retired_seq() >= last_committed,
+        "flush_and_wait_idle must wait until retired_seq ({}) >= last_committed_seq ({last_committed})",
+        q.pool.retired_seq()
+    );
+
+    // Calling again when idle must remain a no-op without advancing seq.
+    q.flush_and_wait_idle();
+    assert_eq!(
+        q.commit.lock().expect("commit").last_committed_seq,
+        last_committed
+    );
+
+    drop(q);
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}

@@ -1780,6 +1780,25 @@ impl Queue {
         self.commit_open_cmdbuf(commit, inflight);
     }
 
+    pub fn flush_and_wait_idle(&self) {
+        self.flush_deferred_present_copy();
+        {
+            let fg = lock(&self.frame_gen);
+            fg.drain();
+        }
+        let target_seq = {
+            let mut commit = lock(&self.commit);
+            if commit.open {
+                let slot_idx = usize::try_from(commit.open_seq % u64::from(self.pool.cmdbuf_slots))
+                    .unwrap_or(0);
+                let inflight = lock(&self.pool.slots[slot_idx]);
+                self.commit_open_cmdbuf_locked(&mut commit, inflight);
+            }
+            commit.last_committed_seq
+        };
+        self.pool.wait_retired_seq(target_seq);
+    }
+
     fn encode_deferred_present_copy_blit(
         commit: &mut QueueCommitState,
         inflight: &mut InflightCommandBuffer,
