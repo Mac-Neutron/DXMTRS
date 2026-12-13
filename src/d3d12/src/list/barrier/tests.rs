@@ -1181,3 +1181,81 @@ fn leading_uav_to_srv_transition_sets_boundary_hazard_only_for_textures() {
         Some(1)
     );
 }
+
+#[test]
+fn uav_barrier_preserves_discardable_render_for_buffers_and_clears_for_textures_and_null() {
+    let dev = test_device();
+    let mut buf = backed_resource(&dev, 0);
+    let mut tex = backed_texture_resource(&dev, 0);
+    let key_buf = Arc::as_ptr(buf.buffer.as_ref().expect("buf")).cast::<c_void>();
+    let key_tex = Arc::as_ptr(tex.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+    // SAFETY: `alloc` is valid.
+    unsafe { (*alloc).invalidate_current_pass() };
+
+    let mut fake_render = List::empty_render_pass();
+    let fake_ptr = (&raw mut fake_render).cast::<crate::encoder::RenderEncoderData>();
+    // SAFETY: `alloc` is valid and `fake_render` outlives the barrier calls.
+    unsafe { (*alloc).last_discardable_render = fake_ptr };
+
+    let uav_for = |resource: *mut c_void| ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier { resource }),
+        },
+    };
+
+    // 1. Buffer UAV barrier preserves `last_discardable_render` and records non-simultaneous event.
+    let b_buf = uav_for((&raw mut *buf).cast::<c_void>());
+    // SAFETY: `list` and `b_buf` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_buf).cast()) };
+    // SAFETY: `alloc` is valid.
+    assert_eq!(unsafe { (*alloc).last_discardable_render }, fake_ptr);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        crate::encoder::BarrierEventKind::Uav {
+            key: key_buf,
+            simultaneous: false,
+        }
+    );
+
+    // 2. Texture UAV barrier clears `last_discardable_render`.
+    let b_tex = uav_for((&raw mut *tex).cast::<c_void>());
+    // SAFETY: `list` and `b_tex` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_tex).cast()) };
+    // SAFETY: `alloc` is valid.
+    assert!(unsafe { (*alloc).last_discardable_render }.is_null());
+    assert_eq!(
+        list.submission.barrier_events[1].kind,
+        crate::encoder::BarrierEventKind::Uav {
+            key: key_tex,
+            simultaneous: false,
+        }
+    );
+
+    // 3. Null UAV barrier clears `last_discardable_render` and marks `simultaneous = true`.
+    // SAFETY: `alloc` is valid.
+    unsafe { (*alloc).last_discardable_render = fake_ptr };
+    let b_null = uav_for(ptr::null_mut());
+    // SAFETY: `list` and `b_null` are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_null).cast()) };
+    // SAFETY: `alloc` is valid.
+    assert!(unsafe { (*alloc).last_discardable_render }.is_null());
+    assert_eq!(
+        list.submission.barrier_events[2].kind,
+        crate::encoder::BarrierEventKind::Uav {
+            key: ptr::null(),
+            simultaneous: true,
+        }
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` has refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}

@@ -859,6 +859,8 @@ fn make_render_encoder(position: u32, join: bool) -> RenderEncoderData {
         simultaneous_color_mask: 0,
         simultaneous_dsv: false,
         uav_writes: false,
+        pre_raster_reads_uav: false,
+        ps_reads_uav: false,
         vs_reads_texture: false,
         depth_read: false,
         depth_written: false,
@@ -3760,7 +3762,10 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
 
     order.advance_barriers(&BarrierEvent {
         barrier_id: 1,
-        kind: BarrierEventKind::Uav { key: key_r },
+        kind: BarrierEventKind::Uav {
+            key: key_r,
+            simultaneous: false,
+        },
     });
 
     // Non-bindless Blit reading `key_r` (`has_shader_reads == false`) must wait on `f_c0`.
@@ -3810,7 +3815,10 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
     let f_c2 = order.order_precise(&c2, &[], false, false, false);
     order.advance_barriers(&BarrierEvent {
         barrier_id: 3,
-        kind: BarrierEventKind::Uav { key: ptr::null() },
+        kind: BarrierEventKind::Uav {
+            key: ptr::null(),
+            simultaneous: true,
+        },
     });
     let mut b1 = make_blit_encoder(6);
     b1.reads[0] = key_y;
@@ -9614,4 +9622,229 @@ fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
     drop(queue);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
     drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn stage_precise_keyed_uav_barrier_and_srv_transition_waits_at_frag_only() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let f_init = order.order(None, true, false);
+    let key_uav = core::ptr::without_provenance::<c_void>(0x3030_0001);
+
+    let mut c1 = EncoderData::new(EncoderType::Compute, 1);
+    c1.writes_unknown = false;
+    let f_c1 = order.order_precise(&c1, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Uav {
+            key: key_uav,
+            simultaneous: false,
+        },
+    });
+    assert!(order.active_uav_barrier_raw.iter().any(|r| r.fence == f_c1));
+    assert_eq!(order.active_uav_raw, []);
+
+    let mut c2 = EncoderData::new(EncoderType::Compute, 2);
+    c2.writes_unknown = false;
+    let f_c2 = order.order_precise(&c2, &[], false, false, false);
+    assert!(order.waits.contains(&f_c1));
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 2,
+        kind: BarrierEventKind::Transition {
+            key: key_uav,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: false,
+        },
+    });
+
+    let r_srv = make_render_encoder(3, false);
+    let f_r = order.order_precise(&r_srv.base, &[], false, false, false);
+    assert!(
+        order
+            .waits
+            .iter()
+            .zip(order.wait_stages.iter())
+            .all(|(&f, &s)| s != 0 || f == f_init),
+        "pure-SRV Render must not wait on Compute at VERTEX; waits={:?}, stages={:?}",
+        order.waits,
+        order.wait_stages
+    );
+    assert!(
+        order
+            .waits
+            .iter()
+            .zip(order.wait_stages.iter())
+            .any(|(&f, &s)| f == f_c2 && s == WMT_RENDER_STAGE_FRAGMENT),
+        "pure-SRV Render must wait on Compute2 at FRAGMENT; waits={:?}, stages={:?}",
+        order.waits,
+        order.wait_stages
+    );
+    let stages = capture_render_fence_stages(&mut order, f_r, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_c2)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "expected Compute2 wait at FRAGMENT; stages={stages:?}"
+    );
+    assert!(
+        !stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_c1)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "must not wait on Compute1 at VERTEX; stages={stages:?}"
+    );
+}
+
+#[test]
+fn stage_precise_keyed_uav_barrier_ps_reads_uav_waits_at_frag_only() {
+    use crate::encoder::{BarrierEvent, BarrierEventKind};
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let f_init = order.order(None, true, false);
+    let key_uav = core::ptr::without_provenance::<c_void>(0x3030_0002);
+
+    let mut comp = EncoderData::new(EncoderType::Compute, 1);
+    comp.writes_unknown = false;
+    let f_comp = order.order_precise(&comp, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Uav {
+            key: key_uav,
+            simultaneous: false,
+        },
+    });
+
+    let mut r_ps_uav = make_render_encoder(2, false);
+    r_ps_uav.ps_reads_uav = true;
+    r_ps_uav.pre_raster_reads_uav = false;
+    let f_r = order.order_precise(&r_ps_uav.base, &[], false, false, false);
+    assert!(
+        order
+            .waits
+            .iter()
+            .zip(order.wait_stages.iter())
+            .all(|(&f, &s)| s != 0 || f == f_init)
+    );
+    assert!(
+        order
+            .waits
+            .iter()
+            .zip(order.wait_stages.iter())
+            .any(|(&f, &s)| f == f_comp && s == WMT_RENDER_STAGE_FRAGMENT)
+    );
+    let stages = capture_render_fence_stages(&mut order, f_r, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_comp)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "ps_reads_uav Render must wait at FRAGMENT; stages={stages:?}"
+    );
+}
+
+#[test]
+fn stage_precise_keyed_uav_barrier_pre_raster_reads_uav_waits_at_vertex() {
+    use crate::encoder::{BarrierEvent, BarrierEventKind};
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let _ = order.order(None, true, false);
+    let key_uav = core::ptr::without_provenance::<c_void>(0x3030_0003);
+
+    let mut comp = EncoderData::new(EncoderType::Compute, 1);
+    comp.writes_unknown = false;
+    let f_comp = order.order_precise(&comp, &[], false, false, false);
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Uav {
+            key: key_uav,
+            simultaneous: false,
+        },
+    });
+
+    let mut r_pre_uav = make_render_encoder(2, false);
+    r_pre_uav.pre_raster_reads_uav = true;
+    let f_r = order.order_precise(&r_pre_uav.base, &[], false, false, false);
+    assert!(
+        order
+            .waits
+            .iter()
+            .zip(order.wait_stages.iter())
+            .any(|(&f, &s)| f == f_comp && s == 0)
+    );
+    let stages = capture_render_fence_stages(&mut order, f_r, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_comp)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "pre_raster_reads_uav Render must wait at VERTEX; stages={stages:?}"
+    );
+}
+
+#[test]
+fn stage_precise_simultaneous_or_null_uav_barrier_waits_at_vertex() {
+    use crate::encoder::{BarrierEvent, BarrierEventKind};
+
+    let key_sim = core::ptr::without_provenance::<c_void>(0x3030_0004);
+    for (barrier_idx, barrier_key) in [(1, key_sim), (2, ptr::null())] {
+        let mut order = OrderState::new(false);
+        seed_order_handles(&mut order);
+        assert!(order.stage_precise);
+
+        let _ = order.order(None, true, false);
+        let mut comp = EncoderData::new(EncoderType::Compute, 1);
+        comp.writes_unknown = false;
+        let f_comp = order.order_precise(&comp, &[], false, false, false);
+        order.advance_barriers(&BarrierEvent {
+            barrier_id: barrier_idx,
+            kind: BarrierEventKind::Uav {
+                key: barrier_key,
+                simultaneous: true,
+            },
+        });
+        assert!(order.active_uav_raw.iter().any(|r| r.fence == f_comp));
+
+        let r_srv = make_render_encoder(2, false);
+        let f_r = order.order_precise(&r_srv.base, &[], false, false, false);
+        assert!(
+            order
+                .waits
+                .iter()
+                .zip(order.wait_stages.iter())
+                .any(|(&f, &s)| f == f_comp && s == 0)
+        );
+        let stages = capture_render_fence_stages(&mut order, f_r, WMT_RENDER_STAGE_VERTEX);
+        assert!(
+            stages.contains(&(
+                WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+                order.fence_handles[usize::from(f_comp)],
+                WMT_RENDER_STAGE_VERTEX
+            )),
+            "simultaneous/null UAV barrier must wait at VERTEX; stages={stages:?}"
+        );
+    }
 }

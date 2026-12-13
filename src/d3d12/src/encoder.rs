@@ -422,6 +422,8 @@ pub struct RenderEncoderData {
     pub simultaneous_color_mask: u8,
     pub simultaneous_dsv: bool,
     pub uav_writes: bool,
+    pub pre_raster_reads_uav: bool,
+    pub ps_reads_uav: bool,
     pub vs_reads_texture: bool,
     pub depth_read: bool,
     pub depth_written: bool,
@@ -654,6 +656,7 @@ pub enum BarrierEventKind {
     },
     Uav {
         key: *const c_void,
+        simultaneous: bool,
     },
     Aliasing {
         before_key: *const c_void,

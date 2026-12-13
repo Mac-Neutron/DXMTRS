@@ -194,6 +194,7 @@ pub struct OrderState {
     pub active_raw_frag: FxHashMap<*const c_void, Vec<FenceRef>>,
     pub active_raw_tex: FxHashMap<*const c_void, Vec<FenceRef>>,
     pub active_uav_raw: Vec<FenceRef>,
+    pub active_uav_barrier_raw: Vec<FenceRef>,
     pub active_uav_raw_frag: Vec<FenceRef>,
     pub active_uav_raw_tex: Vec<FenceRef>,
     pub uav_writers: FxHashMap<*const c_void, Vec<FenceRef>>,
@@ -264,6 +265,7 @@ impl OrderState {
             active_raw_frag: FxHashMap::default(),
             active_raw_tex: FxHashMap::default(),
             active_uav_raw: Vec::new(),
+            active_uav_barrier_raw: Vec::new(),
             active_uav_raw_frag: Vec::new(),
             active_uav_raw_tex: Vec::new(),
             uav_writers: FxHashMap::default(),
@@ -307,6 +309,7 @@ impl OrderState {
         self.active_raw_frag.clear();
         self.active_raw_tex.clear();
         self.active_uav_raw.clear();
+        self.active_uav_barrier_raw.clear();
         self.active_uav_raw_frag.clear();
         self.active_uav_raw_tex.clear();
         self.uav_writers.clear();
@@ -373,7 +376,7 @@ impl OrderState {
                     self.pending_full_join = true;
                 }
             }
-            BarrierEventKind::Uav { key } => {
+            BarrierEventKind::Uav { key, simultaneous } => {
                 let mut uav_fences = Vec::new();
                 self.collect_frontier_classes(
                     &[EncoderClass::Compute, EncoderClass::RenderUav],
@@ -389,7 +392,11 @@ impl OrderState {
                     push_unique_ref(&mut uav_fences, w);
                 }
                 for &f in &uav_fences {
-                    push_unique_ref(&mut self.active_uav_raw, f);
+                    if key.is_null() || simultaneous {
+                        push_unique_ref(&mut self.active_uav_raw, f);
+                    } else {
+                        push_unique_ref(&mut self.active_uav_barrier_raw, f);
+                    }
                     push_unique_ref(self.uav_writers.entry(key).or_default(), f);
                     if !key.is_null() {
                         self.push_war(key, f, true);
@@ -1086,6 +1093,8 @@ impl OrderState {
         let mut has_uav = false;
         let mut has_pre_raster = false;
         let mut has_vs_tex_reads = false;
+        let mut has_pre_raster_uav_reads = false;
+        let mut has_ps_uav_reads = false;
         let mut has_shader_reads = false;
         let mut writes_unknown = e.writes_unknown;
         let mut reads_unknown = false;
@@ -1109,6 +1118,8 @@ impl OrderState {
                 has_uav |= r.uav_writes;
                 has_pre_raster |= r.use_geometry || r.use_tessellation;
                 has_vs_tex_reads |= r.vs_reads_texture;
+                has_pre_raster_uav_reads |= r.pre_raster_reads_uav;
+                has_ps_uav_reads |= r.ps_reads_uav;
                 Self::push_read_key(r.dsv_read, &mut reads);
                 for &m in merged {
                     // SAFETY: `m` points to a valid `EncoderData` in the submission.
@@ -1124,6 +1135,8 @@ impl OrderState {
                         has_uav |= mr.uav_writes;
                         has_pre_raster |= mr.use_geometry || mr.use_tessellation;
                         has_vs_tex_reads |= mr.vs_reads_texture;
+                        has_pre_raster_uav_reads |= mr.pre_raster_reads_uav;
+                        has_ps_uav_reads |= mr.ps_reads_uav;
                         Self::push_read_key(mr.dsv_read, &mut reads);
                     } else if m_ref.kind == EncoderType::Resolve {
                         // SAFETY: `m_ref.kind == EncoderType::Resolve`.
@@ -1228,6 +1241,11 @@ impl OrderState {
                     self.collect_live_dep(f, &mut waits);
                 }
             }
+            if has_uav || has_pre_raster_uav_reads || has_ps_uav_reads {
+                for &f in &self.active_uav_barrier_raw {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
             if has_uav {
                 for &f in &self.active_uav_war {
                     self.collect_live_dep(f, &mut waits);
@@ -1323,6 +1341,15 @@ impl OrderState {
                 }
                 for &f in &self.active_uav_raw_tex {
                     self.collect_live_dep(f, tex_dst);
+                }
+                if has_pre_raster_uav_reads {
+                    for &f in &self.active_uav_barrier_raw {
+                        self.collect_live_dep(f, &mut vtx_waits);
+                    }
+                } else if has_ps_uav_reads || has_uav {
+                    for &f in &self.active_uav_barrier_raw {
+                        self.collect_live_dep(f, &mut frag_waits);
+                    }
                 }
             }
             if let Some(global_uav) = self.uav_writers.get(&ptr::null()) {

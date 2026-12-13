@@ -576,7 +576,7 @@ define void @two_loads_one_store(ptr addrspace(3) %a, ptr addrspace(3) %b, ptr a
   call void @air.simdgroup.barrier(i32 2, i32 1)
   %l1 = load i32, ptr addrspace(3) %b, align 4
   %l2 = load i32, ptr addrspace(3) %c, align 4
-  %s = add i32 %l1, %l2
+  %s = add i32 %l2, %l1
   store i32 %s, ptr addrspace(3) %a, align 4
   call void @air.simdgroup.barrier(i32 2, i32 1)
   %l3 = load i32, ptr addrspace(3) %b, align 4

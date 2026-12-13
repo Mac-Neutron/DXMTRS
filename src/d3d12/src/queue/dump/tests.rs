@@ -48,6 +48,8 @@ fn empty_render(id: u64) -> RenderEncoderData {
         simultaneous_color_mask: 0,
         simultaneous_dsv: false,
         uav_writes: false,
+        pre_raster_reads_uav: false,
+        ps_reads_uav: false,
         vs_reads_texture: false,
         depth_read: false,
         depth_written: false,

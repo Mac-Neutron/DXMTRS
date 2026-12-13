@@ -89,6 +89,7 @@ const D3D12_PRIMITIVE_TOPOLOGY_TYPE_PATCH: u32 = 4;
 const REFL_WRITES_UAV: u32 = 1;
 const REFL_VS_READS_TEXTURE: u32 = 2;
 const REFL_PS_NON_TARGET_EFFECT: u32 = 4;
+const REFL_USES_UAV: u32 = 8;
 
 struct GeometryState {
     vertex_shader: Arc<CachedShader>,
@@ -274,6 +275,8 @@ pub struct Graphics {
     pub has_ps: bool,
     pub color_writes_mask: u8,
     pub writes_uav: bool,
+    pub pre_raster_reads_uav: bool,
+    pub ps_reads_uav: bool,
     pub vs_reads_texture: bool,
     pub depth_reads: bool,
     pub depth_writes: bool,
@@ -521,6 +524,8 @@ impl Graphics {
             has_ps: false,
             color_writes_mask: 0,
             writes_uav: false,
+            pre_raster_reads_uav: false,
+            ps_reads_uav: false,
             vs_reads_texture: false,
             depth_reads,
             depth_writes,
@@ -1732,11 +1737,17 @@ pub const fn compute_color_writes_mask(
 }
 
 /// A Metal graphics pipeline shared by PSOs with the same descriptor.
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent per-stage shader hazard flags are cached per Metal PSO."
+)]
 pub struct CachedGraphicsPso {
     pub pso: Obj,
     pub slot_mask: u32,
     pub color_writes_mask: u8,
     pub writes_uav: bool,
+    pub pre_raster_reads_uav: bool,
+    pub ps_reads_uav: bool,
     pub vs_reads_texture: bool,
     pub has_ps: bool,
     pub vertex_digest: Sha1Digest,
@@ -1751,10 +1762,16 @@ enum CompiledPipelineStage {
     Tessellation,
 }
 
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "Independent per-stage shader hazard flags are transferred into `Graphics`."
+)]
 struct CompiledPipeline {
     slot_mask: u32,
     color_writes_mask: u8,
     writes_uav: bool,
+    pre_raster_reads_uav: bool,
+    ps_reads_uav: bool,
     vs_reads_texture: bool,
     has_ps: bool,
     stage: CompiledPipelineStage,
@@ -1824,6 +1841,10 @@ unsafe fn build_geometry_pso(
     let writes_uav = ((vertex_refl.writes_uav | geometry_refl.writes_uav | pixel_refl.writes_uav)
         & REFL_WRITES_UAV)
         != 0;
+    let pre_raster_reads_uav = ((vertex_refl.writes_uav | geometry_refl.writes_uav)
+        & (REFL_WRITES_UAV | REFL_USES_UAV))
+        != 0;
+    let ps_reads_uav = (pixel_refl.writes_uav & (REFL_WRITES_UAV | REFL_USES_UAV)) != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
@@ -1911,6 +1932,8 @@ unsafe fn build_geometry_pso(
         slot_mask,
         color_writes_mask,
         writes_uav,
+        pre_raster_reads_uav,
+        ps_reads_uav,
         vs_reads_texture: true,
         has_ps: !pixel_bytes.is_empty(),
         stage: CompiledPipelineStage::Geometry,
@@ -2015,6 +2038,11 @@ unsafe fn build_tessellation_pso(
         | pixel_refl.writes_uav)
         & REFL_WRITES_UAV)
         != 0;
+    let pre_raster_reads_uav =
+        ((vertex_refl.writes_uav | hull_refl.writes_uav | domain_refl.writes_uav)
+            & (REFL_WRITES_UAV | REFL_USES_UAV))
+            != 0;
+    let ps_reads_uav = (pixel_refl.writes_uav & (REFL_WRITES_UAV | REFL_USES_UAV)) != 0;
     // SAFETY: Pixel shader reflection populates the `pixel_shader` union arm.
     let ps_refl = unsafe { &pixel_refl.u.pixel_shader };
     let (has_cov, valid_rt) = (
@@ -2105,6 +2133,8 @@ unsafe fn build_tessellation_pso(
         slot_mask,
         color_writes_mask,
         writes_uav,
+        pre_raster_reads_uav,
+        ps_reads_uav,
         vs_reads_texture: true,
         has_ps: !pixel_bytes.is_empty(),
         stage: CompiledPipelineStage::Tessellation,
@@ -2323,6 +2353,8 @@ unsafe fn build_vertex_pso(
     let vertex_digest = *vs_mut.digest();
 
     let writes_uav = ((vertex_refl.writes_uav | pixel_refl.writes_uav) & REFL_WRITES_UAV) != 0;
+    let pre_raster_reads_uav = (vertex_refl.writes_uav & (REFL_WRITES_UAV | REFL_USES_UAV)) != 0;
+    let ps_reads_uav = (pixel_refl.writes_uav & (REFL_WRITES_UAV | REFL_USES_UAV)) != 0;
     let vs_reads_texture = (vertex_refl.writes_uav & REFL_VS_READS_TEXTURE) != 0;
 
     let pixel_digest = pixel_shader_opt
@@ -2377,6 +2409,8 @@ unsafe fn build_vertex_pso(
         slot_mask,
         color_writes_mask,
         writes_uav,
+        pre_raster_reads_uav,
+        ps_reads_uav,
         vs_reads_texture,
         has_ps: effective_has_ps,
         stage: CompiledPipelineStage::Standard,
@@ -2507,6 +2541,8 @@ pub unsafe fn create_graphics_pipeline_state(
                 cached.slot_mask,
                 cached.color_writes_mask,
                 cached.writes_uav,
+                cached.pre_raster_reads_uav,
+                cached.ps_reads_uav,
                 cached.vs_reads_texture,
                 cached.has_ps,
                 cached.vertex_digest,
@@ -2524,6 +2560,8 @@ pub unsafe fn create_graphics_pipeline_state(
         slot_mask,
         color_writes_mask,
         writes_uav,
+        pre_raster_reads_uav,
+        ps_reads_uav,
         vs_reads_texture,
         has_ps,
         vertex_digest,
@@ -2536,6 +2574,8 @@ pub unsafe fn create_graphics_pipeline_state(
             slot_mask,
             color_writes_mask,
             writes_uav,
+            pre_raster_reads_uav,
+            ps_reads_uav,
             vs_reads_texture,
             has_ps,
             stage: CompiledPipelineStage::Standard,
@@ -2583,6 +2623,8 @@ pub unsafe fn create_graphics_pipeline_state(
                             slot_mask: compiled.slot_mask,
                             color_writes_mask: compiled.color_writes_mask,
                             writes_uav: compiled.writes_uav,
+                            pre_raster_reads_uav: compiled.pre_raster_reads_uav,
+                            ps_reads_uav: compiled.ps_reads_uav,
                             vs_reads_texture: compiled.vs_reads_texture,
                             has_ps: compiled.has_ps,
                             vertex_digest: compiled.vertex_digest,
@@ -2669,6 +2711,8 @@ pub unsafe fn create_graphics_pipeline_state(
         has_ps: compiled.has_ps,
         color_writes_mask: compiled.color_writes_mask,
         writes_uav: compiled.writes_uav,
+        pre_raster_reads_uav: compiled.pre_raster_reads_uav,
+        ps_reads_uav: compiled.ps_reads_uav,
         vs_reads_texture: compiled.vs_reads_texture,
         depth_reads,
         depth_writes,
@@ -2836,6 +2880,8 @@ impl Graphics {
             has_ps: false,
             color_writes_mask: 0,
             writes_uav: false,
+            pre_raster_reads_uav: false,
+            ps_reads_uav: false,
             vs_reads_texture: false,
             depth_reads: false,
             depth_writes: false,

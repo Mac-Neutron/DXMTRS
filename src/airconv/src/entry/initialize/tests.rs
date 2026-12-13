@@ -119,7 +119,7 @@ fn dxil_reflection_is_written_whole() {
     let (shader, compute) =
         initialize_over_a5(include_bytes!("../../../ir/tests/data/cache.cs.dxil"));
     let cxx = "ffffffff ffffffff 00000000 00000000 40000000 01000000 01000000 00000000 00000000 \
-               00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 01000000";
+               00000000 00000000 00000000 00000000 00000000 00000000 00000000 00000000 09000000";
     assert_eq!(compute.as_slice(), words(cxx));
     let (cbs, args) = shader.arguments();
     assert!(cbs.is_empty() && args.is_empty());

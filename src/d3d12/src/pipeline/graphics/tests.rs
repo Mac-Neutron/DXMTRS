@@ -276,6 +276,8 @@ fn normal_psos_disable_icb_and_lazy_icb_pso_compiles_on_demand() {
         has_ps: false,
         color_writes_mask: 0,
         writes_uav: false,
+        pre_raster_reads_uav: false,
+        ps_reads_uav: false,
         vs_reads_texture: false,
         depth_reads: false,
         depth_writes: false,

@@ -1708,6 +1708,126 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
         !sv_pos_ir.contains("nnan") && !sv_pos_ir.contains("ninf"),
         "{sv_pos_ir}"
     );
+
+    // Non-SV_Position pre-raster vertex DOT2/DOT3/DOT4 also lowers to `@air.fma.f32`.
+    let vs_non_pos_ir = run_dot_case(shader_kind::VERTEX, false, false);
+    assert_eq!(
+        vs_non_pos_ir
+            .lines()
+            .filter(|l| l.contains("= call ") && l.contains("@air.fma.f32"))
+            .count(),
+        6,
+        "{vs_non_pos_ir}"
+    );
+    assert!(!vs_non_pos_ir.contains("@air.dot"), "{vs_non_pos_ir}");
+
+    // `!dx.precise` vertex DOT2/DOT3/DOT4 keeps `@air.dot` (stays unfused).
+    let vs_precise_ir = run_dot_case(shader_kind::VERTEX, true, false);
+    assert!(vs_precise_ir.contains("@air.dot.v3f32"), "{vs_precise_ir}");
+    assert!(vs_precise_ir.contains("@air.dot.v4f32"), "{vs_precise_ir}");
+}
+
+#[test]
+fn wave3_pre_raster_dot2_add_half_emits_fma() {
+    assert!(crate::module::wave3_opt_enabled());
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"m");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let int_ty = tcx.int(32);
+    let half_ty = tcx.half();
+    let float_ty = tcx.float();
+    let function = ok(m.add_function(
+        b"main",
+        tcx.function(
+            float_ty,
+            &[float_ty, half_ty, half_ty, half_ty, half_ty],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let dot2_add_half = declare(
+        &m,
+        b"dx.op.dot2AddHalf.f32",
+        float_ty,
+        &[int_ty, float_ty, half_ty, half_ty, half_ty, half_ty],
+    );
+    let call = b.call(
+        dot2_add_half,
+        &[
+            cx.const_int(int_ty, u64::from(op::DOT2_ADD_HALF), false),
+            function.param(tcx, 0).unwrap(),
+            function.param(tcx, 1).unwrap(),
+            function.param(tcx, 2).unwrap(),
+            function.param(tcx, 3).unwrap(),
+            function.param(tcx, 4).unwrap(),
+        ],
+    );
+    b.ret(call);
+
+    let entry = EntryInfo {
+        kind: shader_kind::VERTEX,
+        ..EntryInfo::default()
+    };
+    let shader = DxilShader {
+        program_type: shader_kind::VERTEX,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: Io::default(),
+        bitcode: Vec::new(),
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
+    };
+    let res = Resources::default();
+    let bindings = NoBindings;
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: shader_kind::VERTEX,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    // SAFETY: `call` is live in `function` and not reused after `lower`.
+    ok(unsafe { lowering.lower(call) });
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.lines()
+            .filter(|l| l.contains("= call ") && l.contains("@air.fma.f32"))
+            .count(),
+        2,
+        "{ir}"
+    );
 }
 
 #[test]

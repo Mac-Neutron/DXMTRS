@@ -163,7 +163,10 @@ fn command_list_reset_clears_barrier_aliasing_and_barrier_events_across_frame_re
         .barrier_events
         .push(crate::encoder::BarrierEvent {
             barrier_id: 1,
-            kind: crate::encoder::BarrierEventKind::Uav { key: key_a },
+            kind: crate::encoder::BarrierEventKind::Uav {
+                key: key_a,
+                simultaneous: false,
+            },
         });
     // SAFETY: `list` is open and valid.
     assert_eq!(unsafe { state::close((&raw mut *list).cast()) }, S_OK);

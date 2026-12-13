@@ -1892,7 +1892,7 @@ fn barrier_events_block_key(sub: &Submission, after: u32, until: u32, key: *cons
             && match ev.kind {
                 BarrierEventKind::Transition { key: k, .. }
                 | BarrierEventKind::SimultaneousTransition { key: k, .. }
-                | BarrierEventKind::Uav { key: k } => k.is_null() || k == key,
+                | BarrierEventKind::Uav { key: k, .. } => k.is_null() || k == key,
                 BarrierEventKind::Aliasing { .. } => false,
                 BarrierEventKind::Opaque { opacity } => opacity >= BarrierOpacity::ALWAYS,
             }
@@ -2431,7 +2431,7 @@ fn apply_barrier_event(
     match ev.kind {
         BarrierEventKind::Transition { key, .. }
         | BarrierEventKind::SimultaneousTransition { key, .. }
-        | BarrierEventKind::Uav { key } => {
+        | BarrierEventKind::Uav { key, .. } => {
             if key.is_null() {
                 active_discards.clear();
             } else {

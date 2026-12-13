@@ -396,7 +396,12 @@ impl DxilShader {
             argument_table_qwords,
             writes_uav: u32::from(self.writes_uav)
                 | self.vs_reads_texture_bit
-                | self.ps_non_target_effect_bit,
+                | self.ps_non_target_effect_bit
+                | if self.writes_uav || !self.info.uav_map.is_empty() {
+                    8
+                } else {
+                    0
+                },
         }
     }
 }

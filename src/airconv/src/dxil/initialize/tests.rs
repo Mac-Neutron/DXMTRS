@@ -71,7 +71,7 @@ fn cache_cs_reads_as_the_cxx() {
             srv_slot_mask_lo: 0,
             num_output_element: 0,
             argument_table_qwords: 0,
-            writes_uav: 1,
+            writes_uav: 9,
         }
     );
 }
@@ -755,4 +755,94 @@ fn pre_raster_texture_ops_set_vs_reads_texture_bit() {
         assert_eq!(shader.vs_reads_texture_bit, 2);
         assert_eq!(shader.reflection().writes_uav & 2, 2);
     }
+}
+
+#[test]
+fn dxil_reflection_sets_uses_uav_bit_on_readonly_uav_shader() {
+    use core::ptr;
+
+    use crate::llvm::Builder;
+
+    let shader = initialize_synthetic_dxil(b"vs", |cx, m| {
+        let tcx = cx.tcx();
+        let (i1_ty, i8_ty, i32_ty, f32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.float());
+        let handle_ty = tcx.ptr(i8_ty, 0);
+        let resret_f32 = tcx.literal_struct(&[f32_ty, f32_ty, f32_ty, f32_ty, i32_ty], false);
+
+        let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+        let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+        let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+        let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+
+        let main_fn = m
+            .add_function(b"main", tcx.function(tcx.void(), &[], false))
+            .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+        let bb = main_fn.append_block(cx, c"entry").unwrap();
+        let b = Builder::new(cx);
+        b.position_at_end(bb);
+
+        let decl = |name: &[u8], ret, params: &[_]| {
+            m.get_or_insert_function(name, tcx.function(ret, params, false), &[])
+                .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())))
+        };
+        let create_handle = decl(
+            b"dx.op.createHandle",
+            handle_ty,
+            &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty],
+        );
+        let uav = b.call(
+            create_handle,
+            &[
+                c32(op::CREATE_HANDLE),
+                c8(u8::try_from(resource_class::UAV).unwrap()),
+                c32(0),
+                c32(0),
+                c1(false),
+            ],
+        );
+        let buf_load = decl(
+            b"dx.op.bufferLoad.f32",
+            resret_f32,
+            &[i32_ty, handle_ty, i32_ty, i32_ty],
+        );
+        let _ = b.call(
+            buf_load,
+            &[c32(op::BUFFER_LOAD), uav, c32(0), cx.undef(i32_ty)],
+        );
+        b.ret_void();
+
+        let uav_extra = cx.md_node(&[int_md(0), int_md(u64::from(component_type::F32))]);
+        let uav_md = cx.md_node(&[
+            int_md(0),
+            ptr::null_mut(),
+            cx.md_string(b"ro_uav"),
+            int_md(0),
+            int_md(0),
+            int_md(1),
+            int_md(u64::from(resource_kind::TYPED_BUFFER)),
+            int_md(0),
+            int_md(0),
+            int_md(0),
+            uav_extra,
+        ]);
+        let res = cx.md_node(&[
+            ptr::null_mut(),
+            cx.md_node(&[uav_md]),
+            ptr::null_mut(),
+            ptr::null_mut(),
+        ]);
+        cx.md_node(&[
+            main_fn.val().as_metadata(),
+            cx.md_string(b"main"),
+            ptr::null_mut(),
+            res,
+            ptr::null_mut(),
+        ])
+    });
+
+    assert!(!shader.writes_uav);
+    assert!(!shader.info.uav_map.is_empty());
+    let refl = shader.reflection();
+    assert_eq!(refl.writes_uav & 1, 0);
+    assert_eq!(refl.writes_uav & 8, 8);
 }

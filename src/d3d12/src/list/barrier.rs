@@ -422,17 +422,29 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 }
             }
             D3D12_RESOURCE_BARRIER_TYPE_UAV => {
-                clear_discardable_render = true;
                 // SAFETY: `b.r#type == D3D12_RESOURCE_BARRIER_TYPE_UAV` selects `uav`.
                 let uav = unsafe { &*b.barrier.uav };
                 // SAFETY: `uav.resource` is null or a valid `Resource`.
                 let key = unsafe { resource_key(uav.resource.cast_const()) };
+                let (is_texture, simultaneous) = if key.is_null() {
+                    (true, true)
+                } else {
+                    // SAFETY: `key` is non-null, so `uav.resource` is a non-null `Resource`.
+                    let desc = unsafe { (*uav.resource.cast::<Resource>()).desc_scoped() };
+                    (
+                        desc.dimension != D3D12_RESOURCE_DIMENSION_BUFFER,
+                        (desc.flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0,
+                    )
+                };
+                if key.is_null() || is_texture {
+                    clear_discardable_render = true;
+                }
                 if !key.is_null() {
                     list.submission.barrier_names.push((call, key));
                 }
                 list.submission.barrier_events.push(BarrierEvent {
                     barrier_id: call,
-                    kind: BarrierEventKind::Uav { key },
+                    kind: BarrierEventKind::Uav { key, simultaneous },
                 });
                 if key.is_null() {
                     list.discarded_resources.clear();

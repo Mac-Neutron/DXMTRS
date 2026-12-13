@@ -674,6 +674,8 @@ pub fn pre_draw_with_options(
             simultaneous_color_mask: list.render_pass.simultaneous_color_mask,
             simultaneous_dsv: list.render_pass.simultaneous_dsv,
             uav_writes: false,
+            pre_raster_reads_uav: false,
+            ps_reads_uav: false,
             vs_reads_texture: false,
             depth_read: false,
             depth_written: false,
@@ -874,6 +876,16 @@ pub fn pre_draw_with_options(
         // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
         unsafe { (*alloc.encoder_current.cast::<RenderEncoderData>()).uav_writes = true };
         purge_uav_discarded_resources(list, alloc);
+    }
+    if pso_gfx.pre_raster_reads_uav {
+        // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
+        unsafe {
+            (*alloc.encoder_current.cast::<RenderEncoderData>()).pre_raster_reads_uav = true;
+        }
+    }
+    if pso_gfx.ps_reads_uav {
+        // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
+        unsafe { (*alloc.encoder_current.cast::<RenderEncoderData>()).ps_reads_uav = true };
     }
     if pso_gfx.vs_reads_texture {
         // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
