@@ -11,7 +11,7 @@ use mtld3d_types::{
     D3DDECLUSAGE_POSITION, D3DDECLUSAGE_POSITIONT, D3DDECLUSAGE_PSIZE, D3DDECLUSAGE_TEXCOORD,
     D3DTA_CONSTANT, D3DTA_CURRENT, D3DTA_SELECTMASK, D3DTA_TEXTURE, D3DTA_TFACTOR,
     D3DTOP_BLENDFACTORALPHA, D3DTOP_BUMPENVMAP, D3DTOP_BUMPENVMAPLUMINANCE, D3DTOP_DISABLE,
-    D3DTOP_DOTPRODUCT3, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2,
+    D3DTOP_DOTPRODUCT3, D3DTOP_LERP, D3DTOP_MULTIPLYADD, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2,
 };
 
 use super::link::MAX_LINKED_INPUTS;
@@ -363,14 +363,47 @@ pub const fn is_bump_env_op(op: u32) -> bool {
     matches!(op, D3DTOP_BUMPENVMAP | D3DTOP_BUMPENVMAPLUMINANCE)
 }
 
+/// Whether `op` reads a third argument, `D3DTSS_COLORARG0` or `D3DTSS_ALPHAARG0`.
+///
+/// Only `D3DTOP_MULTIPLYADD` and `D3DTOP_LERP` do. The key builder packs a
+/// stage's ARG0 for these two and leaves its bits zero for every other
+/// operation, so a stage that does not read ARG0 keys as it did without it.
+#[must_use]
+pub const fn op_reads_arg0(op: u32) -> bool {
+    matches!(op, D3DTOP_MULTIPLYADD | D3DTOP_LERP)
+}
+
+const ARG0_SELECTOR_MASK: u8 = 0b0000_0111;
+const ARG0_MODIFIER_MASK: u8 = 0b0011_0000;
+const ARG0_MODIFIER_SHIFT: u8 = 2;
+const ARG_BITS: u8 = 0b0011_1111;
+const ARG0_COLOR_SELECTOR_SHIFT: u8 = 2;
+const ARG0_ALPHA_SELECTOR_SHIFT: u8 = 5;
+
 bitflags::bitflags! {
-    /// Texture presence and result destination share one byte in the stage key.
+    /// Texture presence, result destination and the ARG0 selectors share one byte in the stage key.
+    ///
+    /// `COLOR_ARG0` and `ALPHA_ARG0` are three-bit fields, not flags: each
+    /// holds the `D3DTA_*` selector of that operation's ARG0, which
+    /// [`FfStage::color_arg0`] and [`FfStage::alpha_arg0`] read back.
     // Copy keeps the existing seven-byte FfStage value semantics.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Hash)]
     #[repr(transparent)]
     pub struct FfStageFlags: u8 {
         const HAS_TEXTURE = 1 << 0;
         const RESULT_TEMP = 1 << 1;
+        const COLOR_ARG0 = ARG0_SELECTOR_MASK << ARG0_COLOR_SELECTOR_SHIFT;
+        const ALPHA_ARG0 = ARG0_SELECTOR_MASK << ARG0_ALPHA_SELECTOR_SHIFT;
+    }
+}
+
+impl FfStageFlags {
+    /// Whether `bits` is a flags byte the key builder can produce.
+    #[must_use]
+    pub fn is_canonical(bits: u8) -> bool {
+        let in_space = |field: u8| u32::from(field) <= D3DTA_CONSTANT;
+        in_space((bits >> ARG0_COLOR_SELECTOR_SHIFT) & ARG0_SELECTOR_MASK)
+            && in_space(bits >> ARG0_ALPHA_SELECTOR_SHIFT)
     }
 }
 
@@ -427,14 +460,14 @@ impl FfStage {
         let color = if self.color_uses_unbound_fallback() {
             selector == D3DTA_CURRENT
         } else {
-            op_reads_argument(self.color_op, self.color_arg1, self.color_arg2, selector)
+            self.color_reads(selector)
         };
         color
             || (!self.color_writes_alpha()
                 && if self.alpha_uses_unbound_fallback() {
                     selector == D3DTA_CURRENT
                 } else {
-                    op_reads_argument(self.alpha_op, self.alpha_arg1, self.alpha_arg2, selector)
+                    self.alpha_reads(selector)
                 })
     }
 
@@ -443,12 +476,86 @@ impl FfStage {
             .set(FfStageFlags::RESULT_TEMP, result == FfStageResult::Temp);
     }
 
+    /// The colour operation's ARG0, a narrowed `D3DTA_*` value.
+    #[must_use]
+    pub const fn color_arg0(&self) -> u8 {
+        unpack_arg0(
+            self.flags.bits() >> ARG0_COLOR_SELECTOR_SHIFT,
+            self.color_arg2,
+        )
+    }
+
+    /// The alpha operation's ARG0, a narrowed `D3DTA_*` value.
+    #[must_use]
+    pub const fn alpha_arg0(&self) -> u8 {
+        unpack_arg0(
+            self.flags.bits() >> ARG0_ALPHA_SELECTOR_SHIFT,
+            self.alpha_arg2,
+        )
+    }
+
+    /// Pack `arg`, a narrowed `D3DTA_*` value, as the colour operation's ARG0.
+    ///
+    /// Call after `color_arg2` is set: the modifiers share that byte.
+    pub const fn set_color_arg0(&mut self, arg: u8) {
+        self.flags = FfStageFlags::from_bits_retain(pack_arg0_selector(
+            self.flags.bits(),
+            FfStageFlags::COLOR_ARG0.bits(),
+            ARG0_COLOR_SELECTOR_SHIFT,
+            arg,
+        ));
+        self.color_arg2 = pack_arg0_modifiers(self.color_arg2, arg);
+    }
+
+    /// Pack `arg`, a narrowed `D3DTA_*` value, as the alpha operation's ARG0.
+    ///
+    /// Call after `alpha_arg2` is set: the modifiers share that byte.
+    pub const fn set_alpha_arg0(&mut self, arg: u8) {
+        self.flags = FfStageFlags::from_bits_retain(pack_arg0_selector(
+            self.flags.bits(),
+            FfStageFlags::ALPHA_ARG0.bits(),
+            ARG0_ALPHA_SELECTOR_SHIFT,
+            arg,
+        ));
+        self.alpha_arg2 = pack_arg0_modifiers(self.alpha_arg2, arg);
+    }
+
+    /// The colour operation's arguments in `[ARG0, ARG1, ARG2]` order, ARG0 unpacked.
+    #[must_use]
+    pub const fn color_args(self) -> [u8; 3] {
+        [
+            self.color_arg0(),
+            self.color_arg1,
+            self.color_arg2 & ARG_BITS,
+        ]
+    }
+
+    /// The alpha operation's arguments in `[ARG0, ARG1, ARG2]` order, ARG0 unpacked.
+    #[must_use]
+    pub const fn alpha_args(self) -> [u8; 3] {
+        [
+            self.alpha_arg0(),
+            self.alpha_arg1,
+            self.alpha_arg2 & ARG_BITS,
+        ]
+    }
+
+    fn color_reads(self, selector: u32) -> bool {
+        op_reads_argument(self.color_op, self.color_arg1, self.color_arg2, selector)
+            || (op_reads_arg0(u32::from(self.color_op)) && selects(self.color_arg0(), selector))
+    }
+
+    fn alpha_reads(self, selector: u32) -> bool {
+        op_reads_argument(self.alpha_op, self.alpha_arg1, self.alpha_arg2, selector)
+            || (op_reads_arg0(u32::from(self.alpha_op)) && selects(self.alpha_arg0(), selector))
+    }
+
     fn color_uses_unbound_fallback(self) -> bool {
-        !self.has_texture() && op_reads_texture(self.color_op, self.color_arg1, self.color_arg2)
+        !self.has_texture() && self.color_reads(D3DTA_TEXTURE)
     }
 
     fn alpha_uses_unbound_fallback(self) -> bool {
-        !self.has_texture() && op_reads_texture(self.alpha_op, self.alpha_arg1, self.alpha_arg2)
+        !self.has_texture() && self.alpha_reads(D3DTA_TEXTURE)
     }
 
     fn color_writes_alpha(self) -> bool {
@@ -456,13 +563,17 @@ impl FfStage {
     }
 
     fn references_texture_factor(self) -> bool {
-        let selects_factor = |a: u8| u32::from(a) & D3DTA_SELECTMASK == D3DTA_TFACTOR;
+        let selects_factor = |a: u8| selects(a, D3DTA_TFACTOR);
         u32::from(self.color_op) == D3DTOP_BLENDFACTORALPHA
             || u32::from(self.alpha_op) == D3DTOP_BLENDFACTORALPHA
             || selects_factor(self.color_arg1)
             || selects_factor(self.color_arg2)
+            || (op_reads_arg0(u32::from(self.color_op)) && selects_factor(self.color_arg0()))
             || (u32::from(self.alpha_op) != D3DTOP_DISABLE
-                && (selects_factor(self.alpha_arg1) || selects_factor(self.alpha_arg2)))
+                && (selects_factor(self.alpha_arg1)
+                    || selects_factor(self.alpha_arg2)
+                    || (op_reads_arg0(u32::from(self.alpha_op))
+                        && selects_factor(self.alpha_arg0()))))
     }
 }
 
@@ -565,25 +676,31 @@ pub const fn ff_attr_index_for_semantic(usage: u8, usage_index: u8) -> Option<u1
     }
 }
 
-/// Does `op` read a `D3DTA_TEXTURE` argument?
-///
-/// An op that selects only the other slot (SELECTARG1 ignores arg2, SELECTARG2
-/// ignores arg1) does not consume the unread one. Used to detect a texture
-/// stage referencing an unbound texture so it falls back to CURRENT.
-fn op_reads_texture(op: u8, arg1: u8, arg2: u8) -> bool {
-    op_reads_argument(op, arg1, arg2, D3DTA_TEXTURE)
-}
-
-/// Does `op` consume an argument naming `selector`?
+/// Does `op` consume ARG1 or ARG2 naming `selector`?
 ///
 /// `D3DTOP_DISABLE` consumes none: a disabled colour operation ends the
 /// cascade, and a disabled alpha operation keeps the register's alpha.
 fn op_reads_argument(op: u8, arg1: u8, arg2: u8, selector: u32) -> bool {
     let op = u32::from(op);
-    let selected = |a: u8| u32::from(a) & D3DTA_SELECTMASK == selector;
     op != D3DTOP_DISABLE
-        && ((selected(arg1) && op != D3DTOP_SELECTARG2)
-            || (selected(arg2) && op != D3DTOP_SELECTARG1))
+        && ((selects(arg1, selector) && op != D3DTOP_SELECTARG2)
+            || (selects(arg2, selector) && op != D3DTOP_SELECTARG1))
+}
+
+const fn selects(arg: u8, selector: u32) -> bool {
+    arg as u32 & D3DTA_SELECTMASK == selector
+}
+
+const fn unpack_arg0(selector_bits: u8, carrier: u8) -> u8 {
+    (selector_bits & ARG0_SELECTOR_MASK) | ((carrier >> ARG0_MODIFIER_SHIFT) & ARG0_MODIFIER_MASK)
+}
+
+const fn pack_arg0_selector(flags: u8, field: u8, shift: u8, arg: u8) -> u8 {
+    (flags & !field) | ((arg & ARG0_SELECTOR_MASK) << shift)
+}
+
+const fn pack_arg0_modifiers(carrier: u8, arg: u8) -> u8 {
+    (carrier & ARG_BITS) | ((arg & ARG0_MODIFIER_MASK) << ARG0_MODIFIER_SHIFT)
 }
 
 #[cfg(test)]

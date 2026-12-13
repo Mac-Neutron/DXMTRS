@@ -23,8 +23,13 @@ use dxmt_core::{
     resource::{Buffer, BufferAllocation, BufferAllocationFlags},
 };
 use mtld3d_core::{
-    buffer_rename::{LockPlan, PreserveKind, plan_lock},
+    buffer_rename::{
+        BufferMapMode, IndexLockParams, IndexLockPlan, LockPlan, PreserveKind,
+        index_lock_skips_reads, plan_lock, record_lock_boundary, retire_awaited_reads,
+        settle_index_lock,
+    },
     ids::BufferId,
+    pending_reads::PendingReads,
 };
 use mtld3d_types::{D3DLOCK_NOOVERWRITE, D3DLOCK_READONLY};
 use rustc_hash::FxHashMap;
@@ -105,6 +110,14 @@ struct Dynamic {
     ///
     /// Set after the draw is recorded; back to 0 when a lock takes a new name.
     last_use: u64,
+    /// Open `Lock`s on this buffer that have not yet ended via `Unlock`.
+    open_locks: u32,
+    /// Replaced allocations kept out of `DynamicBuffer`'s reuse queue while `open_locks > 0`.
+    kept_names: Vec<(Arc<BufferAllocation>, u64)>,
+    /// `Direct` index buffers: index bytes queued draws may still read, one span per submit seq.
+    pending_reads: PendingReads,
+    /// `Direct` index buffers: snapshot of `pending_reads` at the last lock without `NOOVERWRITE`.
+    reads_before_lock: PendingReads,
 }
 
 impl CoreDevice {
@@ -181,6 +194,10 @@ impl CoreDevice {
             length,
             mapped: memory,
             last_use: 0,
+            open_locks: 0,
+            kept_names: Vec::new(),
+            pending_reads: PendingReads::empty(),
+            reads_before_lock: PendingReads::empty(),
         };
         let stored = Stored {
             buffer,
@@ -228,19 +245,20 @@ impl CoreDevice {
         size: u32,
     ) -> *mut u8 {
         if flags & (D3DLOCK_NOOVERWRITE | D3DLOCK_READONLY) != 0 {
-            let Some(dynamic) = self.buffers.map.get(&id).and_then(|s| s.dynamic.as_ref()) else {
+            let Some(dynamic) = self.dynamic_mut(id) else {
                 return core::ptr::null_mut();
             };
             if offset > dynamic.length || dynamic.mapped.is_null() {
                 return core::ptr::null_mut();
             }
+            dynamic.open_locks = dynamic.open_locks.saturating_add(1);
             // SAFETY: `offset` is at most the buffer's length, which a suballocation of every name
             // holds, so the pointer is inside the name's memory or one past its end.
             return unsafe { dynamic.mapped.add(offset as usize) };
         }
         // The entry is not held across the rename: the hold, the emits and the ledger are the
         // device's.
-        let Some((names, length, last_use, mut base)) = self.dynamic(id) else {
+        let Some((names, length, last_use, mut base, keep_old)) = self.dynamic(id) else {
             return core::ptr::null_mut();
         };
         if offset > length {
@@ -249,7 +267,10 @@ impl CoreDevice {
         let coherent = self.device.queue().coherent_seq();
         if let LockPlan::Rename { preserve } =
             plan_lock(flags, usage, length, offset, size, last_use, coherent)
-            && let Some(new_mapped) = self.rename(&names, base, length, preserve)
+            && let Some(RenamedName {
+                mapped: new_mapped,
+                kept,
+            }) = self.rename(&names, base, length, preserve, keep_old)
         {
             base = new_mapped;
             let generation = self.buffers.bump_generation();
@@ -257,7 +278,12 @@ impl CoreDevice {
                 stored.generation = generation;
                 if let Some(dynamic) = stored.dynamic.as_mut() {
                     dynamic.last_use = 0;
+                    dynamic.pending_reads.clear();
+                    dynamic.reads_before_lock.clear();
                     dynamic.mapped = new_mapped;
+                    if let Some(kept) = kept {
+                        dynamic.kept_names.push(kept);
+                    }
                 }
             }
         }
@@ -265,9 +291,162 @@ impl CoreDevice {
             // Every name taken has memory (checked as it is taken).
             return base;
         }
+        if let Some(dynamic) = self.dynamic_mut(id) {
+            dynamic.open_locks = dynamic.open_locks.saturating_add(1);
+        }
         // SAFETY: `offset` is at most the buffer's length, which a suballocation of every name
         // holds, so the pointer is inside the name's memory or one past its end.
         unsafe { base.add(offset as usize) }
+    }
+
+    /// Locks `id`'s dynamic index buffer, preserving queued index reads.
+    ///
+    /// Preserves reads across plain and `D3DLOCK_NOOVERWRITE` boundaries. Null when the store
+    /// holds no dynamic buffer of `id` or `offset` is past its length.
+    #[must_use]
+    pub fn dynamic_index_lock(
+        &mut self,
+        id: BufferId,
+        flags: u32,
+        usage: u32,
+        offset: u32,
+        size: u32,
+    ) -> *mut u8 {
+        let (skips_reads, mapped, length) = {
+            let Some(dynamic) = self.buffers.map.get(&id).and_then(|s| s.dynamic.as_ref()) else {
+                return core::ptr::null_mut();
+            };
+            (
+                index_lock_skips_reads(flags, &dynamic.reads_before_lock),
+                dynamic.mapped,
+                dynamic.length,
+            )
+        };
+        if offset > length {
+            return core::ptr::null_mut();
+        }
+        if skips_reads {
+            if mapped.is_null() {
+                return core::ptr::null_mut();
+            }
+            if let Some(dynamic) = self.dynamic_mut(id) {
+                record_lock_boundary(
+                    flags,
+                    BufferMapMode::Direct,
+                    &dynamic.pending_reads,
+                    &mut dynamic.reads_before_lock,
+                );
+                dynamic.open_locks = dynamic.open_locks.saturating_add(1);
+            }
+            // SAFETY: `offset` is at most the buffer's length, which a suballocation of every
+            // name holds, so the pointer is inside the name's memory or one past its end.
+            return unsafe { mapped.add(offset as usize) };
+        }
+        let coherent = self.device.queue().coherent_seq();
+        let Some((names, length, mut base, keep_old, plan)) = ({
+            let Some(dynamic) = self.dynamic_mut(id) else {
+                return core::ptr::null_mut();
+            };
+            let params = IndexLockParams {
+                flags,
+                usage,
+                logical_len: dynamic.length,
+                offset_to_lock: offset,
+                size_to_lock: size,
+                last_submit_seq: dynamic.last_use,
+                coherent_seq: coherent,
+                another_lock_open: dynamic.open_locks != 0,
+            };
+            let plan = settle_index_lock(
+                &params,
+                &mut dynamic.pending_reads,
+                &mut dynamic.reads_before_lock,
+            );
+            Some((
+                Arc::clone(&dynamic.names),
+                dynamic.length,
+                dynamic.mapped,
+                dynamic.open_locks != 0,
+                plan,
+            ))
+        }) else {
+            return core::ptr::null_mut();
+        };
+        match plan {
+            IndexLockPlan::WriteInPlace => {}
+            IndexLockPlan::AwaitQueuedDraws { seq } => {
+                self.sync_to(seq);
+                if let Some(dynamic) = self.dynamic_mut(id) {
+                    retire_awaited_reads(
+                        seq,
+                        &mut dynamic.pending_reads,
+                        &mut dynamic.reads_before_lock,
+                        &mut dynamic.last_use,
+                    );
+                }
+            }
+            IndexLockPlan::Rename { preserve } => {
+                if let Some(RenamedName {
+                    mapped: new_mapped,
+                    kept,
+                }) = self.rename(&names, base, length, preserve, keep_old)
+                {
+                    base = new_mapped;
+                    let generation = self.buffers.bump_generation();
+                    if let Some(stored) = self.buffers.map.get_mut(&id) {
+                        stored.generation = generation;
+                        if let Some(dynamic) = stored.dynamic.as_mut() {
+                            dynamic.last_use = 0;
+                            dynamic.pending_reads.clear();
+                            dynamic.reads_before_lock.clear();
+                            dynamic.mapped = new_mapped;
+                            if let Some(kept) = kept {
+                                dynamic.kept_names.push(kept);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if base.is_null() {
+            return base;
+        }
+        if let Some(dynamic) = self.dynamic_mut(id) {
+            record_lock_boundary(
+                flags,
+                BufferMapMode::Direct,
+                &dynamic.pending_reads,
+                &mut dynamic.reads_before_lock,
+            );
+            dynamic.open_locks = dynamic.open_locks.saturating_add(1);
+        }
+        // SAFETY: `offset` is at most the buffer's length, which a suballocation of every name
+        // holds, so the pointer is inside the name's memory or one past its end.
+        unsafe { base.add(offset as usize) }
+    }
+
+    /// Ends one open `Lock` on `id`'s dynamic buffer.
+    ///
+    /// Returns any names replaced while locked to reuse/retention once the last open lock ends.
+    pub fn dynamic_lock_end(&mut self, id: BufferId) {
+        let Some(dynamic) = self.dynamic_mut(id) else {
+            return;
+        };
+        if dynamic.open_locks == 0 {
+            return;
+        }
+        dynamic.open_locks -= 1;
+        if dynamic.open_locks != 0 || dynamic.kept_names.is_empty() {
+            return;
+        }
+        let names = Arc::clone(&dynamic.names);
+        let kept = core::mem::take(&mut dynamic.kept_names);
+        let coherent = self.device.queue().coherent_seq();
+        for (alloc, seq) in kept {
+            let held = alloc.suballocation_size() * u64::from(alloc.suballocation_count());
+            names.recycle(seq, alloc);
+            self.retained.add(seq, held, coherent);
+        }
     }
 
     /// The bytes `[first, first + len)` of `id`'s dynamic buffer as the CPU last wrote them.
@@ -390,14 +569,25 @@ impl CoreDevice {
         }
     }
 
-    /// `id`'s dynamic buffer: its names, its length, the chunk that last read it and mapped ptr.
-    fn dynamic(&self, id: BufferId) -> Option<(Arc<DynamicBuffer>, u32, u64, *mut u8)> {
+    /// Notes a queued indexed draw read `[offset, offset + size)` on `id`'s dynamic index buffer.
+    pub(super) fn note_dynamic_index_read(&mut self, id: BufferId, offset: u32, size: u32) {
+        let seq = self.device.queue().current_seq();
+        if let Some(dynamic) = self.dynamic_mut(id) {
+            dynamic
+                .pending_reads
+                .note(seq, offset, size, dynamic.length);
+        }
+    }
+
+    /// Returns `id`'s dynamic buffer state (`names`, `length`, `last_use`, `mapped`, `locked`).
+    fn dynamic(&self, id: BufferId) -> Option<(Arc<DynamicBuffer>, u32, u64, *mut u8, bool)> {
         let dynamic = self.buffers.map.get(&id)?.dynamic.as_ref()?;
         Some((
             Arc::clone(&dynamic.names),
             dynamic.length,
             dynamic.last_use,
             dynamic.mapped,
+            dynamic.open_locks != 0,
         ))
     }
 
@@ -410,18 +600,21 @@ impl CoreDevice {
     /// The next suballocation of the immediate name, else a name the GPU is done with as of the
     /// coherent chunk read after the hold, or a new allocation. The step and the new name each
     /// reach the encode thread as a closure, after the draws recorded before; a new name puts
-    /// the old one's bytes in the ledger. `PreserveKind::Cpu` copies the first `length` bytes of
-    /// `source` (the immediate suballocation before the rename) into the new one.
+    /// the old one's bytes in the ledger (or returns `(old, seq)` to the caller while `keep_old`
+    /// is true so an earlier lock pointer still addresses it until `dynamic_lock_end`).
+    /// `PreserveKind::Cpu` copies the first `length` bytes of `source` (the immediate
+    /// suballocation before the rename) into the new one.
     fn rename(
         &mut self,
         names: &DynamicBuffer,
         source: *mut u8,
         length: u32,
         preserve: PreserveKind,
-    ) -> Option<*mut u8> {
-        let to = if let Some((name, next, mapped_ptr)) = names.next_suballocation() {
+        keep_old: bool,
+    ) -> Option<RenamedName> {
+        let (to, kept) = if let Some((name, next, mapped_ptr)) = names.next_suballocation() {
             self.emit(move |_| name.use_suballocation(next));
-            mapped_ptr
+            (mapped_ptr, None)
         } else {
             self.hold_under_cap();
             let queue = self.device.queue();
@@ -435,24 +628,36 @@ impl CoreDevice {
                 );
                 return None;
             };
-            let old = names.immediate_name();
-            names.update_immediate_name(seq, Arc::clone(&name), 0, false);
+            let kept = if keep_old {
+                let old = names.swap_immediate_name(Arc::clone(&name), 0, false);
+                Some((old, seq))
+            } else {
+                let old = names.immediate_name();
+                names.update_immediate_name(seq, Arc::clone(&name), 0, false);
+                let held = old.suballocation_size() * u64::from(old.suballocation_count());
+                self.retained.add(seq, held, coherent);
+                None
+            };
             let buffer = Arc::clone(names.buffer());
             self.emit(move |_| {
                 name.use_suballocation(0);
                 let _ = buffer.rename(Arc::clone(&name));
             });
-            let held = old.suballocation_size() * u64::from(old.suballocation_count());
-            self.retained.add(seq, held, coherent);
-            mapped_ptr
+            (mapped_ptr, kept)
         };
         if preserve == PreserveKind::Cpu && !source.is_null() && !to.is_null() {
             // SAFETY: `source` and `to` are suballocations of names taken with memory, each
             // holding the buffer's `length` bytes, and distinct (a step or another name).
             unsafe { core::ptr::copy_nonoverlapping(source, to, length as usize) };
         }
-        Some(to)
+        Some(RenamedName { mapped: to, kept })
     }
+}
+
+/// The mapped pointer returned by [`CoreDevice::rename`] and any held old allocation.
+struct RenamedName {
+    mapped: *mut u8,
+    kept: Option<(Arc<BufferAllocation>, u64)>,
 }
 
 /// A name's memory and its bytes (every suballocation), when it is usable.

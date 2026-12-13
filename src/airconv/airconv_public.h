@@ -252,7 +252,7 @@ struct SM50_SHADER_D3D9_DATA {
   enum SM50_SHADER_COMPILATION_ARGUMENT_TYPE type;
   uint32_t stage;
   uint8_t vs[6];
-  uint8_t ps[22];
+  uint8_t ps[24];
 };
 
 enum SM50_SHADER_METAL_VERSION {

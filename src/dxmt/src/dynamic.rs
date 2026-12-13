@@ -76,6 +76,20 @@ impl DynamicBuffer {
         );
     }
 
+    /// Makes `allocation` the name, returning the old one without queuing it for reuse.
+    ///
+    /// The caller holds the returned allocation (for instance, while an earlier D3D9 lock
+    /// pointer still addresses it) until passing it to [`Self::recycle`].
+    #[must_use]
+    pub fn swap_immediate_name(
+        &self,
+        allocation: Arc<BufferAllocation>,
+        suballocation: u32,
+        owned_by_command_list: bool,
+    ) -> Arc<BufferAllocation> {
+        lock(&self.state).swap(allocation, suballocation, owned_by_command_list)
+    }
+
     /// Takes back an allocation a command list used: free once the GPU finished `current_seq`.
     pub fn recycle(&self, current_seq: u64, allocation: Arc<BufferAllocation>) {
         lock(&self.state).recycle(current_seq, allocation);
@@ -240,13 +254,19 @@ impl<A> Renames<A> {
     }
 
     fn rename(&mut self, current_seq: u64, allocation: Arc<A>, suballocation: u32, owned: bool) {
-        let old = mem::replace(&mut self.name, allocation);
-        if !self.owned_by_command_list {
+        let was_owned = self.owned_by_command_list;
+        let old = self.swap(allocation, suballocation, owned);
+        if !was_owned {
             self.fifo.push_back((old, current_seq));
         }
+    }
+
+    const fn swap(&mut self, allocation: Arc<A>, suballocation: u32, owned: bool) -> Arc<A> {
+        let old = mem::replace(&mut self.name, allocation);
         self.suballocation = suballocation;
         self.owned_by_command_list = owned;
         self.name_piece = 0;
+        old
     }
 
     fn recycle(&mut self, current_seq: u64, allocation: Arc<A>) {

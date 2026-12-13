@@ -400,6 +400,7 @@ src/d3d9/core/src/depth_stencil_state.rs StencilFaceState Clone,Copy,Debug,Parti
 src/d3d9/core/src/dirty_range.rs DirtyRange Clone,Copy,Debug,PartialEq,Eq,Default
 src/d3d9/core/src/dirty_rect.rs DirtyRect Clone,Copy,Debug,PartialEq,Eq
 src/d3d9/core/src/display_mode.rs ModeRequest Clone,Copy,Debug,PartialEq,Eq
+src/d3d9/core/src/display_mode.rs ModeSetPlan Clone,Copy,Debug,PartialEq,Eq
 src/d3d9/core/src/dxso/ff.rs FfPsKey Clone,Debug,PartialEq,Eq,Hash
 src/d3d9/core/src/dxso/ff.rs FfStage Clone,Copy,Debug,Default,PartialEq,Eq,Hash
 src/d3d9/core/src/dxso/ff.rs FfStageFlags Clone,Copy,Debug,Default,PartialEq,Eq,Hash
@@ -417,6 +418,7 @@ src/d3d9/core/src/ids.rs ProgramId Clone,Copy,PartialEq,Eq,Hash,Debug
 src/d3d9/core/src/ids.rs TextureId Clone,Copy,PartialEq,Eq,Hash,Debug
 src/d3d9/core/src/level_authority.rs WritePlan Debug,Clone,Copy,PartialEq,Eq
 src/d3d9/core/src/multisample.rs MultiSampleReject Clone,Copy,Debug,PartialEq,Eq
+src/d3d9/core/src/pending_reads.rs PendingSpan Clone,Copy
 src/d3d9/core/src/perf.rs ApiCategory Clone,Copy,Debug,strum::EnumCount
 src/d3d9/core/src/perf.rs BindSubCategory Clone,Copy,Debug,strum::EnumCount
 src/d3d9/core/src/perf.rs DeviceSubCategory Clone,Copy,Debug,strum::EnumCount

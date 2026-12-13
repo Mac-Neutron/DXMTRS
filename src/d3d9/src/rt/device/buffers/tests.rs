@@ -737,14 +737,55 @@ fn dynamic(core: &mut CoreDevice, id: u64, length: u32) -> BufferId {
     id
 }
 
-/// Locks `id` with `flags` over the window `offset`, `size`, the usage of a dynamic buffer.
+/// Locks `id` with `flags` over `[offset, offset + size)`, then closes the lock.
 fn lock(core: &mut CoreDevice, id: BufferId, flags: u32, offset: u32, size: u32) -> *mut u8 {
     let locked = core.dynamic_lock(id, flags, D3DUSAGE_DYNAMIC, offset, size);
     assert!(
         !locked.is_null(),
         "a dynamic buffer's lock answers a pointer"
     );
+    core.dynamic_lock_end(id);
     locked
+}
+
+/// Locks index buffer `id` with `flags` over `[offset, offset + size)`, then closes the lock.
+fn index_lock(core: &mut CoreDevice, id: BufferId, flags: u32, offset: u32, size: u32) -> *mut u8 {
+    let locked = core.dynamic_index_lock(id, flags, D3DUSAGE_DYNAMIC, offset, size);
+    assert!(
+        !locked.is_null(),
+        "a dynamic index buffer's lock answers a pointer"
+    );
+    core.dynamic_lock_end(id);
+    locked
+}
+
+/// Records an indexed draw from stored `vertices` and `indices`.
+fn draw_indexed(
+    core: &mut CoreDevice,
+    vertices: BufferId,
+    indices: BufferId,
+    offset: u64,
+    index_type: u8,
+    count: u32,
+) {
+    let binds = ff_binds();
+    let drawn = DrawData {
+        streams: stored(&[(vertices, 0)]),
+        ..draw(
+            3,
+            count,
+            Some(Indices {
+                data: IndexData::Buffer {
+                    id: indices,
+                    offset,
+                },
+                index_type,
+                count,
+            }),
+            &binds,
+        )
+    };
+    assert_eq!(core.draw(&bound_key(), &drawn), Ok(()));
 }
 
 /// Writes `len` bytes of `value` through a lock's pointer.
@@ -1028,4 +1069,148 @@ fn forget_and_recreate_same_id_rebinds_in_same_pass() {
     let binds = slot0_binds(&calls);
     assert_eq!(binds.len(), 2, "{calls:#?}");
     assert_ne!(binds[0], binds[1], "{calls:#?}");
+}
+
+/// Plain partial index lock overlapping queued reads renames with CPU preserve (#1408).
+#[test]
+fn overlapping_plain_index_lock_renames_with_cpu_preserve() {
+    const DEVICE: u64 = 0x3fb;
+    let mut core = core_on_fakes(DEVICE);
+    let vb = filled(&mut core, 1, 160);
+    let ib = dynamic(&mut core, 2, 5000);
+    let base = index_lock(&mut core, ib, 0, 0, 0);
+    fill(base.wrapping_add(16), 8, 0x5a);
+    draw_indexed(&mut core, vb, ib, 0, 0, 3);
+    let renamed = index_lock(&mut core, ib, 0, 0, 6);
+    assert_ne!(renamed, base, "overlapping plain lock must rename");
+    assert_eq!(
+        read(renamed.wrapping_add(16), 8),
+        [0x5a; 8],
+        "tail bytes outside the lock window must survive"
+    );
+    draw_indexed(&mut core, vb, ib, 0, 0, 3);
+    core.drain();
+    let calls = dxmt_fakes::take_calls(DEVICE);
+    let ib_handles: Vec<_> = calls
+        .iter()
+        .filter_map(|c| c.strip_prefix("  render 20 "))
+        .filter_map(|c| c.split_once("index_buffer=#"))
+        .map(|(_, rest)| rest.split(' ').next().unwrap_or(""))
+        .collect();
+    assert_eq!(ib_handles.len(), 2, "{calls:#?}");
+    assert_ne!(ib_handles[0], ib_handles[1], "{calls:#?}");
+}
+
+/// Plain partial index lock disjoint from queued reads writes in place (#1408).
+#[test]
+fn disjoint_plain_index_lock_writes_in_place() {
+    const DEVICE: u64 = 0x3fc;
+    let mut core = core_on_fakes(DEVICE);
+    let vb = filled(&mut core, 1, 160);
+    let ib = dynamic(&mut core, 2, 5000);
+    let base = index_lock(&mut core, ib, 0, 0, 0);
+    draw_indexed(&mut core, vb, ib, 0, 0, 3);
+    let in_place = index_lock(&mut core, ib, 0, 12, 12);
+    assert_eq!(in_place, base.wrapping_add(12));
+    draw_indexed(&mut core, vb, ib, 12, 0, 3);
+    core.drain();
+    let calls = dxmt_fakes::take_calls(DEVICE);
+    let ib_handles: Vec<_> = calls
+        .iter()
+        .filter_map(|c| c.strip_prefix("  render 20 "))
+        .filter_map(|c| c.split_once("index_buffer=#"))
+        .map(|(_, rest)| rest.split(' ').next().unwrap_or(""))
+        .collect();
+    assert_eq!(ib_handles.len(), 2, "{calls:#?}");
+    assert_eq!(ib_handles[0], ib_handles[1], "{calls:#?}");
+}
+
+/// `D3DLOCK_NOOVERWRITE` after a plain index lock checks the boundary snapshot (#1436).
+#[test]
+fn nooverwrite_after_plain_index_lock_respects_boundary_snapshot() {
+    const DEVICE: u64 = 0x3fd;
+    let mut core = core_on_fakes(DEVICE);
+    let vb = filled(&mut core, 1, 160);
+    let ib = dynamic(&mut core, 2, 5000);
+    let base = index_lock(&mut core, ib, 0, 0, 0);
+    // Draw1 before the plain lock reads [0, 6).
+    draw_indexed(&mut core, vb, ib, 0, 0, 3);
+    // Disjoint plain lock snapshots [0, 6) into `reads_before_lock`.
+    assert_eq!(index_lock(&mut core, ib, 0, 12, 6), base.wrapping_add(12));
+    // Draw2 after the plain lock boundary reads [24, 30).
+    draw_indexed(&mut core, vb, ib, 24, 0, 3);
+    // NOOVERWRITE over Draw2 (after boundary) stays in place.
+    assert_eq!(
+        index_lock(&mut core, ib, D3DLOCK_NOOVERWRITE, 24, 6),
+        base.wrapping_add(24)
+    );
+    // NOOVERWRITE over Draw1 (before boundary) must rename with CPU preserve.
+    let renamed = index_lock(&mut core, ib, D3DLOCK_NOOVERWRITE, 0, 6);
+    assert_ne!(renamed, base);
+    core.drain();
+    let _ = dxmt_fakes::take_calls(DEVICE);
+}
+
+/// `D3DLOCK_DISCARD` under an open lock keeps the replaced allocation until unlock (#1434).
+#[test]
+fn discard_under_open_lock_keeps_old_allocation_until_unlock() {
+    const DEVICE: u64 = 0x3fe;
+    let mut core = core_on_fakes(DEVICE);
+    let id = dynamic(&mut core, 1, 5000);
+    let open = core.dynamic_lock(id, D3DLOCK_NOOVERWRITE, D3DUSAGE_DYNAMIC, 0, 0);
+    assert!(!open.is_null());
+    fill(open, 16, 0x41);
+
+    draw_from(&mut core, id, None);
+    let first = lock(&mut core, id, D3DLOCK_DISCARD, 0, 0);
+    assert_ne!(first, open);
+    // Drain the queued draw so `open`'s seq is now coherent.
+    core.drain();
+    assert_eq!(
+        core.retained.bytes(),
+        0,
+        "kept allocation is not queued for retention while lock is open"
+    );
+
+    // Second DISCARD while `open` is still open must NOT reuse `open`'s allocation.
+    draw_from(&mut core, id, None);
+    let second = lock(&mut core, id, D3DLOCK_DISCARD, 0, 0);
+    assert_ne!(second, open, "open allocation stays out of reuse queue");
+    assert_eq!(read(open, 16), [0x41; 16]);
+    fill(open, 16, 0x52);
+
+    // Closing the open lock releases `open`'s allocation to retention/fifo.
+    core.dynamic_lock_end(id);
+    assert!(
+        core.retained.bytes() >= 8192,
+        "ending last open lock queues kept allocation for retention"
+    );
+    core.drain();
+    draw_from(&mut core, id, None);
+    let reused = lock(&mut core, id, D3DLOCK_DISCARD, 0, 0);
+    assert_eq!(
+        reused, open,
+        "after unlock and drain, open allocation can be reused"
+    );
+    let _ = dxmt_fakes::take_calls(DEVICE);
+}
+
+/// Nested overlapping plain index lock while another lock is open waits via `sync_to` (#1408).
+#[test]
+fn nested_overlapping_index_lock_under_open_lock_waits_and_writes_in_place() {
+    const DEVICE: u64 = 0x3ff;
+    let mut core = core_on_fakes(DEVICE);
+    let vb = filled(&mut core, 1, 160);
+    let ib = dynamic(&mut core, 2, 5000);
+    let open = core.dynamic_index_lock(ib, D3DLOCK_NOOVERWRITE, D3DUSAGE_DYNAMIC, 0, 0);
+    assert!(!open.is_null());
+    draw_indexed(&mut core, vb, ib, 0, 0, 3);
+    let seq = core.device().queue().current_seq();
+    let nested = core.dynamic_index_lock(ib, 0, D3DUSAGE_DYNAMIC, 0, 6);
+    assert_eq!(nested, open, "waited lock preserves open pointer in place");
+    assert!(core.device().queue().coherent_seq() >= seq);
+    core.dynamic_lock_end(ib);
+    core.dynamic_lock_end(ib);
+    core.drain();
+    let _ = dxmt_fakes::take_calls(DEVICE);
 }

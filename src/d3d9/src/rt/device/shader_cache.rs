@@ -47,10 +47,10 @@ const MAX_SHADER_TOKENS: usize = 1024 * 1024;
 /// Upper bound on vertex-declaration elements in a decoded recipe blob.
 const MAX_DECL_ELEMENTS: usize = 4096;
 
-const RECIPE_MAGIC: &[u8; 8] = b"D3D9REC1";
+const RECIPE_MAGIC: &[u8; 8] = b"D3D9REC2";
 
 const D3D9_VS_WIRE_U8: u8 = 6;
-const D3D9_PS_WIRE_U8: u8 = 22;
+const D3D9_PS_WIRE_U8: u8 = 24;
 const _: () = assert!(D3D9_VS_WIRE_U8 as usize == D3D9_VS_WIRE);
 const _: () = assert!(D3D9_PS_WIRE_U8 as usize == D3D9_PS_WIRE);
 const _: () = assert!(MAX_LINKED_INPUTS == 8);
@@ -686,6 +686,7 @@ fn encode_pipeline_key(
     out.extend_from_slice(&key.variant.raw_depth_red_mask.to_le_bytes());
     out.extend_from_slice(&key.variant.volume_sampler_mask.to_le_bytes());
     out.extend_from_slice(&key.variant.cube_sampler_mask.to_le_bytes());
+    out.extend_from_slice(&key.variant.point_filter_mask.to_le_bytes());
     out.push(key.variant.tt_projected_mask);
     out.push(key.variant.color_out_mask);
     out.push(key.variant.sample_mask);
@@ -915,6 +916,7 @@ fn decode_pipeline_key(
         raw_depth_red_mask: r.u16()?,
         volume_sampler_mask: r.u16()?,
         cube_sampler_mask: r.u16()?,
+        point_filter_mask: r.u16()?,
         tt_projected_mask: r.u8()?,
         color_out_mask: r.u8()?,
         sample_mask: r.u8()?,

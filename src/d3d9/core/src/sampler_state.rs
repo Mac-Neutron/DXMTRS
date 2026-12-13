@@ -76,6 +76,12 @@ pub const VS_LOD_SLOTS: usize = 4;
 /// Byte length of the vertex LOD uniform.
 pub const VS_LOD_BYTES: usize = VS_LOD_SLOTS * 8;
 
+/// Fragment sampler slots the sub-texel table carries, one `float2` row each.
+pub const SUBTEXEL_SLOTS: usize = LOD_BIAS_SLOTS;
+
+/// Byte length of the fragment sub-texel table (`PS_SUBTEXEL_SLOT`).
+pub const SUBTEXEL_BYTES: usize = SUBTEXEL_SLOTS * 8;
+
 /// Fine-mip clamp `D3DSAMP_MAXMIPLEVEL` is limited to on decode.
 ///
 /// D3D9 leaves the state a full DWORD, but the largest surface the API allows
@@ -531,6 +537,68 @@ pub fn explicit_lod_row(ss: &[u32; SAMPLER_STATE_COUNT]) -> Option<[f32; 2]> {
         f32::from(floor)
     };
     Some([offset, floor])
+}
+
+/// Whether the stage picks texels by point in either direction, minifying or magnifying.
+///
+/// The filters read as [`snapshot_from_state`] narrows them: `D3DTEXF_NONE`
+/// samples as POINT, and `D3DTEXF_ANISOTROPIC` and every value above LINEAR
+/// filter linearly. Only a point sample's texel choice depends on D3D's
+/// sub-texel rounding, so this decides which 2D samples a shader moves onto
+/// it (`VariantKey::point_filter_mask`).
+#[must_use]
+pub const fn point_filtered(ss: &[u32; SAMPLER_STATE_COUNT]) -> bool {
+    ss[D3DSAMP_MAGFILTER as usize] <= D3DTEXF_POINT
+        || ss[D3DSAMP_MINFILTER as usize] <= D3DTEXF_POINT
+}
+
+/// Half of D3D's 1/256-texel step, in the normalized coordinates of a `width` by `height` level.
+///
+/// A point-filtered 2D sample adds it to its coordinate, which picks the
+/// texel D3D hardware's 16.8 fixed-point rounding picks. Both extents are
+/// clamped to at least 1 so division is total.
+#[must_use]
+pub fn subtexel_offset(width: u32, height: u32) -> [f32; 2] {
+    let step = |extent: u32| {
+        (1.0f32 / 512.0) / f32::from(u16::try_from(extent.max(1)).unwrap_or(u16::MAX))
+    };
+    [step(width), step(height)]
+}
+
+/// Per-sampler sub-texel offset table bound at `PS_SUBTEXEL_SLOT`.
+pub struct SubtexelTable {
+    bytes: [u8; SUBTEXEL_BYTES],
+}
+
+impl SubtexelTable {
+    #[must_use]
+    pub const fn new() -> Self {
+        Self {
+            bytes: [0; SUBTEXEL_BYTES],
+        }
+    }
+
+    /// Set sampler slot `slot`'s row, `slot` below [`SUBTEXEL_SLOTS`].
+    pub fn set_row(&mut self, slot: usize, [u, v]: [f32; 2]) {
+        if slot >= SUBTEXEL_SLOTS {
+            return;
+        }
+        let base = slot * 8;
+        self.bytes[base..base + 4].copy_from_slice(&u.to_le_bytes());
+        self.bytes[base + 4..base + 8].copy_from_slice(&v.to_le_bytes());
+    }
+
+    /// The uniform's bytes: row `i` is the `float2` offset of sampler slot `i`.
+    #[must_use]
+    pub const fn bytes(&self) -> &[u8; SUBTEXEL_BYTES] {
+        &self.bytes
+    }
+}
+
+impl Default for SubtexelTable {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 /// A draw's per-slot LOD table: each sampled slot's bias, and the explicit-level rows.

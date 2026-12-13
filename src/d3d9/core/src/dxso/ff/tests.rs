@@ -143,6 +143,36 @@ fn modulate_alpha_add_color_constant_rows_follow_effective_binary_arguments() {
 }
 
 #[test]
+fn packed_arg0_round_trips_and_feeds_liveness() {
+    use mtld3d_types::{
+        D3DTA_ALPHAREPLICATE, D3DTA_COMPLEMENT, D3DTA_CONSTANT, D3DTA_TFACTOR, D3DTOP_LERP,
+        D3DTOP_MULTIPLYADD,
+    };
+    let mut stage = FfStage {
+        color_op: narrow(D3DTOP_MULTIPLYADD),
+        color_arg1: narrow(D3DTA_TEXTURE),
+        color_arg2: narrow(D3DTA_DIFFUSE),
+        alpha_op: narrow(D3DTOP_LERP),
+        alpha_arg1: narrow(D3DTA_CURRENT),
+        alpha_arg2: narrow(D3DTA_DIFFUSE),
+        flags: FfStageFlags::HAS_TEXTURE,
+    };
+    let carg0 = narrow(D3DTA_CONSTANT | D3DTA_COMPLEMENT);
+    let aarg0 = narrow(D3DTA_TFACTOR | D3DTA_ALPHAREPLICATE);
+    stage.set_color_arg0(carg0);
+    stage.set_alpha_arg0(aarg0);
+    assert_eq!(stage.color_arg0(), carg0);
+    assert_eq!(stage.alpha_arg0(), aarg0);
+    assert!(FfStageFlags::is_canonical(stage.flags.bits()));
+    assert!(stage.reads_argument(D3DTA_CONSTANT));
+
+    let mut key = default_ps_key();
+    key.stages[0] = stage;
+    assert_eq!(key.constant_rows(), 2);
+    assert!(key.reads_texture_factor());
+}
+
+#[test]
 fn modulate_color_add_alpha_constant_rows_follow_effective_binary_arguments() {
     use mtld3d_types::{D3DTA_CONSTANT, D3DTA_CURRENT, D3DTOP_MODULATECOLOR_ADDALPHA};
     for (arg1, arg2) in [

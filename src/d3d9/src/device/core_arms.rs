@@ -275,8 +275,7 @@ pub fn present_from(
         mtld3d_shared::log_once_warn_by!(
             target: crate::LOG_TARGET,
             key: u64::from(interval),
-            "PresentationInterval={interval:#x} names no interval; falling through to display-rate \
-             vsync"
+            "PresentationInterval={interval:#x} names no interval; falling through to ONE's pacing"
         );
     }
     let refresh_hz = if interval == D3DPRESENT_INTERVAL_IMMEDIATE {
@@ -291,11 +290,15 @@ pub fn present_from(
              to divide; pacing at display-rate vsync"
         );
     }
-    core.present_paced_from(
+    let mode_hz = mtld3d_core::present::requested_mode_rate(pp);
+    core.present_paced_mode_from(
         visible,
-        interval,
-        refresh_hz,
-        cfg.present_max_fps,
+        &crate::rt::device::PresentPacing {
+            interval,
+            fallback_hz: refresh_hz,
+            max_fps: cfg.present_max_fps,
+            mode_hz,
+        },
         client_surface_reasons,
         source,
     );

@@ -319,7 +319,7 @@ pub struct Sm50ShaderD3d9Data {
     /// 0 a vertex shader, 1 a pixel shader.
     pub stage: u32,
     pub vs: [u8; 6],
-    pub ps: [u8; 22],
+    pub ps: [u8; 24],
 }
 
 // The header's literals are airconv-ir's wire lengths and type number.
@@ -330,7 +330,7 @@ const _: () = {
         r#type: 0,
         stage: 0,
         vs: [0; 6],
-        ps: [0; 22],
+        ps: [0; 24],
     };
     assert!(node.vs.len() == airconv_ir::dxso::spec::VS_SPEC_WIRE);
     assert!(node.ps.len() == airconv_ir::dxso::spec::VARIANT_KEY_WIRE);

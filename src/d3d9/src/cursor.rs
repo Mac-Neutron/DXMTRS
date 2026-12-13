@@ -1676,13 +1676,16 @@ extern "system" fn cursor_wnd_proc(hwnd: *mut c_void, msg: u32, wp: usize, lp: i
         // The deactivation takes the window, not the device: its restore
         // broadcasts `WM_DISPLAYCHANGE` synchronously, which can re-enter
         // this procedure and borrow the device mutably.
-        // SAFETY: see WM_SETCURSOR branch — `dev_ptr` is live for the
-        // lifetime of the subclass.
-        let fullscreen = unsafe { (*dev_ptr).fullscreen_window() };
+        let (fullscreen, held) = {
+            // SAFETY: see WM_SETCURSOR branch — `dev_ptr` is live for the
+            // lifetime of the subclass.
+            let dev = unsafe { &*dev_ptr };
+            (dev.fullscreen_window(), dev.fullscreen_mode())
+        };
         if let Some(window) = fullscreen
             && wp == 0
         {
-            crate::fullscreen::deactivate(window);
+            crate::fullscreen::deactivate(window, held);
         } else if fullscreen.is_some() {
             debug!(
                 target: LOG_TARGET,

@@ -42,6 +42,14 @@ use super::{
     ClearTarget, CoreDevice, CoreOptions, LOG_TARGET, TargetRef, metalfx_available, textures::two_d,
 };
 
+/// Pacing inputs passed from the D3D9 front-end to [`CoreDevice::present_paced_mode_from`].
+pub struct PresentPacing {
+    pub interval: u32,
+    pub fallback_hz: u32,
+    pub max_fps: u32,
+    pub mode_hz: u32,
+}
+
 /// The back buffer: a BGRA8 texture of the swap chain's size, which the presenter shows.
 ///
 /// Draws and clears go to it, or to its multisampled companion when it has one.
@@ -610,17 +618,56 @@ impl CoreDevice {
         extra_cs_reasons: u32,
         source: TargetRef,
     ) {
+        self.present_paced_mode_from(
+            visible,
+            &PresentPacing {
+                interval,
+                fallback_hz,
+                max_fps,
+                mode_hz: 0,
+            },
+            extra_cs_reasons,
+            source,
+        );
+    }
+
+    /// Presents `source` using `panel_max_hz` from `WMTViewSyncAndPoll`.
+    ///
+    /// Also honours a fullscreen request's `mode_hz` when the panel rate is a whole multiple of it.
+    pub fn present_paced_mode_from(
+        &mut self,
+        visible: bool,
+        request: &PresentPacing,
+        extra_cs_reasons: u32,
+        source: TargetRef,
+    ) {
         let source_extent = self.shape(source).map(|s| (s.width, s.height));
         let sync_flags = self.sync_flags_for(source_extent);
         let poll = self.poll_window(sync_flags, source_extent);
-        let hz = poll.as_ref().map_or(fallback_hz, |p| {
-            if p.panel_max_hz > 0 {
-                p.panel_max_hz
-            } else {
-                fallback_hz
-            }
-        });
-        let pacing = mtld3d_core::present::layer_pacing_for(interval, hz, max_fps);
+        let panel_max_hz = poll.as_ref().map_or(0, |p| p.panel_max_hz);
+        let hz = if panel_max_hz > 0 {
+            panel_max_hz
+        } else {
+            request.fallback_hz
+        };
+        let pacing = mtld3d_core::present::layer_pacing_for(
+            request.interval,
+            hz,
+            request.max_fps,
+            request.mode_hz,
+        );
+        if panel_max_hz > 0
+            && mtld3d_core::present::mode_rate_left_to_the_panel(f64::from(panel_max_hz), pacing)
+        {
+            mtld3d_shared::log_once_warn_by!(
+                target: LOG_TARGET,
+                key: (u64::from(pacing.mode_hz) << 32) | u64::from(panel_max_hz),
+                "present: the fullscreen mode asks for {} Hz and the display runs at {} Hz, \
+                 which is not a whole multiple of it, so presents follow the display's rate; \
+                 set the display to a whole multiple of {} Hz to get the requested rate",
+                pacing.mode_hz, panel_max_hz, pacing.mode_hz,
+            );
+        }
         let (after, cap_after) = present_pacing(pacing, hz);
         self.present_with_poll(
             poll,
@@ -1286,14 +1333,24 @@ pub fn present_pacing(pacing: mtld3d_core::present::LayerPacing, refresh_hz: u32
     } else {
         0.0
     };
-    (vsync.max(cap_after), cap_after)
+    let mode_after = if pacing.display_sync && refresh_hz > 0 {
+        match mtld3d_core::present::mode_refresh_periods(f64::from(refresh_hz), pacing.mode_hz) {
+            Some(periods) if periods >= 2 => {
+                1.0 / (f64::from(refresh_hz) / f64::from(periods)).ceil()
+            }
+            _ => 0.0,
+        }
+    } else {
+        0.0
+    };
+    (vsync.max(cap_after).max(mode_after), cap_after)
 }
 
 /// Computes `(after, cap_after)` in seconds for D3D9 `interval`, `refresh_hz`, and `max_fps`.
 #[must_use]
 pub fn present_durations(interval: u32, refresh_hz: u32, max_fps: u32) -> (f64, f64) {
     present_pacing(
-        mtld3d_core::present::layer_pacing_for(interval, refresh_hz, max_fps),
+        mtld3d_core::present::layer_pacing_for(interval, refresh_hz, max_fps, 0),
         refresh_hz,
     )
 }

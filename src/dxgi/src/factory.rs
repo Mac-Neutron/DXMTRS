@@ -161,19 +161,13 @@ extern "system" fn factory_query_interface(
             name: "DXGIFactory",
         },
     };
-    // SAFETY: the slot's `this` is a live factory whose `AddRef` is `factory_add_ref`; `riid` and
-    // `out` are the application's, null or valid, which `qi_table` reads unaligned.
-    unsafe {
-        qi_table(
-            riid.cast(),
-            out,
-            &[(&ANSWERED, this)],
-            || {
-                factory_add_ref(this);
-            },
-            &qi,
-        )
-    }
+    let retain = || {
+        // SAFETY: `this` is a live `Factory` for the duration of `factory_query_interface`.
+        unsafe { add_ref::<Factory>(this) };
+    };
+    // SAFETY: `riid` and `out` are the application's, null or valid, which `qi_table` reads
+    // unaligned.
+    unsafe { qi_table(riid.cast(), out, &[(&ANSWERED, this)], retain, &qi) }
 }
 
 extern "system" fn factory_add_ref(this: *mut c_void) -> u32 {
@@ -249,7 +243,7 @@ extern "system" fn factory_enum_adapters(
         return DXGI_ERROR_INVALID_CALL;
     }
     let mut adapter = ptr::null_mut();
-    let hr = factory_enum_adapters1(this, index, &raw mut adapter);
+    let hr = enum_adapters1_base(this, index, &raw mut adapter);
     // SAFETY: the application's out slot, non-null here.
     unsafe { write_out(out, adapter) };
     hr
@@ -312,7 +306,7 @@ extern "system" fn factory_create_swap_chain(
         windowed: desc.windowed,
     };
     let mut swap_chain = ptr::null_mut();
-    let hr = factory_create_swap_chain_for_hwnd(
+    let hr = create_swap_chain_for_hwnd_base(
         this,
         device,
         desc.output_window,
@@ -340,11 +334,7 @@ extern "system" fn factory_create_software_adapter(
     DXGI_ERROR_UNSUPPORTED
 }
 
-extern "system" fn factory_enum_adapters1(
-    this: *mut c_void,
-    index: u32,
-    out: *mut *mut c_void,
-) -> Hresult {
+fn enum_adapters1_base(this: *mut c_void, index: u32, out: *mut *mut c_void) -> Hresult {
     // SAFETY: the application's out slot, null or writable.
     unsafe { init_return_ptr(out) };
     // SAFETY: winemetal's call; the array it answers is this function's to release.
@@ -357,6 +347,14 @@ extern "system" fn factory_enum_adapters1(
     hr
 }
 
+extern "system" fn factory_enum_adapters1(
+    this: *mut c_void,
+    index: u32,
+    out: *mut *mut c_void,
+) -> Hresult {
+    enum_adapters1_base(this, index, out)
+}
+
 extern "system" fn factory_is_current(_this: *mut c_void) -> i32 {
     i32::from(true)
 }
@@ -365,7 +363,7 @@ extern "system" fn factory_is_windowed_stereo_enabled(_this: *mut c_void) -> i32
     i32::from(false)
 }
 
-extern "system" fn factory_create_swap_chain_for_hwnd(
+fn create_swap_chain_for_hwnd_base(
     this: *mut c_void,
     device: *mut c_void,
     window: Hwnd,
@@ -423,6 +421,26 @@ extern "system" fn factory_create_swap_chain_for_hwnd(
     // SAFETY: the reference the query gave; the interface is not used after it.
     unsafe { dxmt_util::com::release(swap_chain_factory) };
     hr
+}
+
+extern "system" fn factory_create_swap_chain_for_hwnd(
+    this: *mut c_void,
+    device: *mut c_void,
+    window: Hwnd,
+    desc: *const SwapChainDesc1,
+    fullscreen_desc: *const SwapChainFullscreenDesc,
+    restrict_to_output: *mut c_void,
+    out: *mut *mut c_void,
+) -> Hresult {
+    create_swap_chain_for_hwnd_base(
+        this,
+        device,
+        window,
+        desc,
+        fullscreen_desc,
+        restrict_to_output,
+        out,
+    )
 }
 
 extern "system" fn factory_create_swap_chain_for_core_window(
@@ -616,7 +634,7 @@ fn query_adapter(
     inspect: impl FnOnce(*mut c_void),
 ) -> Hresult {
     let mut adapter = ptr::null_mut();
-    let hr = factory_enum_adapters1(this, index, &raw mut adapter);
+    let hr = enum_adapters1_base(this, index, &raw mut adapter);
     if hr < 0 {
         return hr;
     }

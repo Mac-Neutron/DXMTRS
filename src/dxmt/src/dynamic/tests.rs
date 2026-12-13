@@ -58,3 +58,29 @@ fn pieces_as_cpp() {
     r.name_piece = 3;
     assert_eq!(r.immediate_piece(), 3);
 }
+
+#[test]
+fn swap_keeps_old_out_of_fifo_until_recycled() {
+    let initial = Arc::new(10_u32);
+    let second = Arc::new(20_u32);
+    let third = Arc::new(30_u32);
+    let mut r = Renames::new(Arc::clone(&initial));
+
+    let kept = r.swap(Arc::clone(&second), 0, false);
+    assert!(Arc::ptr_eq(&kept, &initial));
+    assert!(r.take_free(u64::MAX).is_none());
+
+    r.rename(5, third, 0, false);
+    // Only `second` entered fifo at seq 5; `initial` (`kept`) is still held outside fifo.
+    let popped = r.take_free(5).expect("second is free at seq 5");
+    assert!(Arc::ptr_eq(&popped, &second));
+    assert!(r.take_free(u64::MAX).is_none());
+
+    // Recycling `kept` returns it to fifo gated on its seq.
+    r.recycle(2, kept);
+    assert!(r.take_free(1).is_none());
+    let recycled = r
+        .take_free(2)
+        .expect("kept becomes free once seq 2 retires");
+    assert!(Arc::ptr_eq(&recycled, &initial));
+}

@@ -659,6 +659,8 @@ pub struct SampledMasks {
     pub fetch4: u16,
     /// The fetch4 slots that gather alpha (A8).
     pub fetch4_alpha: u16,
+    /// Point-filtered 2D colour slots moved onto D3D's sub-texel grid.
+    pub point_filter: u16,
 }
 
 /// A textured core draw's variant (C4b-3b).
@@ -677,6 +679,7 @@ pub fn core_texture_variant(
     variant.raw_depth_red_mask = masks.raw_depth_red;
     variant.fetch4_mask = masks.fetch4;
     variant.fetch4_alpha_mask = masks.fetch4_alpha;
+    variant.point_filter_mask = masks.point_filter;
     variant.flags.set(VariantFlags::LOD_BIAS, lod_table);
     variant
 }

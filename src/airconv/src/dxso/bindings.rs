@@ -67,6 +67,8 @@ pub const PS_BOOL_CONST_SLOT: u32 = 10;
 pub const PS_LOD_BIAS_SLOT: u32 = 9;
 /// `PS_DRAW_SLOT`.
 pub const PS_DRAW_SLOT: u32 = 8;
+/// `PS_SUBTEXEL_SLOT`.
+pub const PS_SUBTEXEL_SLOT: u32 = 7;
 
 /// The constant address space.
 const CONSTANT: u32 = 2;
@@ -220,6 +222,7 @@ pub fn pixel(b: &PsBindings, desc: &mut FunctionSignatureDesc) -> D3d9Bindings {
             range::FOG => (PS_FOG_SLOT, float4, "fog_data"),
             range::BUMP_ENV => (PS_BUMP_ENV_SLOT, float4, "bump_env"),
             range::LOD_BIAS => (PS_LOD_BIAS_SLOT, float4, "lod_bias"),
+            range::SUBTEXEL => (PS_SUBTEXEL_SLOT, MslValue::FLOAT2, "subtexel"),
             range::PS_DRAW => (PS_DRAW_SLOT, float4, "ps_draw"),
             range::INT => (PS_INT_CONST_SLOT, MslValue::INT4, "ps_i"),
             range::BOOL => (PS_BOOL_CONST_SLOT, MslValue::UINT, "ps_b"),

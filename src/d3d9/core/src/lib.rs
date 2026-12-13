@@ -53,6 +53,7 @@ pub mod level_authority;
 pub mod multisample;
 pub mod page_box;
 pub mod pe_log;
+pub mod pending_reads;
 pub mod perf;
 pub mod pipeline_key;
 pub mod pipeline_state;

@@ -10,8 +10,8 @@ use super::{
 /// `VariantKey`'s layout as `emit.rs` had it before the move: the C ABI of `#[repr(C)]` fields.
 #[test]
 fn variant_key_layout_is_the_emitters() {
-    assert_eq!(size_of::<VariantKey>(), 22);
-    assert_eq!(VARIANT_KEY_WIRE, 22);
+    assert_eq!(size_of::<VariantKey>(), 24);
+    assert_eq!(VARIANT_KEY_WIRE, 24);
     assert_eq!(offset_of!(VariantKey, alpha_func), 0);
     assert_eq!(offset_of!(VariantKey, fog_mode), 1);
     assert_eq!(offset_of!(VariantKey, fog_table_mode), 2);
@@ -23,10 +23,11 @@ fn variant_key_layout_is_the_emitters() {
     assert_eq!(offset_of!(VariantKey, raw_depth_red_mask), 12);
     assert_eq!(offset_of!(VariantKey, volume_sampler_mask), 14);
     assert_eq!(offset_of!(VariantKey, cube_sampler_mask), 16);
-    assert_eq!(offset_of!(VariantKey, tt_projected_mask), 18);
-    assert_eq!(offset_of!(VariantKey, color_out_mask), 19);
-    assert_eq!(offset_of!(VariantKey, sample_mask), 20);
-    assert_eq!(offset_of!(VariantKey, flags), 21);
+    assert_eq!(offset_of!(VariantKey, point_filter_mask), 18);
+    assert_eq!(offset_of!(VariantKey, tt_projected_mask), 20);
+    assert_eq!(offset_of!(VariantKey, color_out_mask), 21);
+    assert_eq!(offset_of!(VariantKey, sample_mask), 22);
+    assert_eq!(offset_of!(VariantKey, flags), 23);
     assert_eq!(size_of::<VsSpec>(), 6);
     assert_eq!(VS_SPEC_WIRE, 6);
     assert_eq!(offset_of!(VsSpec, provided_input_mask), 0);
@@ -47,6 +48,7 @@ fn ps_key() -> VariantKey {
         raw_depth_red_mask: 0x4002,
         volume_sampler_mask: 0x2004,
         cube_sampler_mask: 0x1008,
+        point_filter_mask: 0x0402,
         tt_projected_mask: 0x81,
         color_out_mask: 0b1011,
         sample_mask: 0x0F,
@@ -85,7 +87,8 @@ fn wire_round_trips() {
     assert_eq!((stage, vs), (1, [0; VS_SPEC_WIRE]));
     assert_eq!(ps[3], 0xA5);
     assert_eq!(ps[4..6], [0x34, 0x12]);
-    assert_eq!(ps[21], 0xFF);
+    assert_eq!(ps[18..20], [0x02, 0x04]);
+    assert_eq!(ps[23], 0xFF);
 }
 
 #[test]

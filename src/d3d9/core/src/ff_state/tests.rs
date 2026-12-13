@@ -490,17 +490,37 @@ fn fog_color_bytes_two_rows_when_fog_on() {
 
 #[test]
 fn tss_warn_latch_is_per_stage() {
-    // COLORARG0 is NotImplemented (not in the Consumed list), so a
-    // non-default write fires warn_tss_non_default_once. Default for
-    // COLORARG0 is D3DTA_CURRENT; write D3DTA_TEXTURE to stages 0 and 1.
-    // A latch keyed only on `ty` would set tss_warn_fired[ty] on stage 0
-    // and silently swallow stage 1, so the per-stage latch must fire for
-    // both.
+    // Slot 13 names no D3D9 texture-stage state (it is D3D8's ADDRESSU), so
+    // nothing consumes it and a non-default write fires
+    // warn_tss_non_default_once. Its default is zero; write one to stages 0
+    // and 1. A latch keyed only on `ty` would set tss_warn_fired[ty] on
+    // stage 0 and silently swallow stage 1, so the per-stage latch must fire
+    // for both.
+    const UNUSED_TSS_SLOT: usize = 13;
     let mut state = FfState::new();
-    state.set_texture_stage_state(0, D3DTSS_COLORARG0 as usize, D3DTA_TEXTURE);
-    state.set_texture_stage_state(1, D3DTSS_COLORARG0 as usize, D3DTA_TEXTURE);
-    assert!(state.tss_warn_fired(0, D3DTSS_COLORARG0 as usize));
-    assert!(state.tss_warn_fired(1, D3DTSS_COLORARG0 as usize));
+    state.set_texture_stage_state(0, UNUSED_TSS_SLOT, 1);
+    state.set_texture_stage_state(1, UNUSED_TSS_SLOT, 1);
+    assert!(state.tss_warn_fired(0, UNUSED_TSS_SLOT));
+    assert!(state.tss_warn_fired(1, UNUSED_TSS_SLOT));
+}
+
+#[test]
+fn arg0_tss_writes_do_not_warn() {
+    use mtld3d_types::D3DTSS_ALPHAARG0;
+    // `D3DTOP_MULTIPLYADD` and `D3DTOP_LERP` read ARG0, so a non-default
+    // write to either ARG0 slot is consumed and must not fire the "written
+    // but not consumed" latch, whichever operation the stage holds when it
+    // is written.
+    let mut state = FfState::new();
+    for stage in 0..8 {
+        for ty in [D3DTSS_COLORARG0, D3DTSS_ALPHAARG0] {
+            state.set_texture_stage_state(stage, ty as usize, D3DTA_TEXTURE);
+            assert!(
+                !state.tss_warn_fired(stage, ty as usize),
+                "D3DTSS_{ty} (stage {stage}) fired the not-consumed warn"
+            );
+        }
+    }
 }
 
 #[test]
@@ -543,16 +563,20 @@ fn unimplemented_texture_op_write_warns_once_per_slot() {
     state.set_texture_stage_state(1, color, D3DTOP_PREMODULATE);
     assert!(state.texture_op_warn_fired(color, D3DTOP_PREMODULATE));
     assert!(!state.texture_op_warn_fired(alpha, D3DTOP_PREMODULATE));
-    assert!(!state.texture_op_warn_fired(color, D3DTOP_MULTIPLYADD));
-    // The bump-environment operations are implemented in both slots.
-    for op in [D3DTOP_BUMPENVMAP, D3DTOP_BUMPENVMAPLUMINANCE] {
+    // MULTIPLYADD, LERP, and the bump-environment operations are implemented in both slots.
+    for op in [
+        D3DTOP_BUMPENVMAP,
+        D3DTOP_BUMPENVMAPLUMINANCE,
+        D3DTOP_MULTIPLYADD,
+        D3DTOP_LERP,
+    ] {
         state.set_texture_stage_state(3, color, op);
         state.set_texture_stage_state(3, alpha, op);
         assert!(!state.texture_op_warn_fired(color, op));
         assert!(!state.texture_op_warn_fired(alpha, op));
     }
-    state.set_texture_stage_state(2, alpha, D3DTOP_MULTIPLYADD);
-    assert!(state.texture_op_warn_fired(alpha, D3DTOP_MULTIPLYADD));
+    state.set_texture_stage_state(2, alpha, D3DTOP_PREMODULATE);
+    assert!(state.texture_op_warn_fired(alpha, D3DTOP_PREMODULATE));
     assert!(!state.texture_op_warn_fired(color, D3DTOP_MULTIPLYADD));
     assert!(!state.tss_warn_fired(1, color));
     assert!(!state.tss_warn_fired(2, alpha));

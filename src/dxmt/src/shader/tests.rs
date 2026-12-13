@@ -72,7 +72,7 @@ fn another_handle_zero_refusal_is_not_called_a_dxbc_problem() {
 /// A DXBC container never reaches airconv through D3D9's entry.
 #[test]
 fn initialize_dxso_refuses_dxbc() {
-    let Err(error) = initialize_dxso(b"DXBC\0\0\0\0", (0, [0; 6], [0; 22])) else {
+    let Err(error) = initialize_dxso(b"DXBC\0\0\0\0", (0, [0; 6], [0; 24])) else {
         panic!("initialized");
     };
     assert_eq!(error.message(), "a DXBC container, not a D3D9 token stream");
@@ -87,7 +87,7 @@ fn initialize_dxso_refuses_dxbc() {
 /// No reflection is asked for: a DXSO shader writes none.
 #[test]
 fn initialize_dxso_adds_the_d3d9_argument() {
-    let (vs, ps) = ([1, 2, 3, 4, 5, 6], [7; 22]);
+    let (vs, ps) = ([1, 2, 3, 4, 5, 6], [7; 24]);
     let Ok((shader, d3d9)) = initialize_dxso(&vs_2_0(), (1, vs, ps)) else {
         panic!("refused");
     };

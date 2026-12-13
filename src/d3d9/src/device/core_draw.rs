@@ -33,8 +33,9 @@ use mtld3d_core::{
     ps_draw::build_ps_draw_bytes,
     render_scale::TargetExtent,
     sampler_state::{
-        TEXTURE_LOD_SLOT, VertexLodTable, description_from_snapshot, key_from_snapshot, lod_table,
-        sample_unfiltered, snapshot_from_state, srgb_texture_enabled, vertex_lod_table,
+        SubtexelTable, TEXTURE_LOD_SLOT, VertexLodTable, description_from_snapshot,
+        key_from_snapshot, lod_table, point_filtered, sample_unfiltered, snapshot_from_state,
+        srgb_texture_enabled, subtexel_offset, vertex_lod_table,
     },
     shader_create::{
         CoreShaderMeta, ParsedShader, ShaderCreateError, core_meta, dump_file_name, parse_shader,
@@ -332,7 +333,7 @@ fn resolve(
     let bindings = dev.stage_bindings();
     // The sampled pixel slots by what they hold, folded into the variant.
     let (fetch4, fetch4_alpha) = bindings.fetch4().masks();
-    let masks = SampledMasks {
+    let mut masks = SampledMasks {
         volume: bindings.volume_sampler_mask() & sampled_mask,
         cube: bindings.cube_sampler_mask() & sampled_mask,
         depth: bindings.depth_sampler_mask() & sampled_mask,
@@ -340,6 +341,7 @@ fn resolve(
         raw_depth_red: bindings.fetch4().raw_red_mask() & sampled_mask,
         fetch4: fetch4 & sampled_mask,
         fetch4_alpha: fetch4_alpha & sampled_mask,
+        point_filter: 0,
     };
     // Whether a sampled pixel slot holds the bound depth-stencil's texture, at any level: when
     // `samples_bound && !uses_plane` the pass omits the depth-stencil so no snapshot copy is
@@ -633,6 +635,8 @@ fn resolve(
     // black.
     let mut slots = Vec::new();
     let mut cached_pixel_lods = [0_u32; 16];
+    let non_colour_2d = masks.volume | masks.cube | masks.depth | masks.fetch4 | masks.fetch4_alpha;
+    let mut point_filter = 0_u16;
     let mut remaining = sampled_mask;
     while remaining != 0 {
         let slot = u16::try_from(remaining.trailing_zeros()).unwrap_or(0);
@@ -650,12 +654,17 @@ fn resolve(
             states[TEXTURE_LOD_SLOT] = lod;
             cached_pixel_lods[slot_idx] = lod;
         }
+        let bit = 1u16 << slot;
+        if non_colour_2d & bit == 0 && point_filtered(&states) {
+            point_filter |= bit;
+        }
         slots.push(SampledSlot {
             slot,
             texture,
             states,
         });
     }
+    masks.point_filter = point_filter;
     let texldl = ps_core.map_or(0, |(_, meta)| meta.explicit_lod_mask);
     let lod_bias = if dev.config().render_lod_bias && !target_scale.is_identity() {
         target_scale.lod_bias()
@@ -710,7 +719,7 @@ fn resolve(
         ),
         alpha_to_coverage,
     );
-    {
+    let subtexel_table = {
         dev.drain_departed_textures();
         for s in slots.iter().chain(vertex_slots.iter()) {
             if !s.texture.is_null() {
@@ -720,6 +729,7 @@ fn resolve(
             }
         }
         let core = &mut *dev.core;
+        let mut subtexel_table: Option<SubtexelTable> = None;
         let every_slot = slots
             .iter()
             .map(|s| (Stage::Pixel, s))
@@ -766,6 +776,16 @@ fn resolve(
                     None
                 }
             };
+            if point_filter & bit != 0 {
+                let (w, h) = bind
+                    .as_ref()
+                    .and_then(TextureBind::texture_id)
+                    .and_then(|id| core.texture_extent(id))
+                    .unwrap_or((1, 1));
+                subtexel_table
+                    .get_or_insert_with(SubtexelTable::new)
+                    .set_row(usize::from(slot), subtexel_offset(w, h));
+            }
             // The black is a colour texture: a depth slot's shader could not take it. Every depth
             // texture has a core form, so none falls back.
             debug_assert!(
@@ -776,6 +796,10 @@ fn resolve(
                 .textures
                 .push(bind.unwrap_or_else(|| core.black_bind(stage, slot, sampler)));
         }
+        subtexel_table
+    };
+    if let Some(table) = &subtexel_table {
+        binds.push(Stage::Pixel, mtl::PS_SUBTEXEL_SLOT, table.bytes());
     }
     // Empty when the alpha test or fog is off: not bound.
     let (alpha_ref, alpha_len) =

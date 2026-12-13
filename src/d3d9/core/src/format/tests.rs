@@ -11,7 +11,8 @@
 //! and the fixed unknown fallback that callers log the raw code beside. The
 //! render-target family is pinned in both its forms: the pure one, and the
 //! device one where the two packed 16-bit members whose Metal counterpart is
-//! missing drop out while nothing else moves.
+//! missing drop out while nothing else moves. `autogen_backing_levels` is
+//! pinned for a generated chain, a compressed format and the NOAUTOGEN fallback.
 
 use mtld3d_types::{D3DUSAGE_NONSECURE, D3DUSAGE_WRITEONLY};
 
@@ -28,12 +29,12 @@ use super::{
     D3DUSAGE_QUERY_LEGACYBUMPMAP, D3DUSAGE_QUERY_POSTPIXELSHADER_BLENDING, D3DUSAGE_QUERY_SRGBREAD,
     D3DUSAGE_QUERY_SRGBWRITE, D3DUSAGE_QUERY_VERTEXTEXTURE, D3DUSAGE_QUERY_WRAPANDMIP,
     D3DUSAGE_RENDERTARGET, D3DUSAGE_RTPATCHES, D3DUSAGE_SOFTWAREPROCESSING, PixelFormat,
-    RenderScale, StandaloneSurfaceKind, Swizzle, block_row_pitch, compute_mip_count,
-    compute_mip_size, compute_volume_mip_count, depth_format_bytes_per_pixel, format_name,
-    is_advertised_depth_format, is_back_buffer_format, is_depth_format, is_mapped_color_format,
-    is_volume_texture_format, linear_mip_size, linear_row_pitch, map_d3d_depth_format,
-    map_d3d_format, resolve_mip_levels, standalone_surface_bytes, surface_bytes,
-    usage_allowed_for_rtype,
+    RenderScale, StandaloneSurfaceKind, Swizzle, autogen_backing_levels, block_row_pitch,
+    compute_mip_count, compute_mip_size, compute_volume_mip_count, depth_format_bytes_per_pixel,
+    format_name, is_advertised_depth_format, is_back_buffer_format, is_depth_format,
+    is_mapped_color_format, is_volume_texture_format, linear_mip_size, linear_row_pitch,
+    map_d3d_depth_format, map_d3d_format, resolve_mip_levels, standalone_surface_bytes,
+    surface_bytes, usage_allowed_for_rtype,
 };
 
 /// Every mapped colour format, in `format_name` order.
@@ -1355,6 +1356,15 @@ fn a_requested_level_count_is_capped_at_the_natural_chain() {
     assert_eq!(resolve_mip_levels(20, natural), natural);
     // A 1x1 texture has exactly one level, whatever is asked for.
     assert_eq!(resolve_mip_levels(4, compute_mip_count(1, 1)), 1);
+}
+
+#[test]
+fn autogen_textures_back_one_level_when_the_gpu_cannot_generate() {
+    let natural = compute_mip_count(64, 64);
+    assert_eq!(autogen_backing_levels(false, false, natural), natural);
+    assert_eq!(autogen_backing_levels(false, true, natural), 1);
+    assert_eq!(autogen_backing_levels(true, false, natural), 1);
+    assert_eq!(autogen_backing_levels(true, true, natural), 1);
 }
 
 #[test]

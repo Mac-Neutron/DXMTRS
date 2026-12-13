@@ -821,6 +821,23 @@ impl Lower<'_> {
             }
             lane(ftemp(t), 0)
         } else {
+            let address = if kind == TextureType::Texture2D && slot_bit(key.point_filter_mask, slot)
+            {
+                // Row `slot` of a `float2` table: half of `int4` row `slot / 2`.
+                let row = cbuf(range::SUBTEXEL, u32::from(slot / 2), OperandDataType::Float);
+                let base = u8::try_from((slot % 2) * 2).unwrap_or(0);
+                let delta = swizzle(row, [base, base + 1, 0, 0]);
+                let shifted = self.scratch();
+                self.emit(fbin(
+                    FloatBinaryOp::Add,
+                    fdst(shifted, MASK_X | MASK_Y),
+                    address,
+                    delta,
+                ))?;
+                ftemp(shifted)
+            } else {
+                address
+            };
             let lod_bias = key.flags.contains(VariantFlags::LOD_BIAS);
             let inst = match (inst.opcode, gradients) {
                 (Opcode::TexLdL, _) => Ir::SampleLod(InstSampleLod {

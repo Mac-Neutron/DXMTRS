@@ -1769,12 +1769,9 @@ pub fn resolve_backbuffer_dims(hwnd: u64, pp: &mut D3DPRESENT_PARAMETERS) {
             return;
         };
         if pp.back_buffer_width != client_w || pp.back_buffer_height != client_h {
-            mtld3d_shared::log_once_info!(
-                target: LOG_TARGET,
-                "fullscreen device: requested {}x{} is no settable display mode (user32 does not \
-                 list it, or CrossOver 27's win32u would abort on it), so the back buffer \
-                 follows the window ({}x{}) instead",
-                pp.back_buffer_width, pp.back_buffer_height, client_w, client_h,
+            log_unsettable_request(
+                (pp.back_buffer_width, pp.back_buffer_height),
+                (client_w, client_h),
             );
         }
         pp.back_buffer_width = client_w;
@@ -1802,6 +1799,45 @@ pub fn resolve_backbuffer_dims(hwnd: u64, pp: &mut D3DPRESENT_PARAMETERS) {
     }
     if pp.back_buffer_height == 0 {
         pp.back_buffer_height = client_h;
+    }
+}
+
+/// Log once why an unsettable fullscreen `request` follows the window's `client` size.
+///
+/// A request that fits the display is one user32 does not list (or one
+/// dropped because `CrossOver` 27's win32u would abort on its scale ratio).
+/// Without Wine's `EmulateModeset` user32 lists only the display's own sizes,
+/// so a game's 640x480 or 1024x768 is missing from it, and the line names
+/// the key as the likely cause.
+fn log_unsettable_request(request: (u32, u32), client: (u32, u32)) {
+    let desktop = (ADAPTER_MODES.desktop.width, ADAPTER_MODES.desktop.height);
+    let panel = crate::rt::device::info::panel_size();
+    if mtld3d_core::display_mode::fits_display(request, desktop, panel) {
+        mtld3d_shared::log_once_info!(
+            target: LOG_TARGET,
+            "fullscreen device: requested {}x{} is no settable display mode user32 lists \
+             (or CrossOver 27's win32u would abort on it), so the back buffer follows the \
+             window ({}x{}) instead; without Wine's EmulateModeset \
+             (HKCU\\Software\\Wine\\X11 Driver) user32 lists only the display's own sizes, and \
+             the Fullscreen section of INSTALL.md says how to set it",
+            request.0, request.1, client.0, client.1,
+        );
+    } else {
+        // An unknown panel (a zero dimension) bounds nothing; the desktop alone does.
+        let bound = if panel.0 == 0 || panel.1 == 0 {
+            format!("the {}x{} desktop", desktop.0, desktop.1)
+        } else {
+            format!(
+                "the {}x{} panel or the {}x{} desktop",
+                panel.0, panel.1, desktop.0, desktop.1
+            )
+        };
+        mtld3d_shared::log_once_info!(
+            target: LOG_TARGET,
+            "fullscreen device: requested {}x{} is larger than {bound}, so the back buffer \
+             follows the window ({}x{}) instead",
+            request.0, request.1, client.0, client.1,
+        );
     }
 }
 
@@ -2018,7 +2054,7 @@ fn create_device_impl(args: &CreateDeviceArgs) -> i32 {
             focus_window
         };
         crate::fullscreen::activate_focus_window(focus);
-        crate::fullscreen::enter(hwnd as *mut c_void, manage_window, mode)
+        crate::fullscreen::enter(hwnd as *mut c_void, manage_window, mode, None)
     });
     resolve_backbuffer_dims(hwnd, &mut pp);
     crate::device::warn_present_params_fields_once(&pp);

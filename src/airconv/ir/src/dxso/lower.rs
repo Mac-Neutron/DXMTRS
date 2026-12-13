@@ -78,6 +78,8 @@ pub mod range {
     /// loffset, 0, 0)`; declared only for a program with a bump op or a source of token type
     /// 11 ([`super::BUMP_ENV_ROWS`]).
     pub const BUMP_ENV: u32 = 10;
+    /// The pixel sub-texel table, one `float2` per sampler slot (`PS_SUBTEXEL_SLOT`).
+    pub const SUBTEXEL: u32 = 11;
 }
 
 /// `VsDraw`'s first user clip plane row.
@@ -222,6 +224,7 @@ pub fn ps_bindings(program: &DxsoProgram, key: &VariantKey) -> PsBindings {
             range::BUMP_ENV,
         ),
         (key.flags.contains(VariantFlags::LOD_BIAS), range::LOD_BIAS),
+        (key.point_filter_mask != 0, range::SUBTEXEL),
         (
             program.reads_vpos() && key.flags.contains(VariantFlags::VPOS_SCALE),
             range::PS_DRAW,

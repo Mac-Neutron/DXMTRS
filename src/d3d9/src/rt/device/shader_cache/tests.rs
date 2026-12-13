@@ -173,6 +173,7 @@ fn sample_prog_key(custom_end: bool) -> PipelineKey {
             raw_depth_red_mask: 0x4,
             volume_sampler_mask: 0x2,
             cube_sampler_mask: 0x8,
+            point_filter_mask: 0x5,
             tt_projected_mask: 0x1,
             color_out_mask: 0x2,
             sample_mask: 0xf,

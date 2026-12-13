@@ -49,11 +49,17 @@ mod op {
     pub const MOV: u16 = 1;
     pub const ADD: u16 = 2;
     pub const MUL: u16 = 5;
+    pub const RCP: u16 = 6;
+    pub const RSQ: u16 = 7;
     pub const SLT: u16 = 12;
     pub const SGE: u16 = 13;
+    pub const EXP: u16 = 14;
+    pub const LOG: u16 = 15;
     pub const LIT: u16 = 16;
     pub const DST: u16 = 17;
     pub const M4X4: u16 = 20;
+    pub const EXPP: u16 = 78;
+    pub const LOGP: u16 = 79;
     pub const CALL: u16 = 25;
     pub const CALLNZ: u16 = 26;
     pub const LOOP: u16 = 27;
@@ -1453,6 +1459,66 @@ fn vs_inputs_v16_to_v22_are_attributes() {
         ));
     }
     metallib(&t, only_v0);
+}
+
+#[test]
+fn vs_1_1_scalar_ops_read_the_last_swizzle_component() {
+    // `.yzwx` selects component 0 last (`c0.x`).
+    const SWIZ_YZWX: u8 = 0x39;
+    let bc = program(
+        VS_1_1,
+        &[
+            vec![ins(op::MOV, 2), d(RASTOUT, 0, ALL), s(CONST, 1, XYZW)],
+            vec![ins(op::RCP, 2), d(TEMP, 0, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::RSQ, 2), d(TEMP, 1, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::EXP, 2), d(TEMP, 2, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::LOG, 2), d(TEMP, 3, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::EXPP, 2), d(TEMP, 4, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::LOGP, 2), d(TEMP, 5, ALL), s(CONST, 0, XYZW)],
+            vec![ins(op::RCP, 2), d(ATTROUT, 0, ALL), s(CONST, 0, SWIZ_YZWX)],
+        ],
+    );
+    let l = lowered(&bc, spec());
+    let reads_c0_lane = |o: &SrcOperand, lane: u8| {
+        reads_row(o, range::FLOAT, 0)
+            && matches!(o, SrcOperand::ConstantBuffer { common, .. } if common.swizzle.0[0] == lane)
+    };
+    let w_rcps = count(
+        &l,
+        |i| matches!(i, Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::Rcp && reads_c0_lane(&u.src, 3)),
+    );
+    let x_rcps = count(
+        &l,
+        |i| matches!(i, Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::Rcp && reads_c0_lane(&u.src, 0)),
+    );
+    assert_eq!(w_rcps, 1);
+    assert_eq!(x_rcps, 1);
+    assert!(instructions(&l).any(|i| matches!(
+        i,
+        Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::Rsq && reads_c0_lane(&u.src, 3)
+    )));
+    assert_eq!(
+        count(&l, |i| matches!(
+            i,
+            Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::Exp2 && reads_c0_lane(&u.src, 3)
+        )),
+        2
+    );
+    assert_eq!(
+        count(&l, |i| matches!(
+            i,
+            Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::RoundNegativeInf && reads_c0_lane(&u.src, 3)
+        )),
+        1
+    );
+    assert_eq!(
+        count(&l, |i| matches!(
+            i,
+            Instruction::FloatUnaryOp(u) if u.op == FloatUnaryOp::Log2 && reads_c0_lane(&u.src, 3)
+        )),
+        2
+    );
+    metallib(&bc, spec());
 }
 
 mod ps;

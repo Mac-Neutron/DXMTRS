@@ -324,6 +324,28 @@ pub enum ReleasedLevelFill {
     ReadBack,
 }
 
+/// Whether the GPU copy of a level holds pixels a zeroed staging would lack.
+///
+/// The `was_uploaded` both released-level fills ([`released_level_lock_fill`],
+/// [`released_level_write_fill`]) take. An uploaded level holds what its
+/// uploads carried, unless its only upload so far is the zeroed staging its
+/// creation owed ([`new_levels_owe_upload`]): that copy is zero, so a zeroed
+/// staging reproduces it, and a later partial write starts from zero rather
+/// than from a blocking read back. A GPU write into such a level
+/// (`gpu_holds`) gives it pixels of its own again.
+#[must_use]
+pub const fn gpu_copy_holds_pixels(
+    was_uploaded: bool,
+    zero_upload_only: bool,
+    gpu_holds: bool,
+) -> bool {
+    if zero_upload_only {
+        gpu_holds
+    } else {
+        was_uploaded
+    }
+}
+
 /// How a Lock of a released level fills its re-created staging before the pointer goes out.
 ///
 /// A default-pool level whose staging was released keeps its only copy on the
@@ -394,6 +416,20 @@ pub const fn released_level_write_fill(whole_level: bool, was_uploaded: bool) ->
 #[must_use]
 pub const fn first_upload_carries_level(was_uploaded: bool, gpu_holds: bool, usage: u32) -> bool {
     !was_uploaded && !gpu_holds && (usage & D3DUSAGE_RENDERTARGET == 0)
+}
+
+/// Whether the levels of a new texture owe the GPU an upload before anything reads them.
+///
+/// D3D9 gives every level of a new texture zeroed contents, and the contents
+/// of a new Metal texture are not defined. So each level the application can
+/// address starts owing its staging upload, zero wherever nothing wrote.
+///
+/// A texture drawn on the GPU (`D3DUSAGE_RENDERTARGET`)
+/// starts clean: a render target is cleared when its Metal texture is created.
+/// So does a depth format, whose contents D3D9 leaves undefined.
+#[must_use]
+pub const fn new_levels_owe_upload(usage: u32, flags: TextureFlags) -> bool {
+    usage & D3DUSAGE_RENDERTARGET == 0 && !flags.contains(TextureFlags::DEPTH_FORMAT)
 }
 
 /// Whether a texture's class ever lets a level release its staging after an upload.

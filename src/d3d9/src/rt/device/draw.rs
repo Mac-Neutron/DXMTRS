@@ -631,6 +631,7 @@ impl CoreDevice {
                 dyn_count,
             )
         };
+        let mut dyn_index_read: Option<(BufferId, u32, u32)> = None;
         let indexed = match &draw.indices {
             None => None,
             Some(Indices {
@@ -646,6 +647,15 @@ impl CoreDevice {
                         if is_dynamic {
                             dyn_ids[dyn_count] = id;
                             dyn_count += 1;
+                            if *count != 0
+                                && let Ok(offset_u32) = u32::try_from(offset)
+                            {
+                                let elem_bytes = if *index_type == 0 { 2_u64 } else { 4_u64 };
+                                let size_u32 =
+                                    u32::try_from(u64::from(*count).saturating_mul(elem_bytes))
+                                        .unwrap_or(u32::MAX);
+                                dyn_index_read = Some((id, offset_u32, size_u32));
+                            }
                         }
                         PendingIndex::Stored(Arc::clone(buffer), offset)
                     }
@@ -1050,6 +1060,9 @@ impl CoreDevice {
         // After the record: a lock that renames from here on leaves this draw its name.
         if dyn_count != 0 {
             self.stamp_dynamic_ids(&dyn_ids[..dyn_count]);
+        }
+        if let Some((ib_id, offset_u32, size_u32)) = dyn_index_read {
+            self.note_dynamic_index_read(ib_id, offset_u32, size_u32);
         }
         let writes_depth = (depth_planes & 1 != 0)
             && draw.depth_stencil.depth_enable != 0

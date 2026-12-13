@@ -18,7 +18,7 @@ fn dxso(tokens: &[u32]) -> Shader {
     })
 }
 
-fn node(stage: u32, vs: [u8; 6], ps: [u8; 22]) -> Sm50ShaderD3d9Data {
+fn node(stage: u32, vs: [u8; 6], ps: [u8; 24]) -> Sm50ShaderD3d9Data {
     Sm50ShaderD3d9Data {
         next: ptr::null_mut(),
         r#type: SM50_SHADER_D3D9,

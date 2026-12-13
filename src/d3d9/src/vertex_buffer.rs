@@ -423,6 +423,49 @@ pub unsafe fn core_lock(
     Some(core.dynamic_lock(id, flags, usage, offset, size))
 }
 
+/// Core lock for a `Direct` index buffer, preserving queued index reads.
+///
+/// Returns `None` when `Staged` or when the device outlived its teardown.
+///
+/// # Safety
+///
+/// `device` is null or points to a live [`DeviceInner`] with no aliasing reference across this
+/// call.
+pub unsafe fn core_index_lock(
+    device: *mut DeviceInner,
+    map_mode: BufferMapMode,
+    id: BufferId,
+    usage: u32,
+    offset: u32,
+    size: u32,
+    flags: u32,
+) -> Option<*mut u8> {
+    if !matches!(map_mode, BufferMapMode::Direct) {
+        return None;
+    }
+    // SAFETY: null or live, and no other reference to it used meanwhile (the caller's contract).
+    let core = unsafe { device.as_mut() }?.core_mut();
+    Some(core.dynamic_index_lock(id, flags, usage, offset, size))
+}
+
+/// Ends one open `Direct` buffer lock on the core.
+///
+/// Replaced backings recycle once all locks on `id` close.
+///
+/// # Safety
+///
+/// `device` is null or points to a live [`DeviceInner`] with no aliasing reference across this
+/// call.
+pub unsafe fn core_lock_end(device: *mut DeviceInner, map_mode: BufferMapMode, id: BufferId) {
+    if !matches!(map_mode, BufferMapMode::Direct) {
+        return;
+    }
+    // SAFETY: null or live, and no other reference to it used meanwhile (the caller's contract).
+    if let Some(dev) = unsafe { device.as_mut() } {
+        dev.core_mut().dynamic_lock_end(id);
+    }
+}
+
 // ── IUnknown ──
 
 #[inline]
@@ -822,6 +865,9 @@ extern "system" fn vb_unlock(this: *mut c_void) -> i32 {
         mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET, "vb_unlock: Unlock without matching Lock → S_OK");
     } else {
         inner.lock_count -= 1;
+        // SAFETY: the buffer's device, null or live (it outlives its buffers); this entry point
+        // uses no other reference to it during the call.
+        unsafe { core_lock_end(inner.device_inner, inner.map_mode, inner.buffer_id) };
         if inner.lock_count != 0 {
             return D3D_OK;
         }

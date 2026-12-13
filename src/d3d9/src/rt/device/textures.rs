@@ -137,6 +137,14 @@ pub struct TextureBind {
     pub(super) sampler: Option<Arc<dxmt_core::sampler::Sampler>>,
 }
 
+impl TextureBind {
+    /// Core texture id of this binding when backed by a core texture.
+    #[must_use]
+    pub const fn texture_id(&self) -> Option<TextureId> {
+        self.id
+    }
+}
+
 /// A stored texture: the core texture and the description it was made from.
 pub(super) struct Stored {
     texture: Arc<Texture>,
@@ -418,6 +426,14 @@ impl CoreDevice {
     #[must_use]
     pub fn texture_format(&self, id: TextureId) -> Option<u32> {
         self.textures.get(&id).map(|s| s.desc.pixel_format)
+    }
+
+    /// Level 0 `(width, height)` of `id`'s Metal texture, if the store holds it.
+    #[must_use]
+    pub fn texture_extent(&self, id: TextureId) -> Option<(u32, u32)> {
+        self.textures
+            .get(&id)
+            .map(|s| (s.desc.width, s.desc.height))
     }
 
     /// A draw's bind of `id`'s texture in `view_format` with `sampler` at `stage`'s `slot`.

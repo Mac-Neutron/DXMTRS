@@ -197,8 +197,8 @@ impl Lower<'_> {
             }
             Opcode::Dp3 => self.dot(3, a(0)?, a(1)?)?,
             Opcode::Dp4 => self.dot(4, a(0)?, a(1)?)?,
-            Opcode::Rcp => self.unary(FloatUnaryOp::Rcp, lane(a(0)?, 0))?,
-            Opcode::Rsq => self.unary(FloatUnaryOp::Rsq, absolute(lane(a(0)?, 0)))?,
+            Opcode::Rcp => self.unary(FloatUnaryOp::Rcp, lane(a(0)?, 3))?,
+            Opcode::Rsq => self.unary(FloatUnaryOp::Rsq, absolute(lane(a(0)?, 3)))?,
             Opcode::Min => self.binary(FloatBinaryOp::Min, a(0)?, a(1)?)?,
             Opcode::Max => self.binary(FloatBinaryOp::Max, a(0)?, a(1)?)?,
             Opcode::Frc => self.unary(FloatUnaryOp::Fraction, a(0)?)?,
@@ -226,7 +226,7 @@ impl Lower<'_> {
             }
             // `vs_1_1`: `(2^floor(x), x - floor(x), 2^x, 1)`.
             Opcode::ExpP if self.is_vertex() && self.program.major == 1 => {
-                let x = lane(a(0)?, 0);
+                let x = lane(a(0)?, 3);
                 let f = self.unary(FloatUnaryOp::RoundNegativeInf, x.clone())?;
                 let s = self.scratch();
                 self.emit(fun(FloatUnaryOp::Exp2, fdst(s, MASK_X), f.clone()))?;
@@ -240,9 +240,9 @@ impl Lower<'_> {
                 self.emit(mov(fdst(s, MASK_W), fsplat(1.0)))?;
                 ftemp(s)
             }
-            Opcode::Exp | Opcode::ExpP => self.unary(FloatUnaryOp::Exp2, lane(a(0)?, 0))?,
+            Opcode::Exp | Opcode::ExpP => self.unary(FloatUnaryOp::Exp2, lane(a(0)?, 3))?,
             Opcode::Log | Opcode::LogP => {
-                self.unary(FloatUnaryOp::Log2, absolute(lane(a(0)?, 0)))?
+                self.unary(FloatUnaryOp::Log2, absolute(lane(a(0)?, 3)))?
             }
             // `float4(cross(s0.xyz, s1.xyz), 0)`.
             Opcode::Crs => {

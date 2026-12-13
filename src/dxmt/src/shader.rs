@@ -21,11 +21,11 @@ pub const SM50_SHADER_D3D9: u32 = 10;
 /// Bytes of the vertex half of `SM50_SHADER_D3D9_DATA` (airconv-ir's `VS_SPEC_WIRE`).
 pub const D3D9_VS_WIRE: usize = 6;
 /// Bytes of the pixel half of `SM50_SHADER_D3D9_DATA` (airconv-ir's `VARIANT_KEY_WIRE`).
-pub const D3D9_PS_WIRE: usize = 22;
+pub const D3D9_PS_WIRE: usize = 24;
 
 /// `SM50_SHADER_D3D9_DATA`: a D3D9 stage's specialization, a node of a compile's argument chain.
 ///
-/// 48 bytes on a 64-bit process (`stage` at 12, `vs` at 16, `ps` at 22), 40 on a 32-bit one.
+/// 48 bytes on a 64-bit process (`stage` at 12, `vs` at 16, `ps` at 22), 44 on a 32-bit one.
 #[repr(C)]
 pub struct Sm50ShaderD3d9Data {
     pub next: *mut c_void,
@@ -39,7 +39,7 @@ pub struct Sm50ShaderD3d9Data {
 
 const _: () = {
     let wide = size_of::<usize>() == 8;
-    assert!(size_of::<Sm50ShaderD3d9Data>() == if wide { 48 } else { 40 });
+    assert!(size_of::<Sm50ShaderD3d9Data>() == if wide { 48 } else { 44 });
     assert!(core::mem::offset_of!(Sm50ShaderD3d9Data, stage) == if wide { 12 } else { 8 });
     assert!(core::mem::offset_of!(Sm50ShaderD3d9Data, vs) == if wide { 16 } else { 12 });
     assert!(core::mem::offset_of!(Sm50ShaderD3d9Data, ps) == if wide { 22 } else { 18 });

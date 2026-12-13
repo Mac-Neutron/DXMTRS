@@ -24,7 +24,7 @@ use mtld3d_core::{
     app_profile::{AppIdentity, AppProfile},
     config::{Mtld3dConfig, log_options, parse_sources},
 };
-use mtld3d_shared::identity::version_blob;
+use mtld3d_shared::identity::{image_stamp, version_blob};
 
 use crate::LOG_TARGET;
 
@@ -73,11 +73,14 @@ fn app_profile() -> Option<&'static AppProfile> {
     // SAFETY: `main` is a handle the loader owns, so the image behind it is
     // mapped for the life of the process.
     let blob = unsafe { version_blob(main) };
+    // SAFETY: same live module handle mapped by the loader.
+    let image = unsafe { image_stamp(main) };
     let steam_app = std::env::var("SteamAppId").ok();
     mtld3d_core::app_profile::lookup(&AppIdentity::new(
         name,
         blob.as_deref(),
         steam_app.as_deref(),
+        image,
     ))
 }
 

@@ -710,6 +710,15 @@ pub const PS_BUMP_ENV_SLOT: u32 = 12;
 /// into a target rasterized below the reported resolution.
 pub const PS_DRAW_SLOT: u32 = 8;
 
+/// Fragment-stage buffer slot of the per-sampler sub-texel offset table (`subtexel`).
+///
+/// One `float2` per fragment sampler slot: half of D3D's 1/256-texel step of
+/// the texture bound there, `(1/512) / size` of the Metal texture's level 0.
+/// A point-filtered 2D colour sample adds its row to the coordinate
+/// (`VariantKey::point_filter_mask`). Bound only for a draw whose shader
+/// samples a point-filtered stage.
+pub const PS_SUBTEXEL_SLOT: u32 = 7;
+
 // The uniform slots must clear every stream slot and stay inside Metal's
 // 31-entry vertex buffer table.
 const _: () = {

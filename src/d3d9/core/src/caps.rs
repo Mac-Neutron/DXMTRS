@@ -342,7 +342,9 @@ const TEXOP_DEFAULT: TexOpCaps = TexOpCaps::DISABLE
     .union(TexOpCaps::BLENDCURRENTALPHA)
     .union(TexOpCaps::BUMPENVMAP)
     .union(TexOpCaps::BUMPENVMAPLUMINANCE)
-    .union(TexOpCaps::DOTPRODUCT3);
+    .union(TexOpCaps::DOTPRODUCT3)
+    .union(TexOpCaps::MULTIPLYADD)
+    .union(TexOpCaps::LERP);
 
 /// Line-drawing caps: textured, depth-tested, blended, alpha-tested, fogged lines.
 ///
@@ -523,8 +525,10 @@ const fn fill_default(caps: &mut D3DCAPS9) {
     caps.caps2 = CAPS2_DEFAULT.bits();
     caps.caps3 = CAPS3_DEFAULT.bits();
     // Every interval the present path honours: display-rate vsync (`ONE`,
-    // also what `DEFAULT` resolves to), the divided rates, which pace at the
-    // mode's refresh rate over two, three and four, and `IMMEDIATE`.
+    // also what `DEFAULT` resolves to, or a fullscreen mode's rate when the
+    // display's rate is a whole multiple of it), the divided rates, which
+    // pace at the mode's refresh rate over two, three and four, and
+    // `IMMEDIATE`.
     // 3DMark05 refuses to start without `IMMEDIATE` here.
     caps.presentation_intervals = D3DPRESENT_INTERVAL_ONE
         | D3DPRESENT_INTERVAL_TWO

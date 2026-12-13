@@ -1391,6 +1391,97 @@ fn render_target_shapes_with_staging_of_their_own_keep_it() {
     ));
 }
 
+#[test]
+fn a_level_uploaded_only_with_zeroes_fills_released_staging_with_zero() {
+    assert_eq!(
+        released_level_write_fill(false, true),
+        ReleasedLevelFill::ReadBack,
+        "an uploaded level read back on its own"
+    );
+    let holds = gpu_copy_holds_pixels(true, true, false);
+    assert!(!holds, "the zero upload leaves the GPU copy zero");
+    assert_eq!(
+        released_level_write_fill(false, holds),
+        ReleasedLevelFill::Zeroed
+    );
+    assert_eq!(
+        released_level_lock_fill(DEFAULT_FLAGS, holds),
+        ReleasedLevelFill::Zeroed
+    );
+    assert_eq!(
+        released_level_write_fill(true, holds),
+        ReleasedLevelFill::AsAllocated
+    );
+}
+
+#[test]
+fn a_gpu_write_after_the_zero_upload_reads_the_level_back() {
+    let holds = gpu_copy_holds_pixels(true, true, true);
+    assert!(holds);
+    assert_eq!(
+        released_level_write_fill(false, holds),
+        ReleasedLevelFill::ReadBack
+    );
+    assert_eq!(
+        released_level_lock_fill(DEFAULT_FLAGS, holds),
+        ReleasedLevelFill::ReadBack
+    );
+}
+
+#[test]
+fn a_level_past_its_zero_upload_holds_what_it_uploaded() {
+    for (was_uploaded, gpu_holds) in [(false, false), (false, true), (true, false), (true, true)] {
+        assert_eq!(
+            gpu_copy_holds_pixels(was_uploaded, false, gpu_holds),
+            was_uploaded,
+            "was_uploaded {was_uploaded}, gpu_holds {gpu_holds}"
+        );
+    }
+}
+
+#[test]
+fn a_texture_the_cpu_fills_starts_owing_every_level_an_upload() {
+    for usage in [
+        NO_USAGE,
+        D3DUSAGE_DYNAMIC,
+        mtld3d_types::D3DUSAGE_AUTOGENMIPMAP,
+    ] {
+        for flags in [
+            TextureFlags::empty(),
+            TextureFlags::CUBE,
+            TextureFlags::VOLUME_TEXTURE,
+            TextureFlags::OFFSCREEN_PLAIN,
+            TextureFlags::AUTOGEN_MIPMAP,
+            TextureFlags::CPU_ONLY,
+        ] {
+            assert!(
+                new_levels_owe_upload(usage, flags),
+                "usage {usage:#x}, flags {flags:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn a_texture_drawn_on_the_gpu_starts_owing_no_upload() {
+    for flags in [TextureFlags::empty(), TextureFlags::CUBE] {
+        assert!(
+            !new_levels_owe_upload(D3DUSAGE_RENDERTARGET, flags),
+            "flags {flags:?}"
+        );
+    }
+}
+
+#[test]
+fn a_depth_texture_starts_owing_no_upload() {
+    for usage in [NO_USAGE, D3DUSAGE_DYNAMIC, D3DUSAGE_DEPTHSTENCIL] {
+        assert!(
+            !new_levels_owe_upload(usage, TextureFlags::DEPTH_FORMAT),
+            "usage {usage:#x}"
+        );
+    }
+}
+
 /// Every combination of the write facts, against the rule spelled out case by case.
 #[test]
 fn staging_write_decision_covers_every_combination() {

@@ -1459,4 +1459,66 @@ fn bem_lowers_in_ps_3_0() {
     pmetallib(&t, VariantKey::default());
 }
 
+#[test]
+fn point_filter_mask_adds_subtexel_offset_to_2d_colour_samples_only() {
+    let t = program(
+        PS_2_0,
+        &[
+            dcl(0, 0, d(ADDR, 0, ALL)),
+            dcl_sampler(0, 2),
+            vec![
+                ins(op::TEXLD, 3),
+                d(TEMP, 0, ALL),
+                s(ADDR, 0, XYZW),
+                s(SAMPLER, 0, XYZW),
+            ],
+            mov(d(COLOROUT, 0, ALL), s(TEMP, 0, XYZW)),
+        ],
+    );
+    let point = VariantKey {
+        point_filter_mask: 0b1,
+        ..VariantKey::default()
+    };
+    let l = plowered(&t, point);
+    assert!(arguments(&t, point).0.contains(&7));
+    assert!(
+        instructions(&l).any(|i| matches!(
+            i,
+            Instruction::FloatBinaryOp(b)
+                if b.op == FloatBinaryOp::Add && reads_row(&b.src1, range::SUBTEXEL, 0)
+        )),
+        "point-filtered 2D colour sample must add subtexel[0]"
+    );
+    pmetallib(&t, point);
+    // Linear, cube, depth, and fetch4 keep their coordinates without subtexel[7].
+    for other in [
+        VariantKey::default(),
+        VariantKey {
+            point_filter_mask: 0b1,
+            cube_sampler_mask: 0b1,
+            ..VariantKey::default()
+        },
+        VariantKey {
+            point_filter_mask: 0b1,
+            depth_sampler_mask: 0b1,
+            ..VariantKey::default()
+        },
+        VariantKey {
+            point_filter_mask: 0b1,
+            fetch4_mask: 0b1,
+            ..VariantKey::default()
+        },
+    ] {
+        let l = plowered(&t, other);
+        assert!(
+            !instructions(&l).any(|i| matches!(
+                i,
+                Instruction::FloatBinaryOp(b)
+                    if b.op == FloatBinaryOp::Add && reads_range(&b.src1, range::SUBTEXEL)
+            )),
+            "non-2D-colour or linear sample must not add subtexel: {other:?}"
+        );
+    }
+}
+
 mod ps1;

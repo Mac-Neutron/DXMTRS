@@ -792,3 +792,44 @@ fn vertex_lod_table_needs_a_sampled_moved_slot() {
     // Pixel-range bits of the mask never meet the four vertex slots.
     assert!(!vertex_lod_table(0b1_0000, 0b1111));
 }
+
+fn subtexel_row(table: &SubtexelTable, slot: usize) -> [u32; 2] {
+    let base = slot * 8;
+    let lane = |at: usize| {
+        u32::from_le_bytes(
+            table.bytes()[at..at + 4]
+                .try_into()
+                .expect("a row lane is four bytes"),
+        )
+    };
+    [lane(base), lane(base + 4)]
+}
+
+#[test]
+fn subtexel_offset_is_half_a_sub_texel_step_per_axis() {
+    let bits = |offset: [f32; 2]| offset.map(f32::to_bits);
+    assert_eq!(
+        bits(subtexel_offset(256, 1)),
+        bits([1.0 / 131_072.0, 1.0 / 512.0])
+    );
+}
+
+#[test]
+fn point_filtered_and_subtexel_table_follow_d3d_filters() {
+    assert!(!point_filtered(&linear_state()));
+    let mut point_mag = linear_state();
+    point_mag[D3DSAMP_MAGFILTER as usize] = mtld3d_types::D3DTEXF_POINT;
+    assert!(point_filtered(&point_mag));
+    let mut none_min = linear_state();
+    none_min[D3DSAMP_MINFILTER as usize] = D3DTEXF_NONE;
+    assert!(point_filtered(&none_min));
+
+    let mut table = SubtexelTable::new();
+    table.set_row(3, subtexel_offset(128, 64));
+    table.set_row(SUBTEXEL_SLOTS, [1.0, 2.0]);
+    assert_eq!(
+        subtexel_row(&table, 3),
+        subtexel_offset(128, 64).map(f32::to_bits)
+    );
+    assert_eq!(subtexel_row(&table, 0), [0, 0]);
+}

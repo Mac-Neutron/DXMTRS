@@ -987,12 +987,14 @@ fn core_texture_variant_carries_the_depth_and_fetch4_masks() {
         raw_depth_red: 0b0100,
         fetch4: 0b1001,
         fetch4_alpha: 0b1000,
+        point_filter: 0b0010,
     };
     let v = super::core_texture_variant(VariantKey::default(), &masks, false);
     assert_eq!(v.depth_sampler_mask, 0b0110);
     assert_eq!(v.depth_fetch_mask, 0b0100);
     assert_eq!(v.raw_depth_red_mask, 0b0100);
     assert_eq!((v.fetch4_mask, v.fetch4_alpha_mask), (0b1001, 0b1000));
+    assert_eq!(v.point_filter_mask, 0b0010);
     // A draw without them clears what the base carried.
     let v = super::core_texture_variant(v, &SampledMasks::default(), false);
     assert_eq!(v, VariantKey::default());

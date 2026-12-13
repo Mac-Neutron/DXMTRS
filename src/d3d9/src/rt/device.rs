@@ -877,7 +877,8 @@ pub use query::{Occlusion, OcclusionAnswer};
 pub use shader_cache::close_shader_cache_on_detach;
 pub use stretch::StretchQuad;
 pub use swapchain::{
-    CursorOverlayUpdate, OverlaySink, present_after, present_durations, present_pacing,
+    CursorOverlayUpdate, OverlaySink, PresentPacing, present_after, present_durations,
+    present_pacing,
 };
 pub use target::TargetRef;
 pub use textures::{

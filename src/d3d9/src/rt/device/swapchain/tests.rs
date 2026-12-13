@@ -102,6 +102,33 @@ fn present_after_follows_the_interval() {
     check(D3DPRESENT_INTERVAL_TWO, 0, 0, 1.0 / 60.0, 0.0);
     check(D3DPRESENT_INTERVAL_FOUR, 60, 0, 1.0 / 15.0, 1.0 / 15.0);
     check(D3DPRESENT_INTERVAL_FOUR, 60, 10, 1.0 / 10.0, 1.0 / 10.0);
+
+    // Fullscreen mode rate paces vsync when display rate is N * mode_hz (N >= 2), ignored when not.
+    let mode_60_on_120 = super::present_pacing(
+        mtld3d_core::present::layer_pacing_for(D3DPRESENT_INTERVAL_ONE, 120, 0, 60),
+        120,
+    );
+    assert!((mode_60_on_120.0 - 1.0 / 60.0).abs() < 1e-9);
+    let mode_60_on_144 = super::present_pacing(
+        mtld3d_core::present::layer_pacing_for(D3DPRESENT_INTERVAL_ONE, 144, 0, 60),
+        144,
+    );
+    assert!((mode_60_on_144.0 - 1.0 / 144.0).abs() < 1e-9);
+    let mode_60_on_240 = super::present_pacing(
+        mtld3d_core::present::layer_pacing_for(D3DPRESENT_INTERVAL_ONE, 240, 0, 60),
+        240,
+    );
+    assert!((mode_60_on_240.0 - 1.0 / 60.0).abs() < 1e-9);
+    let mode_60_on_60 = super::present_pacing(
+        mtld3d_core::present::layer_pacing_for(D3DPRESENT_INTERVAL_ONE, 60, 0, 60),
+        60,
+    );
+    assert!((mode_60_on_60.0 - 1.0 / 60.0).abs() < 1e-9);
+    let mode_immediate = super::present_pacing(
+        mtld3d_core::present::layer_pacing_for(D3DPRESENT_INTERVAL_IMMEDIATE, 120, 0, 60),
+        120,
+    );
+    assert!((mode_immediate.0 - 0.0).abs() < f64::EPSILON);
 }
 
 /// A core device on the made-up handle `handle` with a 64x32 back buffer of `samples`.

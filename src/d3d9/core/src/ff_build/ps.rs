@@ -30,9 +30,10 @@ use mtld3d_types::{
     D3DTOP_ADDSIGNED, D3DTOP_ADDSIGNED2X, D3DTOP_ADDSMOOTH, D3DTOP_BLENDCURRENTALPHA,
     D3DTOP_BLENDDIFFUSEALPHA, D3DTOP_BLENDFACTORALPHA, D3DTOP_BLENDTEXTUREALPHA,
     D3DTOP_BLENDTEXTUREALPHAPM, D3DTOP_BUMPENVMAPLUMINANCE, D3DTOP_DISABLE, D3DTOP_DOTPRODUCT3,
-    D3DTOP_MODULATE, D3DTOP_MODULATE2X, D3DTOP_MODULATE4X, D3DTOP_MODULATEALPHA_ADDCOLOR,
-    D3DTOP_MODULATECOLOR_ADDALPHA, D3DTOP_MODULATEINVALPHA_ADDCOLOR,
-    D3DTOP_MODULATEINVCOLOR_ADDALPHA, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2, D3DTOP_SUBTRACT,
+    D3DTOP_LERP, D3DTOP_MODULATE, D3DTOP_MODULATE2X, D3DTOP_MODULATE4X,
+    D3DTOP_MODULATEALPHA_ADDCOLOR, D3DTOP_MODULATECOLOR_ADDALPHA, D3DTOP_MODULATEINVALPHA_ADDCOLOR,
+    D3DTOP_MODULATEINVCOLOR_ADDALPHA, D3DTOP_MULTIPLYADD, D3DTOP_SELECTARG1, D3DTOP_SELECTARG2,
+    D3DTOP_SUBTRACT,
 };
 
 use super::{
@@ -42,7 +43,7 @@ use super::{
         shift, src as s,
     },
 };
-use crate::dxso::{FfPsKey, FfStage, FfStageResult, is_bump_env_op};
+use crate::dxso::{FfPsKey, FfStage, FfStageResult, is_bump_env_op, op_reads_arg0};
 
 /// `ff.rs` warns: an argument selector it has no case for reads `float4(1.0)`.
 pub const WARN_ARGUMENT: &str = "ff-fallback texture-arg unhandled → float4(1.0)";
@@ -152,18 +153,22 @@ impl Ps<'_> {
         }
     }
 
-    /// `ff.rs`'s warnings for one stage, in its order: both arguments resolve, then the op.
+    /// `ff.rs`'s warnings for one stage, in its order: arguments resolve, then the op.
     fn warn_stage(&mut self, stage: FfStage) {
         if !colour_fallback(stage) {
-            self.warn_op(stage.color_op, stage.color_arg1, stage.color_arg2);
+            self.warn_op(stage.color_op, stage.color_args());
         }
         if alpha_source(stage) == AlphaSource::Op {
-            self.warn_op(stage.alpha_op, stage.alpha_arg1, stage.alpha_arg2);
+            self.warn_op(stage.alpha_op, stage.alpha_args());
         }
     }
 
-    fn warn_op(&mut self, op: u8, arg1: u8, arg2: u8) {
-        for arg in [arg1, arg2] {
+    fn warn_op(&mut self, op: u8, [arg0, arg1, arg2]: [u8; 3]) {
+        let reads0 = op_reads_arg0(u32::from(op));
+        for (i, arg) in [arg0, arg1, arg2].into_iter().enumerate() {
+            if i == 0 && !reads0 {
+                continue;
+            }
             if u32::from(arg) & D3DTA_SELECTMASK > D3DTA_CONSTANT {
                 self.warn(WARN_ARGUMENT);
             }
@@ -288,7 +293,8 @@ impl Ps<'_> {
             self.mov(d(r, colour_mask), s(CURRENT, "xyzw"));
         } else {
             self.op(
-                [stage.color_op, stage.color_arg1, stage.color_arg2],
+                stage.color_op,
+                stage.color_args(),
                 d(r, colour_mask),
                 stage,
                 i,
@@ -297,12 +303,7 @@ impl Ps<'_> {
         match alpha {
             AlphaSource::FromColor | AlphaSource::Kept => {}
             AlphaSource::Current => self.mov(d(r, "w"), s(CURRENT, "w")),
-            AlphaSource::Op => self.op(
-                [stage.alpha_op, stage.alpha_arg1, stage.alpha_arg2],
-                d(r, "w"),
-                stage,
-                i,
-            ),
+            AlphaSource::Op => self.op(stage.alpha_op, stage.alpha_args(), d(r, "w"), stage, i),
         }
         let result = match stage.result() {
             FfStageResult::Current => CURRENT,
@@ -341,12 +342,24 @@ impl Ps<'_> {
         }
     }
 
-    /// `apply_op`'s arm for `[op, arg1, arg2]` into `dst`, resolving only the arguments it uses.
-    fn op(&mut self, [op, arg1, arg2]: [u8; 3], dst: DstOperand, stage: FfStage, i: usize) {
+    /// `apply_op`'s arm for `(op, [arg0, arg1, arg2])` into `dst`, resolving only used arguments.
+    fn op(
+        &mut self,
+        op: u8,
+        [arg0, arg1, arg2]: [u8; 3],
+        dst: DstOperand,
+        stage: FfStage,
+        i: usize,
+    ) {
         let textured = stage.has_texture();
-        let ([uses_a, uses_b], _) = arm(op, textured);
+        let ([uses_c, uses_a, uses_b], _) = arm(op, textured);
         // An argument the arm discards is never emitted: no literal for it.
         let unused = s(DIFFUSE, "xyzw");
+        let c = if uses_c {
+            self.arg(arg0, i, textured)
+        } else {
+            unused
+        };
         let a = if uses_a {
             self.arg(arg1, i, textured)
         } else {
@@ -395,11 +408,16 @@ impl Ps<'_> {
                 self.a.op(Mad, sat(dst), [b, comp(a), a]);
             }
             D3DTOP_BLENDDIFFUSEALPHA => self.blend(dst, a, b, s(DIFFUSE, "w")),
-            D3DTOP_BLENDFACTORALPHA => self.blend(dst, a, b, s(c(0), "w")),
+            D3DTOP_BLENDFACTORALPHA => self.blend(dst, a, b, s(super::asm::c(0), "w")),
             D3DTOP_BLENDCURRENTALPHA => self.blend(dst, a, b, s(CURRENT, "w")),
             D3DTOP_DOTPRODUCT3 => {
                 let (a, b) = (self.plain(a), self.plain(b));
                 self.a.op(Dp3, shift(sat(dst), 2), [bias(a), bias(b)]);
+            }
+            D3DTOP_MULTIPLYADD => self.a.op(Mad, sat(dst), [a, b, c]),
+            D3DTOP_LERP => {
+                let c = self.plain(c);
+                self.blend(dst, a, b, c);
             }
             // SELECTARG1, and every op without an arm (warned): the first argument.
             _ => self.mov(dst, a),
@@ -438,20 +456,21 @@ fn active_count(key: &FfPsKey) -> usize {
 }
 
 /// `ff.rs`'s `op_reads_argument`: SELECTARG1 ignores arg2, SELECTARG2 arg1, DISABLE both.
-fn op_reads(op: u8, arg1: u8, arg2: u8, selector: u32) -> bool {
-    let op = u32::from(op);
+fn op_reads(op: u8, [arg0, arg1, arg2]: [u8; 3], selector: u32) -> bool {
+    let op_u = u32::from(op);
     let selected = |a: u8| u32::from(a) & D3DTA_SELECTMASK == selector;
-    op != D3DTOP_DISABLE
-        && ((selected(arg1) && op != D3DTOP_SELECTARG2)
-            || (selected(arg2) && op != D3DTOP_SELECTARG1))
+    op_u != D3DTOP_DISABLE
+        && ((selected(arg1) && op_u != D3DTOP_SELECTARG2)
+            || (selected(arg2) && op_u != D3DTOP_SELECTARG1)
+            || (op_reads_arg0(op_u) && selected(arg0)))
 }
 
 fn colour_fallback(st: FfStage) -> bool {
-    !st.has_texture() && op_reads(st.color_op, st.color_arg1, st.color_arg2, D3DTA_TEXTURE)
+    !st.has_texture() && op_reads(st.color_op, st.color_args(), D3DTA_TEXTURE)
 }
 
 fn alpha_fallback(st: FfStage) -> bool {
-    !st.has_texture() && op_reads(st.alpha_op, st.alpha_arg1, st.alpha_arg2, D3DTA_TEXTURE)
+    !st.has_texture() && op_reads(st.alpha_op, st.alpha_args(), D3DTA_TEXTURE)
 }
 
 fn is_bump(st: FfStage) -> bool {
@@ -484,47 +503,42 @@ fn handled_op(op: u8) -> bool {
         D3DTOP_SELECTARG1..=D3DTOP_BLENDCURRENTALPHA
             | D3DTOP_MODULATEALPHA_ADDCOLOR..=D3DTOP_MODULATEINVCOLOR_ADDALPHA
             | D3DTOP_DOTPRODUCT3
+            | D3DTOP_MULTIPLYADD
+            | D3DTOP_LERP
     )
 }
 
-/// Which of `a`, `b` `apply_op`'s arm for `op` emits, and whether it reads the texel's alpha.
-fn arm(op: u8, textured: bool) -> ([bool; 2], bool) {
+/// Which of `c`, `a`, `b` `apply_op`'s arm for `op` emits, and whether it reads the texel's alpha.
+fn arm(op: u8, textured: bool) -> ([bool; 3], bool) {
     match u32::from(op) {
-        D3DTOP_BLENDTEXTUREALPHA | D3DTOP_BLENDTEXTUREALPHAPM if textured => ([true, true], true),
-        D3DTOP_SELECTARG2 | D3DTOP_BLENDTEXTUREALPHA => ([false, true], false),
-        _ if handled_op(op) && u32::from(op) != D3DTOP_SELECTARG1 => ([true, true], false),
-        _ => ([true, false], false),
+        D3DTOP_BLENDTEXTUREALPHA | D3DTOP_BLENDTEXTUREALPHAPM if textured => {
+            ([false, true, true], true)
+        }
+        D3DTOP_SELECTARG2 | D3DTOP_BLENDTEXTUREALPHA => ([false, false, true], false),
+        D3DTOP_MULTIPLYADD | D3DTOP_LERP => ([true, true, true], false),
+        _ if handled_op(op) && u32::from(op) != D3DTOP_SELECTARG1 => ([false, true, true], false),
+        _ => ([false, true, false], false),
     }
 }
 
-/// Whether `[op, arg1, arg2]`'s emitted expression names `selector`'s local (TEXTURE or TEMP).
-fn op_names(op: u8, arg1: u8, arg2: u8, textured: bool, selector: u32) -> bool {
-    let ([uses_a, uses_b], texel_alpha) = arm(op, textured);
+/// Whether `(op, [arg0, arg1, arg2])`'s emitted expression names `selector`'s local.
+fn op_names(op: u8, [arg0, arg1, arg2]: [u8; 3], textured: bool, selector: u32) -> bool {
+    let ([uses_c, uses_a, uses_b], texel_alpha) = arm(op, textured);
     let names = |arg: u8| {
         u32::from(arg) & D3DTA_SELECTMASK == selector && (selector != D3DTA_TEXTURE || textured)
     };
-    (uses_a && names(arg1)) || (uses_b && names(arg2)) || (selector == D3DTA_TEXTURE && texel_alpha)
+    (uses_c && names(arg0))
+        || (uses_a && names(arg1))
+        || (uses_b && names(arg2))
+        || (selector == D3DTA_TEXTURE && texel_alpha)
 }
 
 /// Whether a stage with expressions names `selector`'s local in its colour or alpha.
 fn stage_names(st: FfStage, selector: u32) -> bool {
     let textured = st.has_texture();
-    (!colour_fallback(st)
-        && op_names(
-            st.color_op,
-            st.color_arg1,
-            st.color_arg2,
-            textured,
-            selector,
-        ))
+    (!colour_fallback(st) && op_names(st.color_op, st.color_args(), textured, selector))
         || (alpha_source(st) == AlphaSource::Op
-            && op_names(
-                st.alpha_op,
-                st.alpha_arg1,
-                st.alpha_arg2,
-                textured,
-                selector,
-            ))
+            && op_names(st.alpha_op, st.alpha_args(), textured, selector))
 }
 
 /// `cascade_sampled_stages`: the walk from the last active stage back.

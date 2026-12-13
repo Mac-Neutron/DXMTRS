@@ -19,7 +19,8 @@ use airconv_ir::{
 use mtld3d_types::{
     D3DCMP_EQUAL, D3DFOG_EXP, D3DTA_ALPHAREPLICATE, D3DTA_COMPLEMENT, D3DTA_CONSTANT,
     D3DTA_CURRENT, D3DTA_DIFFUSE, D3DTA_SPECULAR, D3DTA_TEMP, D3DTA_TEXTURE, D3DTA_TFACTOR,
-    D3DTOP_ADD, D3DTOP_BUMPENVMAP, D3DTOP_DISABLE, D3DTOP_LERP, D3DTOP_MODULATE, D3DTOP_SELECTARG1,
+    D3DTOP_ADD, D3DTOP_BUMPENVMAP, D3DTOP_DISABLE, D3DTOP_LERP, D3DTOP_MODULATE,
+    D3DTOP_MULTIPLYADD, D3DTOP_PREMODULATE, D3DTOP_SELECTARG1,
 };
 
 use super::{WARN_ARGUMENT, WARN_MODIFIER, WARN_OP, pixel};
@@ -303,7 +304,10 @@ fn ps_warns_where_ff_rs_warns() {
     let stage = |op: u32, a1: u32, a2: u32| [op, a1, a2, D3DTOP_SELECTARG1, D3DTA_DIFFUSE, 0];
     let modulate = stage(D3DTOP_MODULATE, D3DTA_TEXTURE, D3DTA_DIFFUSE);
     // Stage 1 writes TEMP and nothing reads it: dead, but `ff.rs` still resolves it.
-    let mut dead = ps_key(&[modulate, stage(D3DTOP_LERP, D3DTA_DIFFUSE, 0)], false);
+    let mut dead = ps_key(
+        &[modulate, stage(D3DTOP_PREMODULATE, D3DTA_DIFFUSE, 0)],
+        false,
+    );
     dead.stages[1].set_result(FfStageResult::Temp);
     // A bump stage and the unbound fallback resolve nothing.
     let bump = ps_key(
@@ -335,11 +339,11 @@ fn ps_warns_where_ff_rs_warns() {
         &[
             modulate,
             stage(D3DTOP_DISABLE, D3DTA_DIFFUSE, D3DTA_CURRENT),
-            stage(D3DTOP_LERP, UNKNOWN_SELECTOR, 0),
+            stage(D3DTOP_PREMODULATE, UNKNOWN_SELECTOR, 0),
         ],
         false,
     );
-    let cases: [(FfPsKey, &[&str]); 11] = [
+    let cases: [(FfPsKey, &[&str]); 13] = [
         (ps_key(&[modulate], false), &[]),
         (
             ps_key(&[stage(D3DTOP_ADD, UNKNOWN_SELECTOR, D3DTA_DIFFUSE)], false),
@@ -375,8 +379,22 @@ fn ps_warns_where_ff_rs_warns() {
             &[WARN_ARGUMENT, WARN_MODIFIER],
         ),
         (
-            ps_key(&[stage(D3DTOP_LERP, D3DTA_DIFFUSE, D3DTA_CURRENT)], false),
+            ps_key(
+                &[stage(D3DTOP_PREMODULATE, D3DTA_DIFFUSE, D3DTA_CURRENT)],
+                false,
+            ),
             &[WARN_OP],
+        ),
+        (
+            ps_key(
+                &[stage(D3DTOP_MULTIPLYADD, D3DTA_DIFFUSE, D3DTA_CURRENT)],
+                false,
+            ),
+            &[],
+        ),
+        (
+            ps_key(&[stage(D3DTOP_LERP, D3DTA_DIFFUSE, D3DTA_CURRENT)], false),
+            &[],
         ),
         (dead, &[WARN_OP]),
         (bump, &[]),
@@ -434,4 +452,25 @@ fn ps_key_lists_name_the_new_shapes() {
             .any(|(k, _)| u32::from(k.stages[0].color_arg2) & D3DTA_ALPHAREPLICATE != 0),
         "a replicated second argument"
     );
+}
+
+#[test]
+fn multiplyadd_and_lerp_use_packed_arg0() {
+    let mut key = ps_key(
+        &[[
+            D3DTOP_MULTIPLYADD,
+            D3DTA_TEXTURE,
+            D3DTA_DIFFUSE,
+            D3DTOP_LERP,
+            D3DTA_TEXTURE,
+            D3DTA_DIFFUSE,
+        ]],
+        false,
+    );
+    key.stages[0].set_color_arg0(u8::try_from(D3DTA_TFACTOR | D3DTA_COMPLEMENT).unwrap_or(0));
+    key.stages[0].set_alpha_arg0(u8::try_from(D3DTA_SPECULAR | D3DTA_ALPHAREPLICATE).unwrap_or(0));
+    let (prog, parsed) = built(&key);
+    assert_eq!(prog.warnings, [] as [&str; 0]);
+    assert!(parsed.instructions.iter().any(|i| i.opcode == Opcode::Mad));
+    lower::pixel(&parsed, &VariantKey::default()).expect("lower multiplyadd/lerp");
 }

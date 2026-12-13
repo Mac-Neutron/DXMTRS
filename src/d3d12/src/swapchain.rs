@@ -376,7 +376,7 @@ impl Host for SwapChain {
 }
 
 /// `IDXGISwapChain::QueryInterface` (`d3d12_swapchain.cpp:257-276`).
-unsafe fn query_interface(
+unsafe fn query_interface_base(
     this: *mut c_void,
     riid: *const c_void,
     out: *mut *mut c_void,
@@ -450,8 +450,8 @@ unsafe fn get_device(this: *mut c_void, riid: *const c_void, device: *mut *mut c
 /// `IDXGISwapChain::Present` (`d3d12_swapchain.cpp:288-291`).
 unsafe fn present(this: *mut c_void, sync_interval: u32, flags: u32) -> Hresult {
     crate::scope!("swapchain.Present");
-    // SAFETY: forwards to `present1` with null `present_parameters`.
-    unsafe { present1(this, sync_interval, flags, ptr::null()) }
+    // SAFETY: forwards to `present_base` with null `present_parameters`.
+    unsafe { present_base(this, sync_interval, flags, ptr::null()) }
 }
 
 /// `IDXGISwapChain::GetBuffer` (`d3d12_swapchain.cpp:295-300`).
@@ -536,6 +536,18 @@ unsafe fn resize_buffers(
     flags: u32,
 ) -> Hresult {
     crate::scope!("swapchain.ResizeBuffers");
+    // SAFETY: caller forwards COM slot arguments.
+    unsafe { resize_buffers_base(this, buffer_count, width, height, format, flags) }
+}
+
+unsafe fn resize_buffers_base(
+    this: *mut c_void,
+    buffer_count: u32,
+    width: u32,
+    height: u32,
+    format: u32,
+    flags: u32,
+) -> Hresult {
     // SAFETY: `this` is a live `SwapChain`.
     let sc = unsafe { &*this.cast::<SwapChain>() };
     let mut state = sc.lock_state();
@@ -727,9 +739,19 @@ unsafe fn present1(
     this: *mut c_void,
     sync_interval: u32,
     present_flags: u32,
-    _present_parameters: *const c_void,
+    present_parameters: *const c_void,
 ) -> Hresult {
     crate::scope!("swapchain.Present1");
+    // SAFETY: caller forwards COM slot arguments.
+    unsafe { present_base(this, sync_interval, present_flags, present_parameters) }
+}
+
+unsafe fn present_base(
+    this: *mut c_void,
+    sync_interval: u32,
+    present_flags: u32,
+    _present_parameters: *const c_void,
+) -> Hresult {
     let _ = size_of::<PresentParameters>();
     // SAFETY: `this` is a live `SwapChain`.
     let sc = unsafe { &*this.cast::<SwapChain>() };
@@ -897,7 +919,7 @@ pub static SWAPCHAIN_VTBL: IDXGISwapChain4Vtbl = IDXGISwapChain4Vtbl {
     query_interface: slot!(
         (this: *mut c_void, riid: *const c_void, ppv_object: *mut *mut c_void) -> Hresult => {
             // SAFETY: caller forwards COM slot arguments.
-            unsafe { query_interface(this, riid, ppv_object) }
+            unsafe { query_interface_base(this, riid, ppv_object) }
         }
     ),
     add_ref: slot!((this: *mut c_void) -> u32 => {
@@ -1087,7 +1109,7 @@ pub static SWAPCHAIN_VTBL: IDXGISwapChain4Vtbl = IDXGISwapChain4Vtbl {
         ) -> Hresult => {
             crate::warn!("DXGISwapChain3::ResizeBuffers1: ignoring d3d12 related parameters");
             // SAFETY: caller forwards COM slot arguments.
-            unsafe { resize_buffers(this, buffer_count, width, height, format, swap_chain_flags) }
+            unsafe { resize_buffers_base(this, buffer_count, width, height, format, swap_chain_flags) }
         }
     ),
     set_color_space1: slot!((this: *mut c_void, color_space: u32) -> Hresult => {
@@ -1280,7 +1302,7 @@ pub unsafe fn create(
 
     // SAFETY: `raw_sc` is a live `SwapChain` allocated above.
     let resize_hr = unsafe {
-        resize_buffers(
+        resize_buffers_base(
             raw_sc.cast(),
             0,
             initial_width,
@@ -1298,7 +1320,7 @@ pub unsafe fn create(
         }
         // SAFETY: `raw_sc` is live and `out` is the caller's output pointer.
         unsafe {
-            query_interface(
+            query_interface_base(
                 raw_sc.cast(),
                 ptr::from_ref(&IID_IDXGI_SWAP_CHAIN1).cast(),
                 out,

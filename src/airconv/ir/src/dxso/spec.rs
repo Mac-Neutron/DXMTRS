@@ -12,7 +12,7 @@ pub const SM50_SHADER_D3D9: u32 = 10;
 /// Bytes of `VsSpec` on the wire: its `#[repr(C)]` size.
 pub const VS_SPEC_WIRE: usize = 6;
 /// Bytes of `VariantKey` on the wire: its `#[repr(C)]` size.
-pub const VARIANT_KEY_WIRE: usize = 22;
+pub const VARIANT_KEY_WIRE: usize = 24;
 
 bitflags::bitflags! {
     /// Per-variant boolean features folded into the PS shader cache key.
@@ -167,6 +167,12 @@ pub struct VariantKey {
     /// Both pixel-shader emitters declare `texturecube<float>` and sample with
     /// the texcoord's `.xyz` for such slots. Part of the PS cache key.
     pub cube_sampler_mask: u16,
+    /// Bit `i` set ⇒ sampler slot `i` picks texels by point.
+    ///
+    /// Derived from the slot's sampler filters (`point_filtered`). A 2D
+    /// colour sample on such a slot moves its coordinate onto D3D's
+    /// sub-texel grid (`PS_SUBTEXEL_SLOT`). Part of the PS cache key.
+    pub point_filter_mask: u16,
     /// Bit `i` set ⇒ texture stage `i` has `D3DTTFF_PROJECTED`.
     ///
     /// The fixed-function and `ps_1_0`..`ps_1_3` pixel pipelines apply an
@@ -213,6 +219,7 @@ impl core::hash::Hash for VariantKey {
         core::hash::Hash::hash(&self.raw_depth_red_mask, state);
         core::hash::Hash::hash(&self.volume_sampler_mask, state);
         core::hash::Hash::hash(&self.cube_sampler_mask, state);
+        core::hash::Hash::hash(&self.point_filter_mask, state);
         core::hash::Hash::hash(&self.tt_projected_mask, state);
         core::hash::Hash::hash(&self.color_out_mask, state);
         core::hash::Hash::hash(&self.sample_mask, state);
@@ -353,6 +360,7 @@ const PS_FETCH4_ALPHA: usize = core::mem::offset_of!(VariantKey, fetch4_alpha_ma
 const PS_RAW_DEPTH: usize = core::mem::offset_of!(VariantKey, raw_depth_red_mask);
 const PS_VOLUME: usize = core::mem::offset_of!(VariantKey, volume_sampler_mask);
 const PS_CUBE: usize = core::mem::offset_of!(VariantKey, cube_sampler_mask);
+const PS_POINT_FILTER: usize = core::mem::offset_of!(VariantKey, point_filter_mask);
 const PS_TT: usize = core::mem::offset_of!(VariantKey, tt_projected_mask);
 const PS_COLOR_OUT: usize = core::mem::offset_of!(VariantKey, color_out_mask);
 const PS_SAMPLE_MASK: usize = core::mem::offset_of!(VariantKey, sample_mask);
@@ -418,6 +426,11 @@ impl StageSpec {
                 put(&mut ps, PS_RAW_DEPTH, &key.raw_depth_red_mask.to_le_bytes());
                 put(&mut ps, PS_VOLUME, &key.volume_sampler_mask.to_le_bytes());
                 put(&mut ps, PS_CUBE, &key.cube_sampler_mask.to_le_bytes());
+                put(
+                    &mut ps,
+                    PS_POINT_FILTER,
+                    &key.point_filter_mask.to_le_bytes(),
+                );
                 put(&mut ps, PS_TT, &[key.tt_projected_mask]);
                 put(&mut ps, PS_COLOR_OUT, &[key.color_out_mask]);
                 put(&mut ps, PS_SAMPLE_MASK, &[key.sample_mask]);
@@ -485,6 +498,7 @@ impl StageSpec {
                     raw_depth_red_mask: word(ps, PS_RAW_DEPTH),
                     volume_sampler_mask: word(ps, PS_VOLUME),
                     cube_sampler_mask: word(ps, PS_CUBE),
+                    point_filter_mask: word(ps, PS_POINT_FILTER),
                     tt_projected_mask: byte(ps, PS_TT),
                     color_out_mask: byte(ps, PS_COLOR_OUT),
                     sample_mask: byte(ps, PS_SAMPLE_MASK),

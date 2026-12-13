@@ -26,11 +26,12 @@ use mtld3d_types::{
     D3DRS_POINTSPRITEENABLE, D3DRS_RANGEFOGENABLE, D3DRS_SPECULARENABLE,
     D3DRS_SPECULARMATERIALSOURCE, D3DRS_TEXTUREFACTOR, D3DRS_VERTEXBLEND, D3DTA_ALPHAREPLICATE,
     D3DTA_COMPLEMENT, D3DTA_CONSTANT, D3DTA_CURRENT, D3DTA_TEMP, D3DTOP_DISABLE, D3DTOP_LERP,
-    D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2, D3DTSS_ALPHAOP, D3DTSS_BUMPENVLOFFSET,
+    D3DTSS_ALPHAARG0, D3DTSS_ALPHAARG1, D3DTSS_ALPHAARG2, D3DTSS_ALPHAOP, D3DTSS_BUMPENVLOFFSET,
     D3DTSS_BUMPENVLSCALE, D3DTSS_BUMPENVMAT00, D3DTSS_BUMPENVMAT01, D3DTSS_BUMPENVMAT10,
-    D3DTSS_BUMPENVMAT11, D3DTSS_COLORARG1, D3DTSS_COLORARG2, D3DTSS_COLOROP, D3DTSS_CONSTANT,
-    D3DTSS_RESULTARG, D3DTSS_TEXCOORDINDEX, D3DTSS_TEXTURETRANSFORMFLAGS, D3DTTFF_PROJECTED,
-    RENDER_STATE_COUNT, StateBlockType, TEXTURE_STAGE_STATE_COUNT, texture_stage_state_defaults,
+    D3DTSS_BUMPENVMAT11, D3DTSS_COLORARG0, D3DTSS_COLORARG1, D3DTSS_COLORARG2, D3DTSS_COLOROP,
+    D3DTSS_CONSTANT, D3DTSS_RESULTARG, D3DTSS_TEXCOORDINDEX, D3DTSS_TEXTURETRANSFORMFLAGS,
+    D3DTTFF_PROJECTED, RENDER_STATE_COUNT, StateBlockType, TEXTURE_STAGE_STATE_COUNT,
+    texture_stage_state_defaults,
 };
 
 use crate::{
@@ -40,7 +41,7 @@ use crate::{
     dxso::{
         FF_VS_PALETTE_BASE_ROW, FfPsKey, FfStage, FfStageFlags, FfStageResult, FfVsFlags, FfVsKey,
         MAX_LINKED_INPUTS, MAX_VERTEX_BLEND_MATRIX_INDEX, VariantFlags, VariantKey, is_bump_env_op,
-        tci_entry,
+        op_reads_arg0, tci_entry,
     },
 };
 
@@ -1479,6 +1480,14 @@ impl FfState {
             stage.alpha_op = to_u8(D3DTSS_ALPHAOP);
             stage.alpha_arg1 = to_u8(D3DTSS_ALPHAARG1);
             stage.alpha_arg2 = to_u8(D3DTSS_ALPHAARG2);
+            // ARG0 keys only for an operation that reads it, so every other
+            // stage keys with its bits at zero whatever the game left there.
+            if op_reads_arg0(u32::from(stage.color_op)) {
+                stage.set_color_arg0(to_u8(D3DTSS_COLORARG0));
+            }
+            if op_reads_arg0(u32::from(stage.alpha_op)) {
+                stage.set_alpha_arg0(to_u8(D3DTSS_ALPHAARG0));
+            }
             // `D3DTSS_TEXCOORDINDEX` is now consumed VS-side via
             // `FfVsKey::tci` (one entry per stage). The PS samples
             // `Varyings.texcoord[stage]` 1:1.
@@ -1575,6 +1584,7 @@ impl FfState {
             raw_depth_red_mask: 0,
             volume_sampler_mask: 0,
             cube_sampler_mask: 0,
+            point_filter_mask: 0,
             tt_projected_mask: 0,
             color_out_mask: 0,
             // A render-pass property: only a maskable multisampled target
@@ -2249,7 +2259,8 @@ const fn stage_value_in_space(ty: u32, value: u32) -> Option<bool> {
         D3DTSS_COLOROP | D3DTSS_ALPHAOP => {
             Some(fits && D3DTOP_DISABLE <= value && value <= D3DTOP_LERP)
         }
-        D3DTSS_COLORARG1 | D3DTSS_COLORARG2 | D3DTSS_ALPHAARG1 | D3DTSS_ALPHAARG2 => {
+        D3DTSS_COLORARG0 | D3DTSS_COLORARG1 | D3DTSS_COLORARG2 | D3DTSS_ALPHAARG0
+        | D3DTSS_ALPHAARG1 | D3DTSS_ALPHAARG2 => {
             Some(fits && value & !(D3DTA_COMPLEMENT | D3DTA_ALPHAREPLICATE) <= D3DTA_CONSTANT)
         }
         _ => None,
@@ -2679,9 +2690,11 @@ const fn tss_classify(ty: u32) -> TssClass {
         // instructions and the FF bump-environment stages read, not the FF
         // keys.
         D3DTSS_COLOROP
+        | D3DTSS_COLORARG0
         | D3DTSS_COLORARG1
         | D3DTSS_COLORARG2
         | D3DTSS_ALPHAOP
+        | D3DTSS_ALPHAARG0
         | D3DTSS_ALPHAARG1
         | D3DTSS_ALPHAARG2
         | D3DTSS_CONSTANT

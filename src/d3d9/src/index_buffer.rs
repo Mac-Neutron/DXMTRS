@@ -551,7 +551,7 @@ extern "system" fn ib_lock(
     // SAFETY: the buffer's device, null or live (it outlives its buffers); this entry point
     // uses no other reference to it during the call.
     let direct = unsafe {
-        crate::vertex_buffer::core_lock(
+        crate::vertex_buffer::core_index_lock(
             inner.device_inner,
             inner.map_mode,
             inner.buffer_id,
@@ -664,6 +664,15 @@ extern "system" fn ib_unlock(this: *mut c_void) -> i32 {
         mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET, "ib_unlock: Unlock without matching Lock → S_OK");
     } else {
         inner.lock_count -= 1;
+        // SAFETY: the buffer's device, null or live (it outlives its buffers); this entry point
+        // uses no other reference to it during the call.
+        unsafe {
+            crate::vertex_buffer::core_lock_end(
+                inner.device_inner,
+                inner.map_mode,
+                inner.buffer_id,
+            );
+        }
         if inner.lock_count != 0 {
             return D3D_OK;
         }

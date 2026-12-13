@@ -1772,19 +1772,36 @@ impl DeviceInner {
 
     /// Take `hwnd` fullscreen: set `mode`, then borderless, covering the monitor.
     ///
-    /// The z-order is left alone. The mode-set keeps the client rect and the
+    /// The display mode the fullscreen session holds, `None` when it holds none or is windowed.
+    pub fn fullscreen_mode(&self) -> Option<mtld3d_core::display_mode::ModeRequest> {
+        self.fullscreen
+            .as_ref()
+            .and_then(crate::fullscreen::held_mode)
+    }
+
+    /// Take `hwnd` fullscreen: borderless at the mode's size, then set `mode`.
+    ///
+    /// The window covers the monitor once the mode is set, and the z-order
+    /// is left alone. The mode-set keeps the client rect and the
     /// back buffer in one space; present scales the back buffer to the
     /// display. A device created with `D3DCREATE_NOWINDOWCHANGES` leaves the
     /// window untouched, which is what the flag asks for, and still sets the
     /// mode. Called on a device that is already fullscreen it moves the
     /// session onto `hwnd`, leaving the window it was on covering the
-    /// monitor.
+    /// monitor, and the new session sets its mode against the mode the old
+    /// one held.
     pub fn enter_fullscreen(
         &mut self,
         hwnd: *mut c_void,
         mode: Option<mtld3d_core::display_mode::ModeRequest>,
     ) {
-        self.fullscreen = Some(crate::fullscreen::enter(hwnd, self.manages_window(), mode));
+        let held = self.fullscreen_mode();
+        self.fullscreen = Some(crate::fullscreen::enter(
+            hwnd,
+            self.manages_window(),
+            mode,
+            held,
+        ));
     }
 
     /// `true` unless the app took window management over itself.
@@ -4669,12 +4686,9 @@ fn create_texture_path(info: &TextureCreateArgs) -> i32 {
     let autogen_requested = usage & D3DUSAGE_AUTOGENMIPMAP != 0;
     let noautogen = autogen_requested && mtld3d_core::format::uses_noautogen_fallback(format);
     let autogen_mipmap = autogen_requested && !noautogen;
-    let autogen_full_chain = autogen_mipmap && !fmt.is_compressed();
     let natural_levels = compute_mip_count(width, height);
-    let actual_levels = if noautogen {
-        1
-    } else if autogen_full_chain {
-        natural_levels
+    let actual_levels = if autogen_requested {
+        mtld3d_core::format::autogen_backing_levels(noautogen, fmt.is_compressed(), natural_levels)
     } else {
         resolve_create_levels("CreateTexture", levels, natural_levels)
     };
@@ -5393,12 +5407,9 @@ extern "system" fn device_create_cube_texture(
     let autogen_requested = usage & D3DUSAGE_AUTOGENMIPMAP != 0;
     let noautogen = autogen_requested && mtld3d_core::format::uses_noautogen_fallback(format);
     let autogen_mipmap = autogen_requested && !noautogen;
-    let autogen_full_chain = autogen_mipmap && !fmt.is_compressed();
     let natural_levels = compute_mip_count(edge_length, edge_length);
-    let actual_levels = if noautogen {
-        1
-    } else if autogen_full_chain {
-        natural_levels
+    let actual_levels = if autogen_requested {
+        mtld3d_core::format::autogen_backing_levels(noautogen, fmt.is_compressed(), natural_levels)
     } else {
         resolve_create_levels("CreateCubeTexture", levels, natural_levels)
     };
@@ -7482,6 +7493,7 @@ fn color_fill_offscreen_plain(
         return D3D_OK;
     }
     ti.mark_mip_dirty_rect(level as usize, region);
+    let _ = crate::texture::core_flush_dirty(ti, &mut dev.core);
     dev.mark_snapshot_dirty_all();
     D3D_OK
 }
@@ -11348,18 +11360,33 @@ pub fn warn_present_params_fields_once(pp: &mtld3d_types::D3DPRESENT_PARAMETERS)
         mtld3d_shared::log_once_warn_by!(
             target: crate::LOG_TARGET,
             key: u64::from(unhandled_present_flags),
-            "CreateDevice: flags={:#x} set but D3DPRESENTFLAG_* bits {:#x} not honoured",
+            "present parameters: flags={:#x} set but D3DPRESENTFLAG_* bits {:#x} not honoured",
             pp.flags, unhandled_present_flags
         );
     }
-    if pp.full_screen_refresh_rate_in_hz != 0 {
-        // The fullscreen mode set asks for the rate, then for the mode
-        // without it (`mode_set_attempts`); vsync follows the panel.
-        mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
-            "CreateDevice: full_screen_refresh_rate_in_hz={} requested: the display mode set \
-             asks for it; presentation intervals ONE and DEFAULT follow the panel's own rate",
-            pp.full_screen_refresh_rate_in_hz
-        );
+    // A fullscreen device at a settable size asks user32 for this rate
+    // unless the current mode runs at it already: at another size with a
+    // retry without the rate, at the current size alone (`mode_set_plan`).
+    // Win32 reads a rate of 1 as any rate, as it does 0, so it sets and
+    // paces nothing. Any other rate a fullscreen vsync device also uses to
+    // pace when the display's rate is a whole multiple of it.
+    match pp.full_screen_refresh_rate_in_hz {
+        0 => {}
+        hz if mtld3d_core::display_mode::effective_refresh(hz, 0) == 0 => {
+            mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+                "present parameters: FullScreen_RefreshRateInHz={hz} requested, read as any rate, \
+                 as 0 is, so presents follow the display's rate"
+            );
+        }
+        hz => {
+            mtld3d_shared::log_once_warn!(target: crate::LOG_TARGET,
+                "present parameters: FullScreen_RefreshRateInHz={hz} requested; a fullscreen \
+                 device asks user32 for this rate unless the display runs at it already, and \
+                 takes a rate user32 lists for the size when it lists no such rate; a \
+                 fullscreen vsync device presents at this rate when the display's rate is a \
+                 whole multiple of it, otherwise at the display's"
+            );
+        }
     }
     // `presentation_interval` is honoured on the core present path via
     // `mtld3d_core::present::layer_pacing_for`.
