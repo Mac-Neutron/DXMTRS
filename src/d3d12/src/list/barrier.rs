@@ -291,7 +291,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
             compute_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
         } else if state_needs_compute_barrier(before, after) {
             let written_in_compute = open_compute.is_none_or(|enc| {
-                (before & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0
+                ((before | after) & D3D12_RESOURCE_STATE_UNORDERED_ACCESS) != 0
                     || before == D3D12_RESOURCE_STATE_COMMON
                     || enc.writes_unknown
                     || enc.writes[..usize::from(enc.write_count)].contains(&key)
@@ -324,10 +324,6 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         list.barrier_scratch.push(key);
     }
 
-    let effective_scope = match open_compute {
-        Some(enc) if !enc.writes_unknown => compute_scope & enc.write_scope,
-        _ => compute_scope,
-    };
     let call = if list.allocator.is_null() {
         list.submission.barrier_count += 1;
         list.submission.barrier_count
@@ -338,8 +334,8 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         if alloc.encoder_current.is_null() {
             list.inside_render_pass = false;
         }
-        if effective_scope != 0 && settings().enabled(Flags::CONCURRENT_COMPUTE) {
-            alloc.compute_memory_barrier(effective_scope);
+        if compute_scope != 0 && settings().enabled(Flags::CONCURRENT_COMPUTE) {
+            alloc.compute_memory_barrier(compute_scope);
         }
         alloc.barrier_calls()
     };

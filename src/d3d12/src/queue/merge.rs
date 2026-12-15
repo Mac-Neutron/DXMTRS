@@ -927,14 +927,12 @@ impl MergePlan {
         }
     }
 
-    /// Collects consecutive non-empty `Compute` passes (plus intermediate `Null` /
+    /// Collects consecutive non-empty `Compute` passes across submissions.
     ///
-    /// `timestamp_only` blits) across submissions into a single `MTLComputeCommandEncoder`.
-    ///
-    /// Populates `self.merge_step_barriers` aligned with `self.merged` holding the
-    ///
-    /// `WMT_BARRIER_SCOPE_*` mask (`0` = none) to splice before each merged `ComputeEncoderData`
-    /// when `CONCURRENT_COMPUTE` is active.
+    /// Also folds intermediate `Null` and `timestamp_only` blits into the merged
+    /// `MTLComputeCommandEncoder`, populating `self.merge_step_barriers` with the
+    /// `WMT_BARRIER_SCOPE_*` mask (`0` = none) to splice before each merged pass when
+    /// `CONCURRENT_COMPUTE` is active.
     ///
     /// # Safety
     ///
@@ -973,11 +971,6 @@ impl MergePlan {
             return;
         }
         let mut accum_writes_unknown = base_ref.base.writes_unknown;
-        let mut accum_write_scope = if accum_writes_unknown {
-            ALL_SCOPES
-        } else {
-            base_ref.base.write_scope
-        };
         let mut accum_writes: Vec<*const c_void> = if accum_writes_unknown {
             Vec::new()
         } else {
@@ -1087,24 +1080,12 @@ impl MergePlan {
                     }
                 }
             }
-            let written_scope = if accum_writes_unknown {
+            let step_scope = if l != prev_compute_list || writes_hazard {
                 ALL_SCOPES
             } else {
-                accum_write_scope
+                crossing_scope
             };
-            let mut raw_scope = crossing_scope;
-            if writes_hazard
-                || (l != prev_compute_list && (accum_writes_unknown || !accum_writes.is_empty()))
-            {
-                raw_scope |= written_scope;
-            }
-            let step_scope = raw_scope & written_scope;
             accum_writes_unknown |= next_ref.base.writes_unknown;
-            accum_write_scope |= if next_ref.base.writes_unknown {
-                ALL_SCOPES
-            } else {
-                next_ref.base.write_scope
-            };
             if !accum_writes_unknown {
                 for &w in next_writes {
                     if !accum_writes.contains(&w) {

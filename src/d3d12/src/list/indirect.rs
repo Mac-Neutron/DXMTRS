@@ -227,12 +227,7 @@ fn compute_indirect_needs_split(
     if current_barriers <= barriers_last {
         return false;
     }
-    if barrier_opaque.iter().any(|&(call, why)| {
-        call > barriers_last
-            && (why >= BarrierOpacity::Aliasing
-                || (why == BarrierOpacity::UavBarrier
-                    && !barrier_names.iter().any(|&(c, _)| c == call)))
-    }) {
+    if barrier_opaque.iter().any(|&(call, _)| call > barriers_last) {
         return true;
     }
     if barrier_names.iter().any(|&(call, key)| {

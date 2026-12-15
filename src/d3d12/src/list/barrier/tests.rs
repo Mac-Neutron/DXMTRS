@@ -1419,3 +1419,121 @@ fn uav_barrier_preserves_discardable_render_for_buffers_and_clears_for_textures_
     // SAFETY: `alloc` has refcount 1.
     unsafe { crate::com::release_com(alloc) };
 }
+
+#[test]
+fn compute_barrier_after_game_dispatch_emits_uav_and_war_barriers_without_write_scope() {
+    use dxmt_util::private_data::PrivateData;
+    use winemetal_sys::Obj;
+    use winemetal_wire::{WMT_BARRIER_SCOPE_BUFFERS, WMTSize};
+
+    use crate::{
+        abi::{
+            barrier::D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, vtbl::ID3D12PipelineStateVtbl,
+        },
+        allocator::{Allocator, create_command_allocator},
+        com::{ComObject, IID_ID3D12_COMMAND_ALLOCATOR, S_OK},
+        encoder::EncoderType,
+        list::LIST_VTBL,
+        pipeline::Compute,
+    };
+
+    let dev = test_device();
+    let mut buf = backed_resource(&dev, 0);
+    let ptr_buf = (&raw mut *buf).cast::<c_void>();
+
+    let iid = IID_ID3D12_COMMAND_ALLOCATOR;
+    let mut raw_alloc: *mut c_void = ptr::null_mut();
+    // SAFETY: `iid` and `raw_alloc` are valid stack locals.
+    let hr = unsafe {
+        create_command_allocator(
+            ptr::null_mut(),
+            0,
+            (&raw const iid).cast(),
+            &raw mut raw_alloc,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    let alloc = raw_alloc.cast::<Allocator>();
+    // SAFETY: `alloc` is newly created and idle.
+    unsafe { (*alloc).start_record().expect("start_record") };
+
+    let mut list = List::new_closed(ptr::null_mut());
+    list.allocator = alloc;
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12PipelineStateVtbl` and has valid pointers.
+    let pso_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12PipelineStateVtbl>() };
+    // SAFETY: `crate::tests` installs no-op retain/release for unit test `Obj` handles.
+    let pso_obj = unsafe { Obj::adopt(1) };
+    let mut compute_pso = Compute {
+        vtbl: pso_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        is_compute: true,
+        desc_hash: 0,
+        cached_desc_hash: None,
+        pso: pso_obj,
+        threadgroup_size: WMTSize {
+            width: 1,
+            height: 1,
+            depth: 1,
+        },
+        icb_recipe: None,
+    };
+    list.pso_compute = &raw mut compute_pso;
+
+    let raw_list = (&raw mut *list).cast::<c_void>();
+    // SAFETY: `list` has a live recording `Allocator` and valid `pso_compute`.
+    unsafe { crate::list::draw::dispatch(raw_list, 1, 1, 1) };
+
+    // Verify `dispatch` opened `ComputeEncoderData` with `clear_known_writes()`.
+    // SAFETY: `alloc` is valid and `dispatch` opened a `ComputeEncoderData`.
+    let enc_ptr = unsafe { (*alloc).encoder_current };
+    // SAFETY: `enc_ptr` is non-null and points to the active `ComputeEncoderData`.
+    let enc = unsafe { &*enc_ptr };
+    assert_eq!(enc.kind, EncoderType::Compute);
+    assert!(!enc.writes_unknown);
+    assert_eq!(enc.write_count, 0);
+    assert_eq!(enc.write_scope, 0);
+
+    // 1. UAV barrier on buffer emits `WMT_BARRIER_SCOPE_BUFFERS` (never suppressed to 0).
+    let b_uav = ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_UAV,
+        flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        barrier: ResourceBarrierBody {
+            uav: ManuallyDrop::new(ResourceUavBarrier { resource: ptr_buf }),
+        },
+    };
+    // SAFETY: `raw_list` and `b_uav` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const b_uav).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_BUFFERS]
+    );
+
+    // 2. WAR transition `NON_PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS` on buffer also emits
+    //    `WMT_BARRIER_SCOPE_BUFFERS`.
+    // SAFETY: `list` still has a live recording `Allocator` and valid `pso_compute`.
+    unsafe { crate::list::draw::dispatch(raw_list, 1, 1, 1) };
+    let b_war = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_NONE,
+        ptr_buf,
+        D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    );
+    // SAFETY: `raw_list` and `b_war` are valid.
+    unsafe { resource_barrier(raw_list, 1, (&raw const b_war).cast()) };
+    assert_eq!(
+        collect_compute_memory_barriers(alloc),
+        vec![WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_BUFFERS]
+    );
+
+    list.pso_compute = ptr::null();
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is valid and owned by this test.
+    unsafe { (*alloc).invalidate_current_pass() };
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` has refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}

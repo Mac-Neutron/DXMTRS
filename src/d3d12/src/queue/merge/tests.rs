@@ -3927,13 +3927,12 @@ fn apply_intra_batch_store_elision_elides_non_uav_non_sim_across_compute_and_pre
 }
 
 #[test]
-fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_list_barriers() {
+fn plan_compute_merge_scopes_same_list_crossings_and_fences_bindless_cross_list() {
     use winemetal_sys::wire::{MemPtr, WMT_COMPUTE_COMMAND_NOP, WmtcmdBase, WmtcmdComputeNop};
 
     use crate::encoder::{BarrierEvent, BarrierEventKind, ComputeEncoderData};
 
     let buf_a = core::ptr::without_provenance::<c_void>(0xA101);
-    let buf_b = core::ptr::without_provenance::<c_void>(0xA102);
     let tex_x = core::ptr::without_provenance::<c_void>(0xA103);
 
     let mut c_cmd1 = WmtcmdComputeNop {
@@ -3943,9 +3942,9 @@ fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_li
     };
     let mut c_cmd2 = c_cmd1;
 
-    // 1. Buffer-only compute pass followed by a crossing with mixed buffer+texture scope
-    //    clamps `merge_step_barriers` to `WMT_BARRIER_SCOPE_BUFFERS`.
-    let mut comp_buf = ComputeEncoderData {
+    // Game compute encoders open with `clear_known_writes()` (`write_count == 0`,
+    // `write_scope == 0`, `!writes_unknown`) and write bindless UAVs.
+    let mut comp_a = ComputeEncoderData {
         base: EncoderData::new(EncoderType::Compute, 1),
         // SAFETY: POD wire struct.
         cmd_head: unsafe { core::mem::zeroed() },
@@ -3953,12 +3952,9 @@ fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_li
         emitted_barrier_scopes: 0xFF,
         last_barrier_cmd: ptr::null_mut(),
     };
-    comp_buf.base.clear_known_writes();
-    comp_buf.base.writes[0] = buf_a;
-    comp_buf.base.write_count = 1;
-    comp_buf.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS;
+    comp_a.base.clear_known_writes();
 
-    let mut comp_next = ComputeEncoderData {
+    let mut comp_b = ComputeEncoderData {
         base: EncoderData::new(EncoderType::Compute, 2),
         // SAFETY: POD wire struct.
         cmd_head: unsafe { core::mem::zeroed() },
@@ -3966,36 +3962,36 @@ fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_li
         emitted_barrier_scopes: 0xFF,
         last_barrier_cmd: ptr::null_mut(),
     };
-    comp_next.base.clear_known_writes();
-    comp_next.base.writes[0] = buf_b;
-    comp_next.base.write_count = 1;
-    comp_next.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS;
-    comp_next.base.barriers_last = 1;
-    comp_buf.base.next = &raw mut comp_next.base;
+    comp_b.base.clear_known_writes();
+    comp_b.base.barriers_last = 1;
+    comp_a.base.next = &raw mut comp_b.base;
 
-    let mut sub_mixed = Submission {
-        entry: &raw mut comp_buf.base,
+    let mut sub_same = Submission {
+        entry: &raw mut comp_a.base,
         encoder_count: 2,
         barrier_count: 1,
         ..Submission::default()
     };
-    sub_mixed.barrier_events.push(BarrierEvent {
+
+    // a) Same-list game compute passes separated by a buffer-only `BarrierEvent` emit
+    //    `WMT_BARRIER_SCOPE_BUFFERS` (never clamped to `0` by empty `write_scope`).
+    sub_same.barrier_events.push(BarrierEvent {
         barrier_id: 1,
         kind: BarrierEventKind::Uav {
             key: buf_a,
             simultaneous: false,
         },
-        compute_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+        compute_scope: WMT_BARRIER_SCOPE_BUFFERS,
     });
-
     let mut plan = MergePlan::new(true, true, true);
     // SAFETY: encoders and submission are valid for `plan_compute_merge`.
-    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_mixed], true) };
-    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
+    unsafe { plan.plan_compute_merge(&raw mut comp_a, 0, &[&sub_same], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_b.base]);
     assert_eq!(plan.merge_step_barriers, vec![WMT_BARRIER_SCOPE_BUFFERS]);
 
-    // Texture-only crossing after a buffer-only writer clamps to `0`.
-    sub_mixed.barrier_events[0] = BarrierEvent {
+    // b) Same-list game compute passes separated by a texture-only `BarrierEvent` emit
+    //    `WMT_BARRIER_SCOPE_TEXTURES`.
+    sub_same.barrier_events[0] = BarrierEvent {
         barrier_id: 1,
         kind: BarrierEventKind::Transition {
             key: tex_x,
@@ -4007,27 +4003,29 @@ fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_li
         compute_scope: WMT_BARRIER_SCOPE_TEXTURES,
     };
     // SAFETY: encoders and submission are valid for `plan_compute_merge`.
-    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_mixed], true) };
-    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
-    assert_eq!(plan.merge_step_barriers, vec![0]);
+    unsafe { plan.plan_compute_merge(&raw mut comp_a, 0, &[&sub_same], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_b.base]);
+    assert_eq!(plan.merge_step_barriers, vec![WMT_BARRIER_SCOPE_TEXTURES]);
 
-    // 2. Read-only cross-list compute merge (`write_scope == 0`, `write_count == 0`,
-    //    `!writes_unknown`) emits `step_scope == 0`.
-    comp_buf.base.next = ptr::null_mut();
-    comp_buf.base.clear_known_writes();
-    comp_next.base.barriers_last = 0;
-    let sub_ro0 = Submission {
-        entry: &raw mut comp_buf.base,
+    // c) Cross-list compute merge (`l != prev_compute_list`) between two game compute passes
+    //    with `clear_known_writes()` fences `WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES`.
+    comp_a.base.next = ptr::null_mut();
+    comp_b.base.barriers_last = 0;
+    let sub_cross0 = Submission {
+        entry: &raw mut comp_a.base,
         encoder_count: 1,
         ..Submission::default()
     };
-    let sub_ro1 = Submission {
-        entry: &raw mut comp_next.base,
+    let sub_cross1 = Submission {
+        entry: &raw mut comp_b.base,
         encoder_count: 1,
         ..Submission::default()
     };
     // SAFETY: encoders and submissions are valid for `plan_compute_merge`.
-    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_ro0, &sub_ro1], true) };
-    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
-    assert_eq!(plan.merge_step_barriers, vec![0]);
+    unsafe { plan.plan_compute_merge(&raw mut comp_a, 0, &[&sub_cross0, &sub_cross1], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_b.base]);
+    assert_eq!(
+        plan.merge_step_barriers,
+        vec![WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES]
+    );
 }
