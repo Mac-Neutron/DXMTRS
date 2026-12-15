@@ -1187,21 +1187,18 @@ define float @precise_and_multiuse_untouched(float %x, float %y, float %z) {
     };
 
     assert!(
-        fn_body("@fast_div_f32")
-            .contains("call nsz arcp float @air.fast_divide.f32(float %a, float %b)"),
+        fn_body("@fast_div_f32").contains("fdiv nsz arcp float %a, %b"),
         "{printed}"
     );
     assert!(
-        fn_body("@fast_div_v4f32").contains(
-            "call nsz arcp <4 x float> @air.fast_divide.v4f32(<4 x float> %a, <4 x float> %b)"
-        ),
+        fn_body("@fast_div_v4f32").contains("fdiv nsz arcp <4 x float> %a, %b"),
         "{printed}"
     );
     assert!(
         fn_body("@half_div_untouched").contains("fdiv nsz arcp half %a, %b"),
         "{printed}"
     );
-    assert!(!printed.contains("air.fast_divide.f16"), "{printed}");
+    assert!(!printed.contains("air.fast_divide"), "{printed}");
     assert!(
         fn_body("@precise_div_untouched").contains("fdiv nsz float %a, %b"),
         "{printed}"

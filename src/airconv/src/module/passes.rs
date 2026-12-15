@@ -1276,30 +1276,6 @@ fn legalize_i1_vector_bitcast(function: sys::ValueRef) -> bool {
     changed
 }
 
-/// Intrinsic name for `air.fast_divide.{f32,v2f32,v3f32,v4f32}`, or `None` for other types.
-fn fast_divide_name(ty: sys::TypeRef) -> Option<&'static CStr> {
-    // SAFETY: `ty` is a live type in the module's context.
-    match unsafe { sys::get_type_kind(ty) } {
-        sys::FLOAT_TYPE_KIND => Some(c"air.fast_divide.f32"),
-        sys::VECTOR_TYPE_KIND => {
-            // SAFETY: `ty` is a vector type.
-            let elem = unsafe { sys::get_element_type(ty) };
-            // SAFETY: `elem` is a live type in the module's context.
-            if unsafe { sys::get_type_kind(elem) } != sys::FLOAT_TYPE_KIND {
-                return None;
-            }
-            // SAFETY: `ty` is a fixed vector type.
-            match unsafe { sys::get_vector_size(ty) } {
-                2 => Some(c"air.fast_divide.v2f32"),
-                3 => Some(c"air.fast_divide.v3f32"),
-                4 => Some(c"air.fast_divide.v4f32"),
-                _ => None,
-            }
-        }
-        _ => None,
-    }
-}
-
 /// Intrinsic name for `air.fma.{f32,f16,v2f32,...,v4f16}`, or `None` for other types.
 fn fma_name(ty: sys::TypeRef) -> Option<&'static CStr> {
     // SAFETY: `ty` is a live type in the module's context.
@@ -1399,10 +1375,10 @@ fn build_fneg_with_fmf(builder: sys::BuilderRef, v: sys::ValueRef, fmf: u32) -> 
     neg
 }
 
-/// `LowerFastMathIntrinsicsPass`: lowers fast `fdiv` and contractable `fmul + fadd`/`fsub`.
+/// `LowerFastMathIntrinsicsPass`: contracts single-use `fmul + fadd`/`fsub` trees to `@air.fma.*`.
 ///
-/// Rewrites fast `fdiv` to `@air.fast_divide.*` and single-use contractable `fmul` + `fadd` or
-/// `fsub` trees to `@air.fma.*`. Answers whether the function changed.
+/// Rewrites single-use contractable `fmul` + `fadd` or `fsub` trees to `@air.fma.*`. Answers
+/// whether the function changed.
 fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
     // SAFETY: `function` is a live function.
     let module = unsafe { sys::get_global_parent(function) };
@@ -1416,7 +1392,7 @@ fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
     for_each_instruction(function, |inst| {
         // SAFETY: `inst` is a live instruction.
         let opcode = unsafe { sys::get_instruction_opcode(inst) };
-        if !matches!(opcode, sys::F_DIV | sys::F_ADD | sys::F_SUB) {
+        if !matches!(opcode, sys::F_ADD | sys::F_SUB) {
             return;
         }
         // SAFETY: `inst` is a live instruction.
@@ -1426,33 +1402,6 @@ fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
         // SAFETY: `inst` supports fast-math flags.
         let fmf = unsafe { sys::get_fast_math_flags(inst) };
         let ty = type_of(inst);
-
-        if opcode == sys::F_DIV {
-            if (fmf & FastMath::ALLOW_RECIPROCAL.bits()) == 0 {
-                return;
-            }
-            let Some(name) = fast_divide_name(ty) else {
-                return;
-            };
-            let mut params = [ty, ty];
-            // SAFETY: `ty` is a live type of `cx`; `params` has length 2.
-            let fn_ty = unsafe { sys::function_type(ty, params.as_mut_ptr(), 2, 0) };
-            let callee = declare_pure_intrinsic(module, name, fn_ty);
-            // SAFETY: `builder` is live and `inst` is in a block.
-            unsafe { sys::position_builder_before(builder, inst) };
-            let mut args = [operand(inst, 0), operand(inst, 1)];
-            // SAFETY: `builder` is positioned, `callee` has type `fn_ty`, and `args` has length 2.
-            let call = unsafe {
-                sys::build_call2(builder, fn_ty, callee, args.as_mut_ptr(), 2, c"".as_ptr())
-            };
-            // SAFETY: `call` is a floating-point call instruction.
-            unsafe { sys::air_copy_fast_math_flags(call, fmf) };
-            // SAFETY: `inst` and `call` have identical type `ty`.
-            unsafe { sys::replace_all_uses_with(inst, call) };
-            to_erase.push(inst);
-            changed = true;
-            return;
-        }
 
         if (fmf & FastMath::ALLOW_CONTRACT.bits()) == 0 {
             return;
