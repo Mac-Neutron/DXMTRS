@@ -306,7 +306,11 @@ impl Device {
         })
     }
 
-    /// Creates a mesh `MTLRenderPipelineState`, probing `self.binary_archive` lock-free first.
+    /// Creates a mesh `MTLRenderPipelineState`, unconditionally bypassing `self.binary_archive`.
+    ///
+    /// All D3D12 mesh PSOs are `airconv`-emulated GS/tessellation pipelines whose descriptors trip
+    /// macOS 27 `gpuarchiver` (`expecting 'mesh' stage`), aborting serialization of the entire
+    /// archive shard.
     pub fn create_mesh_pso(
         &self,
         metal_handle: u64,
@@ -314,20 +318,7 @@ impl Device {
         shard_seed: u64,
         err_out: &mut u64,
     ) -> u64 {
-        let ba = if info.mesh_function != 0
-            && info.fragment_function != 0
-            && info.rasterization_enabled != 0
-            && info.logic_operation_enabled == 0
-            && info.support_indirect_command_buffers == 0
-            && crate::pipeline::graphics::compute_color_writes_mask(
-                &info.colors,
-                info.rasterization_enabled,
-            ) != 0
-        {
-            self.binary_archive.as_ref()
-        } else {
-            None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
-        };
+        let ba = None::<&Arc<crate::shader_cache::BinaryArchiveCache>>;
         two_step_pso!(ba, shard_seed, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newMeshRenderPipelineState(metal_handle, arg, err) }

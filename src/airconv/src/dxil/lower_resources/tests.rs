@@ -4626,3 +4626,672 @@ fn structured_buffer_stride_16_shares_bounds_check() {
         "same-element must stay branchless:\n{ir}"
     );
 }
+
+#[test]
+fn structured_buffer_compute_writes_uav_reuses_elem_ptr_across_blocks_without_invariant() {
+    assert!(module::wave3_opt_enabled());
+
+    for cls in [resource_class::SRV, resource_class::UAV] {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"struct_uav_dom.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let handle_ty = tcx.ptr(tcx.int(8), 0);
+        let byte_ty = tcx.int(8);
+        let bool_ty = tcx.int(1);
+        let int_ty = tcx.int(32);
+        let long_ty = tcx.int(64);
+        let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+        let function = ok(m.add_function(
+            b"main",
+            tcx.function(
+                tcx.void(),
+                &[buf_ptr_ty, long_ty, int_ty, bool_ty, tcx.ptr(int_ty, 1)],
+                false,
+            ),
+        ));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let then_bb = function.append_block(&cx, c"then_bb").unwrap();
+        let done_bb = function.append_block(&cx, c"done_bb").unwrap();
+
+        let elem_idx = function.param(tcx, 2).unwrap();
+        let branch_flag = function.param(tcx, 3).unwrap();
+        let out_ptr = function.param(tcx, 4).unwrap();
+
+        let b = Builder::new(&cx);
+        b.position_at_end(entry_bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+        let bindings = StubBindings {
+            buf: Some(function.param(tcx, 0).unwrap()),
+            buf_meta: Some(function.param(tcx, 1).unwrap()),
+            ..StubBindings::default()
+        };
+        let create_handle = declare_dx_op(
+            &m,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let h = b.call(
+            create_handle,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(cls), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+        let raw_fn = declare_dx_op(
+            &m,
+            b"dx.op.rawBufferLoad.i32",
+            resret,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+        let c0 = b.call(
+            raw_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                h,
+                elem_idx,
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(byte_ty, 0x3, false),
+                cx.const_int(int_ty, 8, false),
+            ],
+        );
+        let v0 = b.extract_value(c0, 0);
+        b.cond_br(branch_flag, then_bb, done_bb);
+
+        b.position_at_end(then_bb);
+        let c1 = b.call(
+            raw_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                h,
+                elem_idx,
+                cx.const_int(int_ty, 8, false),
+                cx.const_int(byte_ty, 0x3, false),
+                cx.const_int(int_ty, 8, false),
+            ],
+        );
+        let v1 = b.extract_value(c1, 0);
+        let sum_then = b.add(v0, v1);
+        b.br(done_bb);
+
+        b.position_at_end(done_bb);
+        let phi = b.phi(int_ty);
+        b.add_incoming(phi, v0, entry_bb);
+        b.add_incoming(phi, sum_then, then_bb);
+        b.aligned_store(phi, out_ptr, 4);
+        b.ret_void();
+
+        let mut entry = make_entry();
+        entry.resources.clear();
+        entry.resources.push(Resource {
+            id: 0,
+            cls,
+            kind: resource_kind::STRUCTURED_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 16,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        });
+        let mut shader = make_shader(entry);
+        shader.writes_uav = true;
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let caches = LowerCaches::default();
+        caches
+            .idom
+            .borrow_mut()
+            .insert(then_bb.raw(), entry_bb.raw());
+        caches
+            .idom
+            .borrow_mut()
+            .insert(done_bb.raw(), entry_bb.raw());
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches,
+        };
+        for call in [c0, c1] {
+            // SAFETY: each call is live in `function` and is not reused after `lower`.
+            ok(unsafe { lowering.lower(call) });
+        }
+        // SAFETY: `function` is live and handle calls are unused after lowering.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        assert_module_verified(&m);
+        let ir = String::from_utf8(m.print()).unwrap();
+        assert_eq!(
+            ir.matches(" select i1 ").count(),
+            1,
+            "expected cross-block dominator sharing when writes_uav=true (cls={cls}):\n{ir}"
+        );
+        let (_, then_part) = ir.split_once("then_bb:").expect(&ir);
+        let (then_body, _) = then_part.split_once("done_bb:").expect(&ir);
+        assert_eq!(
+            then_body.matches("select ").count(),
+            0,
+            "expected dominated branch to reuse entry elem_ptr_i8 (cls={cls}):\n{ir}"
+        );
+        assert_eq!(
+            then_body.matches("icmp ").count(),
+            0,
+            "expected dominated branch to reuse entry in_bounds (cls={cls}):\n{ir}"
+        );
+        assert_eq!(
+            then_body.matches("mul ").count(),
+            0,
+            "expected dominated branch to reuse entry stride multiply (cls={cls}):\n{ir}"
+        );
+        assert!(
+            then_body.contains("load <2 x i32>, ptr addrspace(1)"),
+            "expected dominated branch load from shared base pointer (cls={cls}):\n{ir}"
+        );
+        assert!(
+            !ir.contains("!invariant.load"),
+            "addrspace(1) loads must never emit !invariant.load when writes_uav=true (cls={cls}):\n{ir}"
+        );
+    }
+}
+
+#[test]
+fn structured_buffer_coalesces_vec4_and_vec2_loads_branchlessly() {
+    enum ElemKind {
+        F32,
+        I32,
+    }
+
+    assert!(module::wave3_opt_enabled());
+
+    let run_case = |stride: u32, loads: &[(u64, u64, ElemKind)]| -> String {
+        let cx = Context::new();
+        let module = module::initialize(&cx, c"struct_coalesce.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let handle_ty = tcx.ptr(tcx.int(8), 0);
+        let byte_ty = tcx.int(8);
+        let bool_ty = tcx.int(1);
+        let int_ty = tcx.int(32);
+        let long_ty = tcx.int(64);
+        let float_ty = tcx.float();
+        let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+        let function = ok(module.add_function(
+            b"main",
+            tcx.function(
+                tcx.void(),
+                &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+                false,
+            ),
+        ));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let builder = Builder::new(&cx);
+        builder.position_at_end(entry_bb);
+        let air = AirBuilder::new(&builder, &module, &types, 0);
+        let idx = function.param(tcx, 2).unwrap();
+        let out_ptr = function.param(tcx, 3).unwrap();
+
+        let bindings = StubBindings {
+            buf: Some(function.param(tcx, 0).unwrap()),
+            buf_meta: Some(function.param(tcx, 1).unwrap()),
+            ..StubBindings::default()
+        };
+        let create_handle = declare_dx_op(
+            &module,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let srv_h = builder.call(
+            create_handle,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let f32_resret =
+            tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+        let i32_resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+        let float_raw_op = declare_dx_op(
+            &module,
+            b"dx.op.rawBufferLoad.f32",
+            f32_resret,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+        let int_raw_op = declare_dx_op(
+            &module,
+            b"dx.op.rawBufferLoad.i32",
+            i32_resret,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+
+        let mut calls = Vec::new();
+        let mut acc = cx.const_real(float_ty, 0.0);
+        for &(eoff, mask, ref kind) in loads {
+            let callee = match kind {
+                ElemKind::F32 => float_raw_op,
+                ElemKind::I32 => int_raw_op,
+            };
+            let call = builder.call(
+                callee,
+                &[
+                    cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                    srv_h,
+                    idx,
+                    cx.const_int(int_ty, eoff, false),
+                    cx.const_int(byte_ty, mask, false),
+                    cx.const_int(int_ty, 4, false),
+                ],
+            );
+            for comp in 0..4_u32 {
+                if (mask & (1 << comp)) != 0 {
+                    let val = builder.extract_value(call, comp);
+                    let flt = match kind {
+                        ElemKind::F32 => val,
+                        ElemKind::I32 => builder.bitcast(val, float_ty),
+                    };
+                    acc = builder.fadd(acc, flt);
+                }
+            }
+            calls.push(call);
+        }
+        builder.aligned_store(acc, out_ptr, 4);
+        builder.ret_void();
+
+        let mut entry = make_entry();
+        entry.resources.push(Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::STRUCTURED_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        });
+        let shader = make_shader(entry);
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &builder,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches: LowerCaches::default(),
+        };
+        for call in calls {
+            // SAFETY: each call is live in `function` and is not reused after `lower`.
+            ok(unsafe { lowering.lower(call) });
+        }
+        // SAFETY: `function` is live and handle calls are unused after lowering.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        assert_module_verified(&module);
+        String::from_utf8(module.print()).unwrap()
+    };
+
+    // float3 + float -> one <4 x i32>, align 16
+    let f3_f1 = run_case(
+        16,
+        &[(0, 0b0111, ElemKind::F32), (12, 0b0001, ElemKind::F32)],
+    );
+    assert_eq!(
+        f3_f1.matches("load <4 x i32>, ptr addrspace(1)").count(),
+        1,
+        "{f3_f1}"
+    );
+    assert!(f3_f1.contains("align 16"), "{f3_f1}");
+    assert!(!f3_f1.contains("load float, ptr addrspace(1)"), "{f3_f1}");
+    assert!(!f3_f1.contains("load <3 x float>"), "{f3_f1}");
+    assert_eq!(f3_f1.matches(" select i1 ").count(), 1, "{f3_f1}");
+    assert!(!f3_f1.contains("cluster.fast"), "{f3_f1}");
+
+    // float2 + float2 -> one <4 x i32>, align 16
+    let f2_f2 = run_case(
+        16,
+        &[(0, 0b0011, ElemKind::F32), (8, 0b0011, ElemKind::F32)],
+    );
+    assert_eq!(
+        f2_f2.matches("load <4 x i32>, ptr addrspace(1)").count(),
+        1,
+        "{f2_f2}"
+    );
+    assert!(f2_f2.contains("align 16"), "{f2_f2}");
+    assert!(!f2_f2.contains("load <2 x float>"), "{f2_f2}");
+    assert_eq!(f2_f2.matches(" select i1 ").count(), 1, "{f2_f2}");
+
+    // 4 scalars with mixed float/i32 -> one <4 x i32>, align 16
+    let mixed_4 = run_case(
+        16,
+        &[
+            (0, 0b0001, ElemKind::F32),
+            (4, 0b0001, ElemKind::I32),
+            (8, 0b0001, ElemKind::F32),
+            (12, 0b0001, ElemKind::I32),
+        ],
+    );
+    assert_eq!(
+        mixed_4.matches("load <4 x i32>, ptr addrspace(1)").count(),
+        1,
+        "{mixed_4}"
+    );
+    assert!(mixed_4.contains("align 16"), "{mixed_4}");
+    assert!(
+        !mixed_4.contains("load float, ptr addrspace(1)"),
+        "{mixed_4}"
+    );
+    assert!(!mixed_4.contains("load i32, ptr addrspace(1)"), "{mixed_4}");
+    assert_eq!(mixed_4.matches(" select i1 ").count(), 1, "{mixed_4}");
+
+    // Later window coalescing after an uncoalesced first load (eoff=0 then eoff=16+28)
+    let second_win = run_case(
+        32,
+        &[
+            (0, 0b1111, ElemKind::I32),
+            (16, 0b0111, ElemKind::F32),
+            (28, 0b0001, ElemKind::F32),
+        ],
+    );
+    assert_eq!(
+        second_win
+            .matches("load <4 x i32>, ptr addrspace(1)")
+            .count(),
+        2,
+        "{second_win}"
+    );
+    assert!(
+        !second_win.contains("load float, ptr addrspace(1)"),
+        "{second_win}"
+    );
+    assert!(!second_win.contains("load <3 x float>"), "{second_win}");
+    assert_eq!(second_win.matches(" select i1 ").count(), 1, "{second_win}");
+
+    // 2 scalars -> one <2 x i32>, align 8 (both stride=24 and stride=16)
+    for stride in [24_u32, 16_u32] {
+        let two_s = run_case(
+            stride,
+            &[(0, 0b0001, ElemKind::F32), (4, 0b0001, ElemKind::I32)],
+        );
+        assert_eq!(
+            two_s.matches("load <2 x i32>, ptr addrspace(1)").count(),
+            1,
+            "stride={stride}:\n{two_s}"
+        );
+        assert!(two_s.contains("align 8"), "stride={stride}:\n{two_s}");
+        assert!(
+            !two_s.contains("load <4 x i32>")
+                && !two_s.contains("load float, ptr addrspace(1)")
+                && !two_s.contains("load i32, ptr addrspace(1)"),
+            "stride={stride}:\n{two_s}"
+        );
+        assert_eq!(two_s.matches(" select i1 ").count(), 1, "{two_s}");
+    }
+}
+
+#[test]
+fn structured_buffer_does_not_coalesce_across_barrier_or_uav_store() {
+    enum Hazard {
+        Barrier,
+        UavStore,
+    }
+
+    assert!(module::wave3_opt_enabled());
+
+    let run_hazard = |hazard: Hazard| -> String {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"struct_hazard.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let handle_ty = tcx.ptr(tcx.int(8), 0);
+        let byte_ty = tcx.int(8);
+        let bool_ty = tcx.int(1);
+        let int_ty = tcx.int(32);
+        let long_ty = tcx.int(64);
+        let float_ty = tcx.float();
+        let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+
+        let function = ok(m.add_function(
+            b"main",
+            tcx.function(
+                tcx.void(),
+                &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+                false,
+            ),
+        ));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(entry_bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+        let idx = function.param(tcx, 2).unwrap();
+        let out_ptr = function.param(tcx, 3).unwrap();
+
+        let bindings = StubBindings {
+            buf: Some(function.param(tcx, 0).unwrap()),
+            buf_meta: Some(function.param(tcx, 1).unwrap()),
+            ..StubBindings::default()
+        };
+        let create_handle = declare_dx_op(
+            &m,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let cls = match hazard {
+            Hazard::Barrier => resource_class::SRV,
+            Hazard::UavStore => resource_class::UAV,
+        };
+        let h = b.call(
+            create_handle,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(cls), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let resret_f32 =
+            tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+        let raw_load = declare_dx_op(
+            &m,
+            b"dx.op.rawBufferLoad.f32",
+            resret_f32,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+        let c0 = b.call(
+            raw_load,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                h,
+                idx,
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(byte_ty, 0x1, false),
+                cx.const_int(int_ty, 4, false),
+            ],
+        );
+        let mid_call = match hazard {
+            Hazard::Barrier => {
+                let barrier_fn = declare_dx_op(&m, b"dx.op.barrier", tcx.void(), &[int_ty, int_ty]);
+                b.call(
+                    barrier_fn,
+                    &[
+                        cx.const_int(int_ty, u64::from(op::BARRIER), false),
+                        cx.const_int(int_ty, 1, false),
+                    ],
+                )
+            }
+            Hazard::UavStore => {
+                let store_fn = declare_dx_op(
+                    &m,
+                    b"dx.op.rawBufferStore.f32",
+                    tcx.void(),
+                    &[
+                        int_ty, handle_ty, int_ty, int_ty, float_ty, float_ty, float_ty, float_ty,
+                        byte_ty, int_ty,
+                    ],
+                );
+                let v0 = b.extract_value(c0, 0);
+                b.call(
+                    store_fn,
+                    &[
+                        cx.const_int(int_ty, u64::from(op::RAW_BUFFER_STORE), false),
+                        h,
+                        idx,
+                        cx.const_int(int_ty, 4, false),
+                        v0,
+                        v0,
+                        v0,
+                        v0,
+                        cx.const_int(byte_ty, 0x1, false),
+                        cx.const_int(int_ty, 4, false),
+                    ],
+                )
+            }
+        };
+        let c1 = b.call(
+            raw_load,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                h,
+                idx,
+                cx.const_int(int_ty, 4, false),
+                cx.const_int(byte_ty, 0x1, false),
+                cx.const_int(int_ty, 4, false),
+            ],
+        );
+        let sum = b.fadd(b.extract_value(c0, 0), b.extract_value(c1, 0));
+        b.aligned_store(sum, out_ptr, 4);
+        b.ret_void();
+
+        let mut entry = make_entry();
+        entry.resources.clear();
+        entry.resources.push(Resource {
+            id: 0,
+            cls,
+            kind: resource_kind::STRUCTURED_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 16,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        });
+        let mut shader = make_shader(entry);
+        shader.writes_uav = matches!(hazard, Hazard::UavStore);
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches: LowerCaches::default(),
+        };
+        for call in [c0, mid_call, c1] {
+            // SAFETY: each call is live in `function` and is not reused after `lower`.
+            ok(unsafe { lowering.lower(call) });
+        }
+        // SAFETY: `function` is live and handle calls are unused after lowering.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        assert_module_verified(&m);
+        String::from_utf8(m.print()).unwrap()
+    };
+
+    let barrier_ir = run_hazard(Hazard::Barrier);
+    assert_eq!(
+        barrier_ir.matches("load float, ptr addrspace(1)").count(),
+        2,
+        "barrier must prevent value coalescing:\n{barrier_ir}"
+    );
+    assert!(
+        !barrier_ir.contains("load <2 x i32>") && !barrier_ir.contains("load <4 x i32>"),
+        "{barrier_ir}"
+    );
+    assert_eq!(
+        barrier_ir.matches(" select i1 ").count(),
+        1,
+        "elem_ptr_i8 bounds check should still be shared across barrier:\n{barrier_ir}"
+    );
+
+    let store_ir = run_hazard(Hazard::UavStore);
+    assert_eq!(
+        store_ir.matches("load float, ptr addrspace(1)").count(),
+        2,
+        "UAV store must prevent value coalescing:\n{store_ir}"
+    );
+    assert!(
+        !store_ir.contains("load <2 x i32>") && !store_ir.contains("load <4 x i32>"),
+        "{store_ir}"
+    );
+    assert!(!store_ir.contains("!invariant.load"), "{store_ir}");
+}

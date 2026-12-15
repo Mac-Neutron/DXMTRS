@@ -74,6 +74,16 @@
 # and per-target size, offset, and stack-rounded parameter-byte asserts from clang's sizeof/offsetof probe. Fails if
 # any target disagrees on the struct definitions.
 set -eu
+
+if [ -z "${DEVELOPER_DIR:-}" ] && ! xcrun --find clang >/dev/null 2>&1; then
+    for d in /Applications/Xcode.app/Contents/Developer /Library/Developer/CommandLineTools; do
+        if [ -d "$d" ]; then
+            DEVELOPER_DIR=$d
+            export DEVELOPER_DIR
+            break
+        fi
+    done
+fi
 usage() {
   echo "usage: winemetal-layouts.sh [--protos | --decls | --seam-abi <header> <module path> [<struct>...]] <llvm-mingw-bin>" >&2
   echo "       winemetal-layouts.sh --com <header> <module path> [<Interface>...] [--records <Record>...] <llvm-mingw-bin>" >&2

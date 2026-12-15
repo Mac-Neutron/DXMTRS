@@ -140,7 +140,8 @@ fn barrier_classification_as_cpp() {
     assert_eq!(list.submission.barrier_names, vec![(1, key_a)]);
     assert_eq!(list.submission.barrier_count, 1);
 
-    // 2. END_ONLY records SplitEnd and triggers a barrier.
+    // 2. Under default `BARRIER_PRECISE=1`, `END_ONLY` lowers like an ordinary transition without
+    //    `SplitEnd` opacity, emitting a `Transition` event for a non-simultaneous resource.
     let b_end = transition_barrier(
         D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
         ptr_a,
@@ -151,7 +152,18 @@ fn barrier_classification_as_cpp() {
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_end).cast()) };
     assert_eq!(
         list.submission.barrier_opaque,
-        vec![(2, BarrierOpacity::SplitEnd)]
+        [] as [(u32, BarrierOpacity); 0]
+    );
+    assert_eq!(list.submission.barrier_events.len(), 1);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        crate::encoder::BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: false,
+        }
     );
     assert_eq!(list.submission.barrier_count, 2);
 
@@ -166,7 +178,7 @@ fn barrier_classification_as_cpp() {
     // SAFETY: `list` and `b_uav` are valid for the call.
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_uav).cast()) };
     assert_eq!(
-        list.submission.barrier_opaque[1],
+        list.submission.barrier_opaque[0],
         (3, BarrierOpacity::UavBarrier)
     );
     assert_eq!(list.submission.barrier_names[2], (3, key_a));
@@ -198,11 +210,11 @@ fn barrier_classification_as_cpp() {
     // SAFETY: `list` and `b_alias_null` are valid.
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_alias_null).cast()) };
     assert_eq!(
-        list.submission.barrier_opaque[2],
+        list.submission.barrier_opaque[1],
         (4, BarrierOpacity::Aliasing)
     );
     assert_eq!(
-        list.submission.barrier_opaque[3],
+        list.submission.barrier_opaque[2],
         (5, BarrierOpacity::Unknown)
     );
 
@@ -246,7 +258,7 @@ fn barrier_classification_as_cpp() {
         }
     }
     assert_eq!(
-        &list.submission.barrier_opaque[4..],
+        &list.submission.barrier_opaque[3..],
         &[
             (6, BarrierOpacity::Unknown),
             (7, BarrierOpacity::Simultaneous),
@@ -271,7 +283,7 @@ fn barrier_classification_as_cpp() {
     );
     // SAFETY: `list` and `b_write_ends` are valid.
     unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_write_ends).cast()) };
-    assert_eq!(list.submission.barrier_opaque.len(), 7);
+    assert_eq!(list.submission.barrier_opaque.len(), 6);
     assert_eq!(list.submission.barrier_count, 11);
 }
 
@@ -963,10 +975,21 @@ fn barrier_events_emit_opaque_for_end_only_simultaneous_null_and_track_all_subre
     unsafe { resource_barrier((&raw mut *list).cast(), 5, bars.as_ptr().cast()) };
 
     assert_eq!(list.submission.barrier_events.len(), 5);
+    assert!(
+        !list
+            .submission
+            .barrier_opaque
+            .iter()
+            .any(|&(_, o)| o == BarrierOpacity::SplitEnd)
+    );
     assert_eq!(
         list.submission.barrier_events[0].kind,
-        BarrierEventKind::Opaque {
-            opacity: BarrierOpacity::SplitEnd,
+        BarrierEventKind::Transition {
+            key: key_normal,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: false,
         }
     );
     assert_eq!(
@@ -1146,6 +1169,143 @@ fn read_only_transition_records_submission_barriers_and_clears_discarded_render(
     let _ = unsafe { (*alloc).end_record() };
     // SAFETY: `alloc` has refcount 1.
     unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn split_end_only_rt_and_uav_to_pixel_srv_avoid_split_end_and_join() {
+    use crate::encoder::BarrierEventKind;
+
+    let dev = test_device();
+    let mut tex_rt = backed_texture_resource(&dev, 0);
+    let mut tex_uav = backed_texture_resource(&dev, 0);
+    let ptr_rt = (&raw mut *tex_rt).cast::<c_void>();
+    let ptr_uav = (&raw mut *tex_uav).cast::<c_void>();
+    let key_rt = Arc::as_ptr(tex_rt.texture.as_ref().expect("tex")).cast::<c_void>();
+    let key_uav = Arc::as_ptr(tex_uav.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+    // SAFETY: `alloc` is valid.
+    unsafe { (*alloc).invalidate_current_pass() };
+
+    // 1. Split BEGIN_ONLY + END_ONLY for `RENDER_TARGET -> PIXEL_SHADER_RESOURCE`:
+    //    no `barrier_opaque` entry (`SplitEnd` avoided) and `Transition` event emitted.
+    let rt_begin = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+        ptr_rt,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let rt_end = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+        ptr_rt,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const rt_begin).cast()) };
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const rt_end).cast()) };
+    assert_eq!(
+        list.submission.barrier_opaque,
+        [] as [(u32, BarrierOpacity); 0]
+    );
+    assert_eq!(list.submission.barrier_events.len(), 1);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        BarrierEventKind::Transition {
+            key: key_rt,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: true,
+        }
+    );
+
+    // 2. Split BEGIN_ONLY + END_ONLY for `UNORDERED_ACCESS -> PIXEL_SHADER_RESOURCE`:
+    //    emits `BarrierOpacity::UavState` (< `ALWAYS`, never `SplitEnd`) and `Transition` event.
+    let uav_begin = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+        ptr_uav,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let uav_end = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+        ptr_uav,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const uav_begin).cast()) };
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const uav_end).cast()) };
+    assert_eq!(
+        list.submission.barrier_opaque,
+        vec![(4, BarrierOpacity::UavState)]
+    );
+    assert_eq!(list.submission.barrier_events.len(), 2);
+    assert_eq!(
+        list.submission.barrier_events[1].kind,
+        BarrierEventKind::Transition {
+            key: key_uav,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: true,
+        }
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` has refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}
+
+#[test]
+fn split_end_only_simultaneous_resource_emits_simultaneous_opacity_and_event() {
+    use crate::encoder::BarrierEventKind;
+
+    let dev = test_device();
+    let mut tex_sim = backed_texture_resource(&dev, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS);
+    let ptr_sim = (&raw mut *tex_sim).cast::<c_void>();
+    let key_sim = Arc::as_ptr(tex_sim.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    let b_begin = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+        ptr_sim,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    let b_end = transition_barrier(
+        D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+        ptr_sim,
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+    );
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_begin).cast()) };
+    // SAFETY: `list` and barriers are valid.
+    unsafe { resource_barrier((&raw mut *list).cast(), 1, (&raw const b_end).cast()) };
+
+    assert_eq!(
+        list.submission.barrier_opaque,
+        vec![(2, BarrierOpacity::Simultaneous)]
+    );
+    assert_eq!(list.submission.barrier_events.len(), 1);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        BarrierEventKind::SimultaneousTransition {
+            key: key_sim,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: false,
+            is_texture: true,
+        }
+    );
 }
 
 #[test]

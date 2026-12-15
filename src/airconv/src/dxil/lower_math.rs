@@ -209,16 +209,8 @@ impl<'cx> Lowering<'_, 'cx> {
                 if crate::module::wave3_opt_enabled() && !self.precise(call) {
                     let _fmf = self.safe_fast_math_guard(call);
                     let mut acc = b.fmul(arg(1)?, arg(1 + n)?);
-                    let use_fma = super::converter::pre_raster(self.entry.kind)
-                        || self.is_position_invariant(call);
                     for i in 1..n {
-                        let ai = arg(1 + i)?;
-                        let ci = arg(1 + n + i)?;
-                        acc = if use_fma {
-                            air.create_fma(ai, ci, acc)?
-                        } else {
-                            b.fadd(b.fmul(ai, ci), acc)
-                        };
+                        acc = air.create_fma(arg(1 + i)?, arg(1 + n + i)?, acc)?;
                     }
                     return done(acc);
                 }
@@ -268,11 +260,7 @@ impl<'cx> Lowering<'_, 'cx> {
             op::DOT2_ADD_HALF => {
                 let _fmf = self.safe_fast_math_guard(call);
                 let f = |i| Ok::<_, Error>(b.fpext(arg(i)?, tcx.float()));
-                if crate::module::wave3_opt_enabled()
-                    && !self.precise(call)
-                    && (super::converter::pre_raster(self.entry.kind)
-                        || self.is_position_invariant(call))
-                {
+                if crate::module::wave3_opt_enabled() && !self.precise(call) {
                     let acc = air.create_fma(f(2)?, f(4)?, arg(1)?)?;
                     return done(air.create_fma(f(3)?, f(5)?, acc)?);
                 }

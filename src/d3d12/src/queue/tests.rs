@@ -8256,7 +8256,7 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
     use crate::{
         abi::barrier::{
             D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_RENDER_TARGET,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_STREAM_OUT,
         },
         encoder::{BarrierEvent, BarrierEventKind},
     };
@@ -8313,14 +8313,14 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
         kind: BarrierEventKind::Transition {
             key: key_b,
             before: D3D12_RESOURCE_STATE_COMMON,
-            after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_STREAM_OUT,
             all_subresources: true,
             is_texture: true,
         },
     });
     assert!(
         order.pending_full_join,
-        "COMMON -> UNORDERED_ACCESS must still trigger pending_full_join"
+        "COMMON -> STREAM_OUT must still trigger pending_full_join"
     );
 }
 
@@ -9894,4 +9894,832 @@ fn flush_and_wait_idle_commits_open_cmdbuf_and_waits_retired() {
     drop(q);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
     drop(unsafe { Box::from_raw(dev) });
+}
+
+fn make_test_texture_resource(
+    rt: &crate::encoder::TextureViewRef,
+) -> Box<crate::resource::Resource> {
+    use dxmt_util::{com::ComObject, private_data::PrivateData};
+
+    use crate::abi::{
+        pipeline::SampleDesc,
+        resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
+        vtbl::ID3D12Resource2Vtbl,
+    };
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12Resource2Vtbl` and consists of non-null function
+    // pointers; tests never dispatch through `Resource::vtbl`.
+    let vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    Box::new(crate::resource::Resource {
+        vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(std::sync::Arc::clone(&rt.descriptor)),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
+        desc: ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 70,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: 0,
+        },
+        heap_props: HeapProperties {
+            r#type: 1,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+    })
+}
+
+fn make_split_transition(
+    flags: u32,
+    resource: *mut c_void,
+    state_before: u32,
+    state_after: u32,
+) -> crate::abi::barrier::ResourceBarrier {
+    use core::mem::ManuallyDrop;
+
+    use crate::abi::barrier::{
+        D3D12_RESOURCE_BARRIER_TYPE_TRANSITION, ResourceBarrier, ResourceBarrierBody,
+        ResourceTransitionBarrier,
+    };
+
+    ResourceBarrier {
+        r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+        flags,
+        barrier: ResourceBarrierBody {
+            transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                resource,
+                subresource: 0,
+                state_before,
+                state_after,
+            }),
+        },
+    }
+}
+
+fn capture_compute_fence_ops(order: &mut OrderState, fence: u16) -> Vec<(u16, u64)> {
+    COMPUTE_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    // SAFETY: fake `MTLComputeCommandEncoder` handle `0x8300` is intercepted by `fake_compute_encode_commands`.
+    unsafe { order.encode_compute(0x8300, fence, ptr::null_mut(), ptr::null_mut()) };
+    RECORD_FENCES.with(|c| c.set(false));
+    COMPUTE_FENCE_OPS.with(|v| v.borrow_mut().pop().unwrap_or_default())
+}
+
+fn capture_blit_fence_ops(order: &mut OrderState, fence: u16) -> Vec<(u64, u16, u64)> {
+    BLIT_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_BLIT.with(|c| c.set(true));
+    // SAFETY: fake `MTLBlitCommandEncoder` handle `0x8400` is intercepted by `fake_blit_encode_commands`.
+    unsafe { order.encode_blit(0x8400, fence, ptr::null_mut(), ptr::null_mut()) };
+    RECORD_BLIT.with(|c| c.set(false));
+    BLIT_OPS.with(|v| v.borrow().clone())
+}
+
+#[test]
+fn split_barriers_avoid_full_join_wait_at_fragment_and_allow_pass_merging() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::ComputeEncoderData,
+        list::barrier::resource_barrier,
+    };
+
+    let rt_view = make_test_rt_view(70, 0xF601);
+    let uav_view = make_test_rt_view(70, 0xF602);
+    let other_view = make_test_rt_view(70, 0xF603);
+    let mut res_rt = make_test_texture_resource(&rt_view);
+    let mut res_uav = make_test_texture_resource(&uav_view);
+    let key_rt = rt_view.descriptor_ptr();
+    let key_uav = uav_view.descriptor_ptr();
+    let key_other = other_view.descriptor_ptr();
+
+    let mut barrier_list = List::new_closed(ptr::null_mut());
+    let bars = [
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            (&raw mut *res_rt).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            (&raw mut *res_rt).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            (&raw mut *res_uav).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            (&raw mut *res_uav).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+    ];
+    for b in &bars {
+        // SAFETY: `barrier_list` and `b` are valid.
+        unsafe { resource_barrier((&raw mut *barrier_list).cast(), 1, ptr::from_ref(b).cast()) };
+    }
+    assert_eq!(barrier_list.submission.barrier_count, 4);
+    assert_eq!(barrier_list.submission.barrier_events.len(), 2);
+
+    // 1. OrderState keeps `pending_full_join == false` and waits at FRAGMENT for both split ends.
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+    let f_join = order.order(None, true, false);
+
+    let mut e_rt = make_render_encoder(1, false);
+    e_rt.base.writes[0] = key_rt;
+    e_rt.base.write_count = 1;
+    let f_rt = order.order_precise(&e_rt.base, &[], false, false, false);
+
+    let mut e_comp = EncoderData::new(EncoderType::Compute, 2);
+    e_comp.writes_unknown = false;
+    e_comp.writes[0] = key_uav;
+    e_comp.write_count = 1;
+    let f_comp = order.order_precise(&e_comp, &[], false, false, false);
+
+    for ev in &barrier_list.submission.barrier_events {
+        order.advance_barriers(ev);
+        assert!(
+            !order.pending_full_join,
+            "split END_ONLY transition must not trigger pending_full_join"
+        );
+    }
+
+    let e_cons = make_render_encoder(3, false);
+    let f_cons = order.order_precise(&e_cons.base, &[], false, false, false);
+    let stages = capture_render_fence_stages(&mut order, f_cons, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_join)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "expected last_join_fence at VERTEX; stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_rt)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "split END_ONLY RT->PSR must wait at FRAGMENT; stages={stages:?}"
+    );
+    assert!(
+        stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_comp)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "split END_ONLY UAV->PSR must wait at FRAGMENT; stages={stages:?}"
+    );
+
+    // 2. Render, Compute, and Blit pass merging all cross unrelated split barriers.
+    let mut r1 = make_render_encoder(10, false);
+    init_test_render_rt(&mut r1, &other_view);
+    r1.base.writes[0] = key_other;
+    r1.base.write_count = 1;
+    let mut r2 = make_render_encoder(11, false);
+    init_test_render_rt(&mut r2, &other_view);
+    r2.base.writes[0] = key_other;
+    r2.base.write_count = 1;
+    r2.base.barriers = 4;
+    r2.base.barriers_last = 4;
+    r1.base.next = &raw mut r2.base;
+    barrier_list.submission.entry = &raw mut r1.base;
+    barrier_list.submission.encoder_count = 2;
+
+    let mut info = empty_render_pass_info();
+    info.colors[0].texture = other_view.texture;
+    let mut plan = MergePlan::new(true, true, false);
+    // SAFETY: `r1` and `barrier_list.submission` are valid for this scope.
+    unsafe {
+        plan.plan_merge(
+            &raw mut r1,
+            0,
+            &[&barrier_list.submission],
+            &mut info,
+            false,
+            false,
+        );
+    }
+    assert_eq!(
+        plan.merged,
+        vec![&raw mut r2.base],
+        "render passes must merge across unrelated split barriers"
+    );
+
+    let key_c1 = core::ptr::without_provenance::<c_void>(0xF611);
+    let key_c2 = core::ptr::without_provenance::<c_void>(0xF612);
+    let mut cmd_c1 = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut cmd_c2 = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut c1 = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 20),
+        cmd_head: WmtcmdComputeNop {
+            r#type: 0,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr((&raw mut cmd_c1).cast::<u8>()),
+        },
+        cmd_tail: (&raw mut cmd_c1).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    c1.base.writes_unknown = false;
+    c1.base.writes[0] = key_c1;
+    c1.base.write_count = 1;
+    let mut c2 = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 21),
+        cmd_head: WmtcmdComputeNop {
+            r#type: 0,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr((&raw mut cmd_c2).cast::<u8>()),
+        },
+        cmd_tail: (&raw mut cmd_c2).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    c2.base.writes_unknown = false;
+    c2.base.writes[0] = key_c2;
+    c2.base.write_count = 1;
+    c2.base.barriers = 4;
+    c2.base.barriers_last = 4;
+    c1.base.next = &raw mut c2.base;
+    barrier_list.submission.entry = &raw mut c1.base;
+    barrier_list.submission.encoder_count = 2;
+
+    // SAFETY: `c1` and `barrier_list.submission` are valid for this scope.
+    unsafe { plan.plan_compute_merge(&raw mut c1, 0, &[&barrier_list.submission], false) };
+    assert_eq!(
+        plan.merged,
+        vec![&raw mut c2.base],
+        "compute passes must merge across unrelated split barriers"
+    );
+
+    let blit_key_1 = core::ptr::without_provenance::<c_void>(0xF621);
+    let blit_key_2 = core::ptr::without_provenance::<c_void>(0xF622);
+    let mut blit_cmd_1 = WmtcmdBlitNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut blit_cmd_2 = WmtcmdBlitNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut b1 = make_blit_encoder(30);
+    b1.base.writes[0] = blit_key_1;
+    b1.base.write_count = 1;
+    b1.cmd_head.next = MemPtr::from_ptr((&raw mut blit_cmd_1).cast::<u8>());
+    b1.cmd_tail = (&raw mut blit_cmd_1).cast::<WmtcmdBase>();
+    let mut b2 = make_blit_encoder(31);
+    b2.base.writes[0] = blit_key_2;
+    b2.base.write_count = 1;
+    b2.base.barriers = 4;
+    b2.base.barriers_last = 4;
+    b2.cmd_head.next = MemPtr::from_ptr((&raw mut blit_cmd_2).cast::<u8>());
+    b2.cmd_tail = (&raw mut blit_cmd_2).cast::<WmtcmdBase>();
+    b1.base.next = &raw mut b2.base;
+    barrier_list.submission.entry = &raw mut b1.base;
+    barrier_list.submission.encoder_count = 2;
+
+    // SAFETY: `b1` and `barrier_list.submission` are valid for this scope.
+    unsafe { plan.plan_blit_merge(&raw mut b1, 0, &[&barrier_list.submission], false) };
+    assert_eq!(
+        plan.merged,
+        vec![&raw mut b2.base],
+        "blit passes must merge across unrelated split barriers"
+    );
+}
+
+#[test]
+fn cross_command_list_split_barrier_preserves_producer_consumer_fence_waits() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY, D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::ComputeEncoderData,
+        list::barrier::resource_barrier,
+    };
+
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero `MTLDevice` handle.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev = Box::into_raw(dev);
+    let queue = Queue::new_for_test(dev);
+    seed_test_fences(&queue);
+
+    let rt_view = make_test_rt_view(70, 0xF701);
+    let blit_view = make_test_rt_view(70, 0xF702);
+    let uav_view = make_test_rt_view(70, 0xF703);
+    let cons_view = make_test_rt_view(70, 0xF704);
+
+    let mut res_rt = make_test_texture_resource(&rt_view);
+    let mut res_blit = make_test_texture_resource(&blit_view);
+    let mut res_uav = make_test_texture_resource(&uav_view);
+    let key_rt = rt_view.descriptor_ptr();
+    let key_blit = blit_view.descriptor_ptr();
+    let key_uav = uav_view.descriptor_ptr();
+
+    let mut list0 = List::new_closed(ptr::null_mut());
+    let mut e_init = make_blit_encoder(0);
+    e_init.base.join = true;
+
+    let mut e_rt_prod = make_render_encoder(1, false);
+    init_test_render_rt(&mut e_rt_prod, &rt_view);
+    e_rt_prod.base.writes[0] = key_rt;
+    e_rt_prod.base.write_count = 1;
+
+    let mut cmd_blit = WmtcmdBlitNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut e_blit_prod = make_blit_encoder(2);
+    e_blit_prod.base.writes[0] = key_blit;
+    e_blit_prod.base.write_count = 1;
+    e_blit_prod.cmd_head.next = MemPtr::from_ptr((&raw mut cmd_blit).cast::<u8>());
+    e_blit_prod.cmd_tail = (&raw mut cmd_blit).cast::<WmtcmdBase>();
+
+    let mut cmd_comp = WmtcmdComputeNop {
+        r#type: 0,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut e_comp_prod = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 3),
+        cmd_head: WmtcmdComputeNop {
+            r#type: 0,
+            reserved: [0; 3],
+            next: MemPtr::from_ptr((&raw mut cmd_comp).cast::<u8>()),
+        },
+        cmd_tail: (&raw mut cmd_comp).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    e_comp_prod.base.writes_unknown = false;
+    e_comp_prod.base.writes[0] = key_uav;
+    e_comp_prod.base.write_count = 1;
+
+    e_init.base.next = &raw mut e_rt_prod.base;
+    e_rt_prod.base.next = &raw mut e_blit_prod.base;
+    e_blit_prod.base.next = &raw mut e_comp_prod.base;
+    list0.submission.entry = &raw mut e_init.base;
+    list0.submission.encoder_count = 4;
+
+    let begin_bars = [
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            (&raw mut *res_rt).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            (&raw mut *res_blit).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY,
+            (&raw mut *res_uav).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+    ];
+    // SAFETY: `list0` and `begin_bars` are valid.
+    unsafe { resource_barrier((&raw mut *list0).cast(), 3, begin_bars.as_ptr().cast()) };
+
+    let mut list1 = List::new_closed(ptr::null_mut());
+    let end_bars = [
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            (&raw mut *res_rt).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_RENDER_TARGET,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            (&raw mut *res_blit).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+        make_split_transition(
+            D3D12_RESOURCE_BARRIER_FLAG_END_ONLY,
+            (&raw mut *res_uav).cast::<c_void>(),
+            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+        ),
+    ];
+    // SAFETY: `list1` and `end_bars` are valid.
+    unsafe { resource_barrier((&raw mut *list1).cast(), 3, end_bars.as_ptr().cast()) };
+
+    let mut e_cons = make_render_encoder(0, false);
+    init_test_render_rt(&mut e_cons, &cons_view);
+    e_cons.base.barriers = list1.submission.barrier_count;
+    e_cons.base.barriers_last = list1.submission.barrier_count;
+    list1.submission.entry = &raw mut e_cons.base;
+    list1.submission.encoder_count = 1;
+
+    RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
+    COMPUTE_FENCE_OPS.with(|v| v.borrow_mut().clear());
+    BLIT_OPS.with(|v| v.borrow_mut().clear());
+    RECORD_FENCES.with(|c| c.set(true));
+    RECORD_BLIT.with(|c| c.set(true));
+    queue.execute(&[&list0, &list1]);
+    RECORD_FENCES.with(|c| c.set(false));
+    RECORD_BLIT.with(|c| c.set(false));
+
+    let r_stages = RENDER_FENCE_STAGES.with(|v| v.borrow().clone());
+    let c_ops = COMPUTE_FENCE_OPS.with(|v| v.borrow().clone());
+    let blit_ops = BLIT_OPS.with(|v| v.borrow().clone());
+    assert_eq!(r_stages.len(), 2);
+    assert_eq!(c_ops.len(), 1);
+
+    let f_rt_handle = r_stages[0]
+        .iter()
+        .find(|&&(t, _, _)| t == WMT_RENDER_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh, _)| fh)
+        .expect("RTV producer update fence");
+    let f_blit_handle = blit_ops
+        .iter()
+        .filter(|&&(_, t, _)| t == WMT_BLIT_COMMAND_UPDATE_FENCE)
+        .map(|&(_, _, fh)| fh)
+        .nth(1)
+        .expect("Blit producer update fence");
+    let f_comp_handle = c_ops[0]
+        .iter()
+        .find(|&&(t, _)| t == WMT_COMPUTE_COMMAND_UPDATE_FENCE)
+        .map(|&(_, fh)| fh)
+        .expect("Compute UAV producer update fence");
+
+    let cons_stages = &r_stages[1];
+    assert!(
+        cons_stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            f_rt_handle,
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "consumer must wait on RTV producer at FRAGMENT; stages={cons_stages:?}"
+    );
+    assert!(
+        cons_stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            f_blit_handle,
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "consumer must wait on Blit producer at FRAGMENT; stages={cons_stages:?}"
+    );
+    assert!(
+        cons_stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            f_comp_handle,
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "consumer must wait on Compute UAV producer at FRAGMENT; stages={cons_stages:?}"
+    );
+
+    drop(list1);
+    drop(list0);
+    drop(queue);
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn stage_precise_common_to_uav_avoids_full_join_and_fences_only_uav_and_stage_consumers() {
+    use crate::{
+        abi::barrier::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS},
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let key_uav = core::ptr::without_provenance::<c_void>(0x3040_0001);
+    let setup = || {
+        let mut order = OrderState::new(false);
+        seed_order_handles(&mut order);
+        assert!(order.stage_precise);
+        let f_join = order.order(None, true, false);
+
+        let e_r = make_render_encoder(1, false);
+        let f_r = order.order_precise(&e_r.base, &[], false, false, false);
+
+        let mut e_ruav = make_render_encoder(2, false);
+        e_ruav.uav_writes = true;
+        let f_ruav = order.order_precise(&e_ruav.base, &[], false, false, false);
+
+        let mut e_c = EncoderData::new(EncoderType::Compute, 3);
+        e_c.writes_unknown = false;
+        let f_c = order.order_precise(&e_c, &[], false, false, false);
+
+        let e_b = make_blit_encoder(4);
+        let f_b = order.order_precise(&e_b.base, &[], false, false, false);
+
+        order.advance_barriers(&BarrierEvent {
+            barrier_id: 1,
+            kind: BarrierEventKind::Transition {
+                key: key_uav,
+                before: D3D12_RESOURCE_STATE_COMMON,
+                after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+                all_subresources: true,
+                is_texture: true,
+            },
+        });
+        assert!(
+            !order.pending_full_join,
+            "non-simultaneous COMMON -> UNORDERED_ACCESS under stage_precise must keep pending_full_join=false"
+        );
+        (order, f_join, [f_r, f_ruav, f_c, f_b])
+    };
+
+    // 1. Pure SRV/RTV/DSV Render must NOT wait on any of the 4 frontier fences.
+    {
+        let (mut order, f_join, frontier) = setup();
+        let e_pure = make_render_encoder(5, false);
+        let f_pure = order.order_precise(&e_pure.base, &[], false, false, false);
+        let stages = capture_render_fence_stages(&mut order, f_pure, WMT_RENDER_STAGE_VERTEX);
+        assert!(stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_join)],
+            WMT_RENDER_STAGE_VERTEX
+        )));
+        for f in frontier {
+            assert!(
+                !stages.iter().any(|&(t, fh, _)| {
+                    t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE
+                        && fh == order.fence_handles[usize::from(f)]
+                }),
+                "pure Render must not stall on frontier fence {f}; stages={stages:?}"
+            );
+        }
+    }
+
+    // 2. Blit must NOT wait on any of the 4 frontier fences.
+    {
+        let (mut order, f_join, frontier) = setup();
+        let e_blit = make_blit_encoder(5);
+        let f_blit = order.order_precise(&e_blit.base, &[], false, false, false);
+        let b_ops = capture_blit_fence_ops(&mut order, f_blit);
+        assert!(b_ops.contains(&(
+            0x8400,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_join)]
+        )));
+        for f in frontier {
+            assert!(
+                !b_ops.contains(&(
+                    0x8400,
+                    WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+                    order.fence_handles[usize::from(f)]
+                )),
+                "Blit must not stall on frontier fence {f}; b_ops={b_ops:?}"
+            );
+        }
+    }
+
+    // 3. Compute waits on all 4 frontier classes.
+    {
+        let (mut order, _, frontier) = setup();
+        let mut e_comp = EncoderData::new(EncoderType::Compute, 5);
+        e_comp.writes_unknown = false;
+        let f_comp = order.order_precise(&e_comp, &[], false, false, false);
+        let c_ops = capture_compute_fence_ops(&mut order, f_comp);
+        for f in frontier {
+            assert!(
+                c_ops.contains(&(
+                    WMT_COMPUTE_COMMAND_WAIT_FOR_FENCE,
+                    order.fence_handles[usize::from(f)]
+                )),
+                "Compute must wait on frontier fence {f}; c_ops={c_ops:?}"
+            );
+        }
+    }
+
+    // 4. RenderUav waits on all 4 frontier classes.
+    {
+        let (mut order, _, frontier) = setup();
+        let mut e_ruav = make_render_encoder(5, false);
+        e_ruav.uav_writes = true;
+        let f_ruav = order.order_precise(&e_ruav.base, &[], false, false, false);
+        let stages = capture_render_fence_stages(&mut order, f_ruav, WMT_RENDER_STAGE_VERTEX);
+        for f in frontier {
+            assert!(
+                stages.iter().any(|&(t, fh, _)| {
+                    t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE
+                        && fh == order.fence_handles[usize::from(f)]
+                }),
+                "RenderUav must wait on frontier fence {f}; stages={stages:?}"
+            );
+        }
+    }
+
+    // 5. `ps_reads_uav` Render waits on all 4 frontier classes at `WMT_RENDER_STAGE_FRAGMENT`.
+    {
+        let (mut order, _, frontier) = setup();
+        let mut e_ps = make_render_encoder(5, false);
+        e_ps.ps_reads_uav = true;
+        let f_ps = order.order_precise(&e_ps.base, &[], false, false, false);
+        let stages = capture_render_fence_stages(&mut order, f_ps, WMT_RENDER_STAGE_VERTEX);
+        for f in frontier {
+            assert!(
+                stages.contains(&(
+                    WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+                    order.fence_handles[usize::from(f)],
+                    WMT_RENDER_STAGE_FRAGMENT
+                )),
+                "ps_reads_uav Render must wait on frontier fence {f} at FRAGMENT; stages={stages:?}"
+            );
+        }
+    }
+
+    // 6. `pre_raster_reads_uav` Render waits on all 4 frontier classes at `WMT_RENDER_STAGE_VERTEX`.
+    {
+        let (mut order, _, frontier) = setup();
+        let mut e_pre = make_render_encoder(5, false);
+        e_pre.pre_raster_reads_uav = true;
+        let f_pre = order.order_precise(&e_pre.base, &[], false, false, false);
+        let stages = capture_render_fence_stages(&mut order, f_pre, WMT_RENDER_STAGE_VERTEX);
+        for f in frontier {
+            assert!(
+                stages.contains(&(
+                    WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+                    order.fence_handles[usize::from(f)],
+                    WMT_RENDER_STAGE_VERTEX
+                )),
+                "pre_raster_reads_uav Render must wait on frontier fence {f} at VERTEX; stages={stages:?}"
+            );
+        }
+    }
+}
+
+#[test]
+fn common_to_write_falls_back_to_full_join_when_simultaneous_or_stage_precise_off() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST,
+            D3D12_RESOURCE_STATE_RENDER_TARGET, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let key = core::ptr::without_provenance::<c_void>(0x3050_0001);
+
+    // 1. SimultaneousTransition `COMMON -> UNORDERED_ACCESS` sets `pending_full_join = true`.
+    let mut order_sim = OrderState::new(false);
+    assert!(order_sim.stage_precise);
+    order_sim.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::SimultaneousTransition {
+            key,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(
+        order_sim.pending_full_join,
+        "SimultaneousTransition COMMON -> UNORDERED_ACCESS must set pending_full_join"
+    );
+
+    // 2. `stage_precise = false` `COMMON -> WRITE` sets `pending_full_join = true`.
+    for after in [
+        D3D12_RESOURCE_STATE_RENDER_TARGET,
+        D3D12_RESOURCE_STATE_COPY_DEST,
+        D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+    ] {
+        let mut order_off = OrderState::new(false);
+        order_off.stage_precise = false;
+        order_off.advance_barriers(&BarrierEvent {
+            barrier_id: 1,
+            kind: BarrierEventKind::Transition {
+                key,
+                before: D3D12_RESOURCE_STATE_COMMON,
+                after,
+                all_subresources: true,
+                is_texture: true,
+            },
+        });
+        assert!(
+            order_off.pending_full_join,
+            "stage_precise=false COMMON -> {after:#x} must set pending_full_join"
+        );
+    }
+}
+
+#[test]
+fn stage_precise_common_to_copy_dest_avoids_full_join_and_fences_blit_writer() {
+    use crate::{
+        abi::barrier::{D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_COPY_DEST},
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    seed_order_handles(&mut order);
+    assert!(order.stage_precise);
+
+    let f_join = order.order(None, true, false);
+    let key_a = core::ptr::without_provenance::<c_void>(0x3060_0001);
+    let key_other = core::ptr::without_provenance::<c_void>(0x3060_0002);
+    let key_read = core::ptr::without_provenance::<c_void>(0x3060_0003);
+
+    let mut e_r = make_render_encoder(1, false);
+    e_r.base.writes[0] = key_a;
+    e_r.base.write_count = 1;
+    let f_r = order.order_precise(&e_r.base, &[], false, false, false);
+
+    let mut e_c = EncoderData::new(EncoderType::Compute, 2);
+    e_c.writes_unknown = false;
+    let f_c = order.order_precise(&e_c, &[], false, false, false);
+
+    let mut e_b_read = make_blit_encoder(3);
+    e_b_read.reads[0] = key_read;
+    e_b_read.read_count = 1;
+    let f_b_read = order.order_precise(&e_b_read.base, &[], false, false, false);
+
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_a,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_COPY_DEST,
+            all_subresources: true,
+            is_texture: true,
+        },
+    });
+    assert!(
+        !order.pending_full_join,
+        "non-simultaneous COMMON -> COPY_DEST under stage_precise must avoid pending_full_join"
+    );
+
+    let mut b_unrelated = make_blit_encoder(4);
+    b_unrelated.base.writes[0] = key_other;
+    b_unrelated.base.write_count = 1;
+    let f_unrelated = order.order_precise(&b_unrelated.base, &[], false, false, false);
+    let unrelated_ops = capture_blit_fence_ops(&mut order, f_unrelated);
+    assert!(unrelated_ops.contains(&(
+        0x8400,
+        WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+        order.fence_handles[usize::from(f_join)]
+    )));
+    for f in [f_r, f_c, f_b_read] {
+        assert!(
+            !unrelated_ops.contains(&(
+                0x8400,
+                WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+                order.fence_handles[usize::from(f)]
+            )),
+            "unrelated Blit must not wait on {f}; ops={unrelated_ops:?}"
+        );
+    }
+
+    let mut b_writer = make_blit_encoder(5);
+    b_writer.base.writes[0] = key_a;
+    b_writer.base.write_count = 1;
+    let f_writer = order.order_precise(&b_writer.base, &[], false, false, false);
+    let writer_ops = capture_blit_fence_ops(&mut order, f_writer);
+    for f in [f_r, f_c, f_b_read] {
+        assert!(
+            writer_ops.contains(&(
+                0x8400,
+                WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+                order.fence_handles[usize::from(f)]
+            )),
+            "Blit writer of key_a must wait on prior frontier reader/writer {f}; ops={writer_ops:?}"
+        );
+    }
 }

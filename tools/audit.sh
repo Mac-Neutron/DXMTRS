@@ -17,6 +17,16 @@ set -eu
 # The rules are relative to the repository root, whatever folder the caller is in.
 cd "$(dirname "$0")/.."
 
+if [ -z "${DEVELOPER_DIR:-}" ] && ! git --version >/dev/null 2>&1; then
+    for d in /Applications/Xcode.app/Contents/Developer /Library/Developer/CommandLineTools; do
+        if [ -d "$d" ]; then
+            DEVELOPER_DIR=$d
+            export DEVELOPER_DIR
+            break
+        fi
+    done
+fi
+
 INVENTORY=tools/derive_inventory.txt
 COVERAGE=tests/d3d9/programs/COVERAGE.md
 COVERAGE_TESTS=tests/d3d9/programs/tests
@@ -377,7 +387,11 @@ outside() {
 
 case "${1:-}" in
 --update-derives)
-    derive_scan $(git ls-files '*.rs' | grep -v "$VENDOR_TREE") >"$INVENTORY"
+    tracked_rs=$(git ls-files '*.rs')
+    # shellcheck disable=SC2046
+    set -- $(printf '%s\n' "$tracked_rs" | grep -v "$VENDOR_TREE" || true)
+    [ $# -gt 0 ] || { echo "audit: no tracked .rs files found" >&2; exit 1; }
+    derive_scan "$@" >"$INVENTORY"
     printf 'wrote %s (%d types)\n' "$INVENTORY" "$(wc -l <"$INVENTORY")"
     exit 0
     ;;
@@ -459,7 +473,10 @@ esac
 
 # --- whole-tree audit --------------------------------------------------------
 
-set -- $(git ls-files '*.rs' | grep -v "$VENDOR_TREE")
+tracked_rs=$(git ls-files '*.rs')
+# shellcheck disable=SC2046
+set -- $(printf '%s\n' "$tracked_rs" | grep -v "$VENDOR_TREE" || true)
+[ $# -gt 0 ] || { echo "audit: no tracked .rs files found" >&2; exit 1; }
 
 findings=$(doc_shape "$@")
 if [ -n "$findings" ]; then
@@ -591,6 +608,7 @@ RELEASE=$({
 
 # shellcheck disable=SC2086
 set -- $RELEASE
+[ $# -gt 0 ] || { echo "audit: no tracked release files found" >&2; exit 1; }
 
 banned_in_comments 'dxvk|DXVK|wined3d|wine3d|d9vk' \
     'Mechanical audit' \

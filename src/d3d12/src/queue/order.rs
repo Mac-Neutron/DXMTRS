@@ -470,12 +470,15 @@ impl OrderState {
                             | D3D12_RESOURCE_STATE_INDEX_BUFFER
                             | D3D12_RESOURCE_STATE_INDIRECT_ARGUMENT))
                         == 0;
-                let to_pure_render_attach_write =
-                    to_write && after != 0 && (after & !RENDER_ATTACHMENT_WRITE_STATES) == 0;
+                let to_pure_tracked_write = to_write
+                    && after != 0
+                    && (after & !(RENDER_ATTACHMENT_WRITE_STATES | D3D12_RESOURCE_STATE_COPY_DEST))
+                        == 0;
+                let to_pure_uav_write = after == D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
 
                 if before == D3D12_RESOURCE_STATE_COMMON {
                     if to_write {
-                        if self.stage_precise && to_pure_render_attach_write {
+                        if self.stage_precise && !simultaneous && to_pure_tracked_write {
                             self.collect_frontier_war(
                                 key,
                                 &[
@@ -493,6 +496,63 @@ impl OrderState {
                                 .and_then(|f| self.resolve_live(f))
                             {
                                 self.push_war(key, w, false);
+                            }
+                            if let Some(uav_w) = self.uav_writers.get(&key) {
+                                let live_uav_w: Vec<FenceRef> = uav_w
+                                    .iter()
+                                    .copied()
+                                    .filter_map(|f| {
+                                        Self::resolve_live_fields(
+                                            f,
+                                            self.last_join_seq,
+                                            &self.slot_seq,
+                                            self.last_join_fence,
+                                        )
+                                    })
+                                    .collect();
+                                for uw in live_uav_w {
+                                    self.push_war(key, uw, false);
+                                }
+                            }
+                            if prune_raw && all_subresources {
+                                self.active_raw.remove(&key);
+                                self.active_raw_frag.remove(&key);
+                                self.active_raw_tex.remove(&key);
+                            }
+                        } else if self.stage_precise && !simultaneous && to_pure_uav_write {
+                            let mut common_fences = Vec::new();
+                            self.collect_frontier_classes(
+                                &[
+                                    EncoderClass::Render,
+                                    EncoderClass::RenderUav,
+                                    EncoderClass::Compute,
+                                    EncoderClass::Blit,
+                                ],
+                                &mut common_fences,
+                            );
+                            if let Some(w) = self
+                                .last_writer
+                                .get(&key)
+                                .copied()
+                                .and_then(|f| self.resolve_live(f))
+                            {
+                                push_unique_ref(&mut common_fences, w);
+                            }
+                            if let Some(uav_w) = self.uav_writers.get(&key) {
+                                for &f in uav_w {
+                                    if let Some(uw) = Self::resolve_live_fields(
+                                        f,
+                                        self.last_join_seq,
+                                        &self.slot_seq,
+                                        self.last_join_fence,
+                                    ) {
+                                        push_unique_ref(&mut common_fences, uw);
+                                    }
+                                }
+                            }
+                            for f in common_fences {
+                                self.push_war(key, f, true);
+                                push_unique_ref(&mut self.active_uav_barrier_raw, f);
                             }
                             if prune_raw && all_subresources {
                                 self.active_raw.remove(&key);

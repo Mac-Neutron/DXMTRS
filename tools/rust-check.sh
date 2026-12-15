@@ -33,6 +33,16 @@
 # Makefile's nextest ran one per test.
 set -eu
 
+if [ -z "${DEVELOPER_DIR:-}" ] && ! xcrun --find clang >/dev/null 2>&1; then
+    for d in /Applications/Xcode.app/Contents/Developer /Library/Developer/CommandLineTools; do
+        if [ -d "$d" ]; then
+            DEVELOPER_DIR=$d
+            export DEVELOPER_DIR
+            break
+        fi
+    done
+fi
+
 root=$(cd "$(dirname "$0")/.." && pwd)
 cd "$root"
 

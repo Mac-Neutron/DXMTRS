@@ -39,6 +39,10 @@ const ATOMIC64_LOCKS: u32 = 1 << 16;
 const DEVICE: u32 = 1;
 /// Same-element `StructuredBuffer` cached pointer metadata attachment.
 const MD_STRUCT_ELEM: &[u8] = b"dxmt.struct_elem";
+/// Same-block 16-byte coalesced `StructuredBuffer` `<4 x i32>` value metadata attachment.
+const MD_STRUCT_VEC4: &[u8] = b"dxmt.struct_vec4";
+/// Same-block 8-byte coalesced `StructuredBuffer` `<2 x i32>` value metadata attachment.
+const MD_STRUCT_VEC2: &[u8] = b"dxmt.struct_vec2";
 
 impl<'cx> Lowering<'_, 'cx> {
     /// The resource operations (`LowerResource`).
@@ -686,6 +690,134 @@ impl<'cx> Lowering<'_, 'cx> {
         )
     }
 
+    /// Whether a cached same-element `StructuredBuffer` load may be marked `!invariant.load`.
+    const fn struct_elem_is_invariant(&self, view: &Handle<'_, 'cx>) -> bool {
+        view.cls == resource_class::SRV
+            && !view
+                .resource
+                .flags
+                .contains(ResourceFlags::GLOBALLY_COHERENT)
+            && !self.dxil.writes_uav
+    }
+
+    /// Unpacks a `ResRet` aggregate from a coalesced `<4 x i32>` or `<2 x i32>` vector load.
+    fn extract_struct_vec_resret(
+        &self,
+        vec_val: Val<'cx>,
+        ty: crate::llvm::Ty,
+        elem: crate::llvm::Ty,
+        lane_base: u32,
+        mask: u32,
+    ) -> Val<'cx> {
+        let b = self.b();
+        let i32_ty = self.tcx().int(32);
+        let mut fields = [None; 5];
+        for (c, field) in (0..4_u32).zip(&mut fields) {
+            if mask & (1 << c) != 0 {
+                let word = b.extract_element_u64(vec_val, u64::from(lane_base + c));
+                *field = Some(if elem == i32_ty {
+                    word
+                } else {
+                    b.bitcast(word, elem)
+                });
+            }
+        }
+        fields[4] = Some(self.int(1));
+        self.aggregate(ty, &fields)
+    }
+
+    /// Attempts branchless 16-byte (`<4 x i32>`) or 8-byte (`<2 x i32>`) same-block coalescing.
+    fn try_coalesce_struct_window(
+        &self,
+        elem_ptr_i8: Val<'cx>,
+        spec: &StructElemLoad<'cx>,
+        stride: u32,
+        invariant: bool,
+        peers: &[StructPeer<'cx>],
+    ) -> Option<Val<'cx>> {
+        let tcx = self.tcx();
+        if primitive_bits(tcx, spec.elem) != 32 || !spec.c_eoff.is_multiple_of(4) {
+            return None;
+        }
+        let first_count = 32 - spec.mask.leading_zeros();
+        let try_window = |lanes: u32, md_name: &[u8]| -> Option<Val<'cx>> {
+            let align = lanes * 4;
+            if !stride.is_multiple_of(align) {
+                return None;
+            }
+            let w_off = spec.c_eoff & !(align - 1);
+            let w_end = w_off.checked_add(align)?;
+            if w_end > stride {
+                return None;
+            }
+            if spec.c_eoff < w_off
+                || spec
+                    .c_eoff
+                    .checked_add(first_count * 4)
+                    .is_none_or(|end| end > w_end)
+            {
+                return None;
+            }
+            let mut covered_dwords = covered_dword_bits(spec.c_eoff - w_off, spec.mask);
+            let mut has_count_ge_2 = first_count >= 2;
+            let mut window_peers = Vec::new();
+            for peer in peers {
+                if !peer.value_safe {
+                    continue;
+                }
+                if primitive_bits(tcx, peer.elem) != 32 || !peer.c_eoff.is_multiple_of(4) {
+                    continue;
+                }
+                let p_count = 32 - peer.mask.leading_zeros();
+                if peer.c_eoff >= w_off
+                    && peer
+                        .c_eoff
+                        .checked_add(p_count * 4)
+                        .is_some_and(|end| end <= w_end)
+                {
+                    covered_dwords |= covered_dword_bits(peer.c_eoff - w_off, peer.mask);
+                    has_count_ge_2 |= p_count >= 2;
+                    window_peers.push(peer.call);
+                }
+            }
+            if window_peers.is_empty() {
+                return None;
+            }
+            let qualifies = if lanes == 4 {
+                covered_dwords.count_ones() >= 3 || has_count_ge_2
+            } else {
+                covered_dwords == 0b11
+            };
+            if !qualifies {
+                return None;
+            }
+
+            let cx = self.cx();
+            let b = self.b();
+            let space = tcx.addrspace(elem_ptr_i8.ty()).unwrap_or(DEVICE);
+            let ptr_i8 = if w_off == 0 {
+                elem_ptr_i8
+            } else {
+                let off64 = cx.const_int(tcx.int(64), u64::from(w_off), false);
+                b.gep(tcx.int(8), elem_ptr_i8, &[off64])
+            };
+            let vec_ty = tcx.vector(tcx.int(32), lanes);
+            let vptr = b.bitcast(ptr_i8, tcx.ptr(vec_ty, space));
+            let vec_val = b.aligned_load(vec_ty, vptr, align);
+            if invariant {
+                b.mark_invariant_load_in_space(vec_val, 1);
+            }
+            let kind_vec = md_kind(cx, md_name);
+            for peer_call in window_peers {
+                attach_value_md(cx, peer_call.raw(), kind_vec, vec_val);
+            }
+            let lane_base = (spec.c_eoff - w_off) / 4;
+            Some(self.extract_struct_vec_resret(vec_val, spec.ty, spec.elem, lane_base, spec.mask))
+        };
+
+        try_window(4, MD_STRUCT_VEC4).or_else(|| try_window(2, MD_STRUCT_VEC2))
+    }
+
     /// Shares a single bounds check across multiple loads of the same `StructuredBuffer` element.
     fn try_shared_struct_buffer_load(
         &self,
@@ -708,20 +840,77 @@ impl<'cx> Lowering<'_, 'cx> {
         }
         let align = effective_struct_load_alignment(view, call, alignment, size);
 
+        // Reuse an already coalesced `<4 x i32>` or `<2 x i32>` load in this basic block first.
+        if let Some(vec_val) = take_value_md(cx, call.raw(), MD_STRUCT_VEC4)? {
+            let _ = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)?;
+            let c_eoff = const_i32_val(metadata::arg(call.raw(), 3)).unwrap_or(0);
+            let lane_base = (c_eoff & 15) / 4;
+            return Ok(Some(
+                self.extract_struct_vec_resret(vec_val, ty, elem, lane_base, mask),
+            ));
+        }
+        if let Some(vec_val) = take_value_md(cx, call.raw(), MD_STRUCT_VEC2)? {
+            let _ = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)?;
+            let c_eoff = const_i32_val(metadata::arg(call.raw(), 3)).unwrap_or(0);
+            let lane_base = (c_eoff & 7) / 4;
+            return Ok(Some(
+                self.extract_struct_vec_resret(vec_val, ty, elem, lane_base, mask),
+            ));
+        }
+
         // Reuse an already bounds-checked same-element StructuredBuffer base pointer if present.
         if let Some(elem_ptr_i8) = take_value_md(cx, call.raw(), MD_STRUCT_ELEM)? {
-            let c_eoff = const_i32_val(metadata::arg(call.raw(), 3)).unwrap_or(0);
-            let invariant = view.cls == resource_class::SRV
-                && !view
-                    .resource
-                    .flags
-                    .contains(ResourceFlags::GLOBALLY_COHERENT)
-                && !self.dxil.writes_uav;
+            let invariant = self.struct_elem_is_invariant(view);
+            let c_eoff = const_i32_val(metadata::arg(call.raw(), 3));
+            if view.resource.kind == resource_kind::STRUCTURED_BUFFER
+                && let Some(c_eoff) = c_eoff
+            {
+                let stride = view.resource.stride;
+                let count = if mask == 0 {
+                    0
+                } else {
+                    32 - mask.leading_zeros()
+                };
+                if (8..=4096).contains(&stride)
+                    && !view
+                        .resource
+                        .flags
+                        .contains(ResourceFlags::GLOBALLY_COHERENT)
+                    && mask != 0
+                    && primitive_bits(tcx, elem) == 32
+                    && c_eoff.is_multiple_of(4)
+                    && count
+                        .checked_mul(size)
+                        .and_then(|bytes| c_eoff.checked_add(bytes))
+                        .is_some_and(|end| end <= stride)
+                {
+                    let raw_index_arg = self.arg(call, 2)?;
+                    let peers =
+                        self.scan_same_element_peers(call, view, raw_index_arg, stride, true);
+                    let spec = StructElemLoad {
+                        ty,
+                        elem,
+                        mask,
+                        align,
+                        raw_index_arg,
+                        c_eoff,
+                    };
+                    if let Some(coalesced) = self.try_coalesce_struct_window(
+                        elem_ptr_i8,
+                        &spec,
+                        stride,
+                        invariant,
+                        &peers,
+                    ) {
+                        return Ok(Some(coalesced));
+                    }
+                }
+            }
             return Ok(Some(self.load_from_struct_elem_ptr(
                 elem_ptr_i8,
                 ty,
                 elem,
-                c_eoff,
+                c_eoff.unwrap_or(0),
                 mask,
                 align,
                 invariant,
@@ -753,9 +942,7 @@ impl<'cx> Lowering<'_, 'cx> {
             .is_some_and(|end| end <= stride)
         {
             let raw_index_arg = self.arg(call, 2)?;
-            let is_srv_ro = view.cls == resource_class::SRV && !self.dxil.writes_uav;
-            if is_srv_ro
-                && let Some(cur_bb) = b.insert_block()
+            if let Some(cur_bb) = b.insert_block()
                 && let Some(elem_ptr_i8) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
                     self.caches
                         .struct_elem_ptrs
@@ -771,6 +958,28 @@ impl<'cx> Lowering<'_, 'cx> {
                         .copied()
                 })
             {
+                let invariant = self.struct_elem_is_invariant(view);
+                let spec = StructElemLoad {
+                    ty,
+                    elem,
+                    mask,
+                    align,
+                    raw_index_arg,
+                    c_eoff,
+                };
+                if primitive_bits(tcx, elem) == 32 && c_eoff.is_multiple_of(4) {
+                    let peers =
+                        self.scan_same_element_peers(call, view, raw_index_arg, stride, true);
+                    if let Some(coalesced) = self.try_coalesce_struct_window(
+                        elem_ptr_i8,
+                        &spec,
+                        stride,
+                        invariant,
+                        &peers,
+                    ) {
+                        return Ok(Some(coalesced));
+                    }
+                }
                 return Ok(Some(self.load_from_struct_elem_ptr(
                     elem_ptr_i8,
                     ty,
@@ -778,12 +987,11 @@ impl<'cx> Lowering<'_, 'cx> {
                     c_eoff,
                     mask,
                     align,
-                    true,
+                    invariant,
                 )?));
             }
-            let peers = self.scan_same_element_peers(call, view, raw_index_arg, stride);
-            let has_cross_block_peer = is_srv_ro
-                && peers.is_empty()
+            let peers = self.scan_same_element_peers(call, view, raw_index_arg, stride, false);
+            let has_cross_block_peer = peers.is_empty()
                 && self.has_other_func_struct_peer(call, view, raw_index_arg, stride);
             if !peers.is_empty() || has_cross_block_peer {
                 return self.emit_struct_elem_shared(
@@ -912,18 +1120,26 @@ impl<'cx> Lowering<'_, 'cx> {
         false
     }
 
-    /// Scans forward in `call`'s basic block for matching same-element `StructuredBuffer` loads.
+    /// Scans forward in `first_call`'s block for matching same-element `StructuredBuffer` loads.
+    ///
+    /// When `stop_at_hazard` is true, stops at the first barrier or UAV-write hazard (used for
+    /// same-block vector coalescing); otherwise continues scanning past hazards with
+    /// `value_safe = false` so later peers can still share `elem_ptr_i8`.
     fn scan_same_element_peers(
         &self,
         first_call: Val<'cx>,
         view: &Handle<'_, 'cx>,
         index_val: Val<'cx>,
         stride: u32,
-    ) -> Vec<Val<'cx>> {
+        stop_at_hazard: bool,
+    ) -> Vec<StructPeer<'cx>> {
         let mut peers = Vec::new();
         let cx = self.cx();
         let tcx = self.tcx();
         let kind_struct = md_kind(cx, MD_STRUCT_ELEM);
+        let kind_vec4 = md_kind(cx, MD_STRUCT_VEC4);
+        let kind_vec2 = md_kind(cx, MD_STRUCT_VEC2);
+        let mut hazard_hit = false;
         // SAFETY: `first_call` is a live instruction in a basic block.
         let mut cur = unsafe { sys::get_next_instruction(first_call.raw()) };
         while !cur.is_null() {
@@ -933,8 +1149,18 @@ impl<'cx> Lowering<'_, 'cx> {
             let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
             if is_call {
                 let op = op_code(cur);
+                if is_barrier_op(op) || (view.cls == resource_class::UAV && is_uav_write_op(op)) {
+                    hazard_hit = true;
+                    if stop_at_hazard {
+                        break;
+                    }
+                    cur = next;
+                    continue;
+                }
                 if (op == op::RAW_BUFFER_LOAD || op == op::BUFFER_LOAD)
-                    && !has_md(cur, kind_struct)
+                    && !has_md(cur, kind_vec4)
+                    && !has_md(cur, kind_vec2)
+                    && (stop_at_hazard || !has_md(cur, kind_struct))
                     && let Ok(other_call) = super::lower::lift(cx, cur)
                     && let Ok(other_view) = self.handle(other_call, 1)
                     && other_view.cls == view.cls
@@ -959,9 +1185,20 @@ impl<'cx> Lowering<'_, 'cx> {
                             && let Some(bytes) = count.checked_mul(size)
                             && eoff.checked_add(bytes).is_some_and(|end| end <= stride)
                         {
-                            peers.push(other_call);
+                            peers.push(StructPeer {
+                                call: other_call,
+                                value_safe: !hazard_hit,
+                                elem,
+                                c_eoff: eoff,
+                                mask,
+                            });
                         }
                     }
+                }
+            } else if view.cls == resource_class::UAV && is_addrspace1_write_inst(cur) {
+                hazard_hit = true;
+                if stop_at_hazard {
+                    break;
                 }
             }
             cur = next;
@@ -976,7 +1213,7 @@ impl<'cx> Lowering<'_, 'cx> {
         view: &Handle<'_, 'cx>,
         spec: &StructElemLoad<'cx>,
         stride: u32,
-        peers: &[Val<'cx>],
+        peers: &[StructPeer<'cx>],
     ) -> Result<Option<Val<'cx>>, Error> {
         let Some(buffer) = self.buffer(view)? else {
             return Ok(Some(self.cx().null(spec.ty)));
@@ -1008,10 +1245,7 @@ impl<'cx> Lowering<'_, 'cx> {
 
         let i8_ty = tcx.int(8);
         let elem_ptr_i8 = self.access_pointer(&buffer, elem_base, i8_ty, stride);
-        if view.cls == resource_class::SRV
-            && !self.dxil.writes_uav
-            && let Some(cur_bb) = b.insert_block()
-        {
+        if let Some(cur_bb) = b.insert_block() {
             self.caches.struct_elem_ptrs.borrow_mut().insert(
                 (
                     cur_bb.raw(),
@@ -1025,8 +1259,13 @@ impl<'cx> Lowering<'_, 'cx> {
             );
         }
         let kind_struct = md_kind(cx, MD_STRUCT_ELEM);
-        for &peer in peers {
-            attach_value_md(cx, peer.raw(), kind_struct, elem_ptr_i8);
+        for peer in peers {
+            attach_value_md(cx, peer.call.raw(), kind_struct, elem_ptr_i8);
+        }
+        if let Some(coalesced) =
+            self.try_coalesce_struct_window(elem_ptr_i8, spec, stride, invariant, peers)
+        {
+            return Ok(Some(coalesced));
         }
         Ok(Some(self.load_from_struct_elem_ptr(
             elem_ptr_i8,
@@ -2450,6 +2689,78 @@ struct StructElemLoad<'cx> {
     align: u32,
     raw_index_arg: Val<'cx>,
     c_eoff: u32,
+}
+
+/// Forward peer load found in the same basic block for a `StructuredBuffer` element.
+struct StructPeer<'cx> {
+    call: Val<'cx>,
+    value_safe: bool,
+    elem: crate::llvm::Ty,
+    c_eoff: u32,
+    mask: u32,
+}
+
+const fn is_barrier_op(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::BARRIER
+            | op::BARRIER_BY_MEMORY_TYPE
+            | op::BARRIER_BY_MEMORY_HANDLE
+            | op::BARRIER_BY_NODE_RECORD_HANDLE
+    )
+}
+
+const fn is_uav_write_op(opcode: u32) -> bool {
+    matches!(
+        opcode,
+        op::RAW_BUFFER_STORE
+            | op::BUFFER_STORE
+            | op::TEXTURE_STORE
+            | op::BUFFER_UPDATE_COUNTER
+            | op::ATOMIC_BIN_OP
+            | op::ATOMIC_COMPARE_EXCHANGE
+    )
+}
+
+fn is_addrspace1_ptr(ptr: sys::ValueRef) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: `ptr` is a live value of the module.
+    let ty = unsafe { sys::type_of(ptr) };
+    // SAFETY: `ty` is a live type of the module.
+    let kind = unsafe { sys::get_type_kind(ty) };
+    kind == sys::POINTER_TYPE_KIND
+        // SAFETY: `ty` is a pointer type of the module.
+        && unsafe { sys::get_pointer_address_space(ty) } == DEVICE
+}
+
+fn is_addrspace1_write_inst(inst: sys::ValueRef) -> bool {
+    // SAFETY: `inst` is a live instruction of the module.
+    if !unsafe { sys::is_a_store_inst(inst) }.is_null() {
+        // SAFETY: `StoreInst` operand 1 is the destination pointer.
+        return is_addrspace1_ptr(unsafe { sys::get_operand(inst, 1) });
+    }
+    // SAFETY: `inst` is a live instruction of the module.
+    let is_rmw = !unsafe { sys::is_a_atomic_rmw_inst(inst) }.is_null();
+    // SAFETY: `inst` is a live instruction of the module.
+    let is_cx = !unsafe { sys::is_a_atomic_cmp_xchg_inst(inst) }.is_null();
+    if is_rmw || is_cx {
+        // SAFETY: `AtomicRMWInst` and `AtomicCmpXchgInst` hold the pointer in operand 0.
+        return is_addrspace1_ptr(unsafe { sys::get_operand(inst, 0) });
+    }
+    false
+}
+
+fn covered_dword_bits(rel_byte_off: u32, mask: u32) -> u8 {
+    let lane_base = rel_byte_off / 4;
+    let mut bits = 0_u8;
+    for c in 0..4_u32 {
+        if (mask & (1 << c)) != 0 && lane_base + c < 8 {
+            bits |= 1_u8 << (lane_base + c);
+        }
+    }
+    bits
 }
 
 /// Returns the LLVM metadata kind ID for `name` in `cx`.

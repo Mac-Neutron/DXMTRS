@@ -215,8 +215,9 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         } else {
             ptr::null()
         };
-        let simultaneous = if key.is_null() || (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0
-        {
+        let end_only = (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0;
+        let split_opaque = end_only && !precise;
+        let simultaneous = if key.is_null() || split_opaque {
             false
         } else {
             // SAFETY: `key` is non-null, so `b` is a transition barrier with a non-null `Resource`.
@@ -225,7 +226,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
             let res = unsafe { &*tr.resource.cast::<Resource>() };
             (res.desc_scoped().flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0
         };
-        if key.is_null() || (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0 || simultaneous {
+        if key.is_null() || split_opaque || simultaneous {
             join = true;
             if precise {
                 compute_scope |= match b.r#type {
@@ -269,7 +270,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 BarrierOpacity::UavBarrier
             } else if aliasing_with_after {
                 BarrierOpacity::Aliasing
-            } else if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0 {
+            } else if split_opaque {
                 BarrierOpacity::SplitEnd
             } else if key.is_null() {
                 BarrierOpacity::Unknown
@@ -349,10 +350,9 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 let tr = unsafe { &*b.barrier.transition };
                 // SAFETY: `tr.resource` is null or a valid `Resource`.
                 let key = unsafe { resource_key(tr.resource.cast_const()) };
-                let split_flags =
-                    D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY | D3D12_RESOURCE_BARRIER_FLAG_END_ONLY;
-                let is_split = (b.flags & split_flags) != 0;
-                let simultaneous = if key.is_null() || is_split {
+                let begin_only = (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) != 0;
+                let end_only = (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0;
+                let simultaneous = if key.is_null() || begin_only || (end_only && !precise) {
                     false
                 } else {
                     // SAFETY: `key` is non-null, so `tr.resource` is a non-null `Resource`.
@@ -367,7 +367,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                     }
                 };
                 list.submission.barrier_names.push((call, key));
-                if (b.flags & D3D12_RESOURCE_BARRIER_FLAG_BEGIN_ONLY) == 0 {
+                if !begin_only {
                     if (key.is_null() || is_texture)
                         && (tr.state_after == D3D12_RESOURCE_STATE_COMMON
                             || (tr.state_after
@@ -382,8 +382,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                         tr.state_before,
                         tr.state_after,
                     ));
-                    let end_only = (b.flags & D3D12_RESOURCE_BARRIER_FLAG_END_ONLY) != 0;
-                    let kind = if end_only {
+                    let kind = if end_only && !precise {
                         BarrierEventKind::Opaque {
                             opacity: BarrierOpacity::SplitEnd,
                         }

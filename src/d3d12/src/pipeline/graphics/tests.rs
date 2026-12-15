@@ -13,7 +13,7 @@ use winemetal_sys::Obj;
 use winemetal_wire::{
     WMT_COLOR_WRITE_MASK_ALL, WMT_COLOR_WRITE_MASK_ALPHA, WMT_COLOR_WRITE_MASK_NONE,
     WMT_PIXEL_FORMAT_INVALID, WMT_PIXEL_FORMAT_RGBA8_UNORM, WMTComputePipelineInfo,
-    WMTRenderPipelineInfo, WMTSize,
+    WMTMeshRenderPipelineInfo, WMTRenderPipelineInfo, WMTSize,
 };
 
 use super::{
@@ -139,9 +139,13 @@ fn embedded_root_signature_picks_first_rts0_container() {
 
 static RENDER_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
 static LAST_RENDER_ICB: AtomicUsize = AtomicUsize::new(usize::MAX);
+static MESH_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
+static MESH_PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static MESH_COMPILE_WITH_ARCHIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static COMPUTE_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
 static LAST_COMPUTE_ICB: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_COMPUTE_MAX_THREADS: AtomicUsize = AtomicUsize::new(usize::MAX);
+static ARCHIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 #[unsafe(export_name = "MTLDevice_newRenderPipelineState")]
 extern "C-unwind" fn fake_new_render_pso(
@@ -169,6 +173,28 @@ extern "C-unwind" fn fake_new_render_pso(
             .store(info_val.binary_archive_for_serialization, Ordering::Relaxed);
     }
     0xA100 + u64::from(icb)
+}
+
+#[unsafe(export_name = "MTLDevice_newMeshRenderPipelineState")]
+extern "C-unwind" fn fake_new_mesh_pso(
+    _device: u64,
+    info: *const WMTMeshRenderPipelineInfo,
+    err: *mut u64,
+) -> u64 {
+    MESH_PSO_CALLS.fetch_add(1, Ordering::Relaxed);
+    // SAFETY: `info` is a valid `WMTMeshRenderPipelineInfo` from the caller.
+    let info_val = unsafe { *info };
+    if !err.is_null() {
+        // SAFETY: `err` is writable when non-null.
+        unsafe { *err = 0 };
+    }
+    if info_val.fail_on_binary_archive_miss != 0 || info_val.num_binary_archives_for_lookup != 0 {
+        MESH_PROBE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    if info_val.binary_archive_for_serialization != 0 {
+        MESH_COMPILE_WITH_ARCHIVE_CALLS.fetch_add(1, Ordering::Relaxed);
+    }
+    0xA200
 }
 
 #[unsafe(export_name = "MTLDevice_newComputePipelineState")]
@@ -720,7 +746,6 @@ fn compute_live_vs_outputs_prunes_per_component_with_shifted_start_col() {
 
 #[test]
 fn binary_archive_two_step_hit_and_miss_flush() {
-    static ARCHIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
 
     let dir = std::env::temp_dir().join(format!("dxmt-ba-test-{}", std::process::id()));
@@ -828,6 +853,58 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     assert_eq!(std::fs::read(&shard_path).unwrap(), b"ARCHIVE");
 
     // Clean up test temp folder.
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_mesh_pso_bypasses_binary_archive() {
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-mesh-ba-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_base = dir.join("mesh_pipelines_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
+
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD002, &archive_str)
+        .expect("BinaryArchiveCache opens cleanly");
+    let mut dev = Device::new_dummy();
+    dev.binary_archive = Some(Arc::clone(&ba));
+
+    let seed = crate::shader_cache::digest_seed(&[0x55; 20]);
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
+    let shard_path = dir.join(format!("mesh_pipelines_test_s{shard_idx:02}.bin"));
+
+    // SAFETY: `WMTMeshRenderPipelineInfo` is a POD C struct of plain integers/pointers.
+    let mut info: WMTMeshRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    info.object_function = 0x1000;
+    info.mesh_function = 0x1001;
+    info.fragment_function = 0x1002;
+    info.rasterization_enabled = 1;
+    info.colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    info.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+
+    MESH_PSO_CALLS.store(0, Ordering::Relaxed);
+    MESH_PROBE_CALLS.store(0, Ordering::Relaxed);
+    MESH_COMPILE_WITH_ARCHIVE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+
+    let mut err = 123_u64;
+    let pso = dev.create_mesh_pso(0xD002, &info, seed, &mut err);
+    assert_eq!(pso, 0xA200);
+    assert_eq!(err, 0);
+    assert_eq!(MESH_PSO_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(MESH_PROBE_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(MESH_COMPILE_WITH_ARCHIVE_CALLS.load(Ordering::Relaxed), 0);
+
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    assert!(!shard_path.exists());
+
     let _ = std::fs::remove_dir_all(&dir);
 }
 

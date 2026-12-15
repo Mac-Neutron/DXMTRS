@@ -1475,13 +1475,17 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
 
     let fast_ir = lower_case(false);
     assert!(fast_ir.contains("@air.fast_cos.f32"), "{fast_ir}");
-    assert!(
-        fast_ir.contains("fmul reassoc nsz arcp contract afn float"),
-        "expected safe FMF without nnan/ninf on DOT2_ADD_HALF fmul:\n{fast_ir}"
+    assert_eq!(
+        fast_ir
+            .lines()
+            .filter(|l| l.contains("= call ") && l.contains("@air.fma.f32"))
+            .count(),
+        2,
+        "expected DOT2_ADD_HALF to emit two @air.fma.f32 calls:\n{fast_ir}"
     );
     assert!(
-        fast_ir.contains("fadd reassoc nsz arcp contract afn float"),
-        "expected safe FMF without nnan/ninf on DOT2_ADD_HALF fadd:\n{fast_ir}"
+        fast_ir.contains("call reassoc nsz arcp contract afn float @air.fma.f32"),
+        "expected safe FMF without nnan/ninf on DOT2_ADD_HALF fma:\n{fast_ir}"
     );
     assert!(
         !fast_ir.contains("nnan") && !fast_ir.contains("ninf"),
@@ -1491,6 +1495,9 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
     let precise_ir = lower_case(true);
     assert!(precise_ir.contains("@air.cos.f32"), "{precise_ir}");
     assert!(!precise_ir.contains("@air.fast_cos.f32"), "{precise_ir}");
+    assert!(!precise_ir.contains("@air.fma.f32"), "{precise_ir}");
+    assert!(precise_ir.contains("fmul float"), "{precise_ir}");
+    assert!(precise_ir.contains("fadd float"), "{precise_ir}");
     assert!(!precise_ir.contains("reassoc"), "{precise_ir}");
     assert!(!precise_ir.contains("contract"), "{precise_ir}");
 }
@@ -1682,21 +1689,32 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
         assert!(!ir.contains("@air.dot"), "{ir}");
         assert!(!ir.contains("insertelement"), "{ir}");
         assert!(!ir.contains("nnan") && !ir.contains("ninf"), "{ir}");
+        assert_eq!(
+            ir.lines()
+                .filter(|l| l.contains("= call ") && l.contains("@air.fma.f32"))
+                .count(),
+            6,
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call reassoc nsz arcp contract afn float @air.fma.f32"),
+            "{ir}"
+        );
         assert!(
             ir.contains("fmul reassoc nsz arcp contract afn float"),
             "{ir}"
         );
-        assert!(
-            ir.contains("fadd reassoc nsz arcp contract afn float"),
-            "{ir}"
-        );
+        assert!(!ir.contains("fadd reassoc"), "{ir}");
     }
 
-    let precise_ir = run_dot_case(shader_kind::PIXEL, true, false);
-    assert!(precise_ir.contains("@air.dot.v2f32"), "{precise_ir}");
-    assert!(precise_ir.contains("@air.dot.v3f32"), "{precise_ir}");
-    assert!(precise_ir.contains("@air.dot.v4f32"), "{precise_ir}");
-    assert!(!precise_ir.contains("contract"), "{precise_ir}");
+    for stage in [shader_kind::PIXEL, shader_kind::COMPUTE] {
+        let precise_ir = run_dot_case(stage, true, false);
+        assert!(precise_ir.contains("@air.dot.v2f32"), "{precise_ir}");
+        assert!(precise_ir.contains("@air.dot.v3f32"), "{precise_ir}");
+        assert!(precise_ir.contains("@air.dot.v4f32"), "{precise_ir}");
+        assert!(!precise_ir.contains("@air.fma.f32"), "{precise_ir}");
+        assert!(!precise_ir.contains("contract"), "{precise_ir}");
+    }
 
     let sv_pos_ir = run_dot_case(shader_kind::VERTEX, false, true);
     assert_eq!(sv_pos_ir.matches("@air.fma.f32").count(), 4, "{sv_pos_ir}");
@@ -1828,6 +1846,142 @@ fn wave3_pre_raster_dot2_add_half_emits_fma() {
         2,
         "{ir}"
     );
+}
+
+#[test]
+fn wave3_pixel_and_compute_dot2_add_half_emit_fma_unless_precise() {
+    assert!(crate::module::wave3_opt_enabled());
+    let run_case = |stage: u32, precise: bool| -> String {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"dot2add_stage.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let int_ty = tcx.int(32);
+        let half_ty = tcx.half();
+        let float_ty = tcx.float();
+        let function = ok(m.add_function(
+            b"main",
+            tcx.function(
+                float_ty,
+                &[float_ty, half_ty, half_ty, half_ty, half_ty],
+                false,
+            ),
+        ));
+        let entry_bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(entry_bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+        let dot2_add_half = declare(
+            &m,
+            b"dx.op.dot2AddHalf.f32",
+            float_ty,
+            &[int_ty, float_ty, half_ty, half_ty, half_ty, half_ty],
+        );
+        let call = b.call(
+            dot2_add_half,
+            &[
+                cx.const_int(int_ty, u64::from(op::DOT2_ADD_HALF), false),
+                function.param(tcx, 0).unwrap(),
+                function.param(tcx, 1).unwrap(),
+                function.param(tcx, 2).unwrap(),
+                function.param(tcx, 3).unwrap(),
+                function.param(tcx, 4).unwrap(),
+            ],
+        );
+        if precise {
+            let md_name = b"dx.precise";
+            // SAFETY: `cx` is live; `md_name` holds its exact byte length.
+            let kind = unsafe {
+                sys::get_md_kind_id_in_context(
+                    cx.raw(),
+                    md_name.as_ptr().cast(),
+                    u32::try_from(md_name.len()).unwrap(),
+                )
+            };
+            let node = cx.md_node(&[]);
+            // SAFETY: `node` is a valid metadata value of this context.
+            let md_val = unsafe { sys::metadata_as_value(cx.raw(), node) };
+            // SAFETY: `call` is a live call instruction in this context.
+            unsafe { sys::set_metadata(call.raw(), kind, md_val) };
+        }
+        b.ret(call);
+
+        let entry = EntryInfo {
+            kind: stage,
+            ..EntryInfo::default()
+        };
+        let shader = DxilShader {
+            program_type: stage,
+            info: ShaderInfo::default(),
+            decls: Declarations::default(),
+            io: Io::default(),
+            bitcode: Vec::new(),
+            entry,
+            lane_index_arg: u32::MAX,
+            lane_count_arg: u32::MAX,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+            vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
+        };
+        let res = Resources::default();
+        let bindings = NoBindings;
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: stage,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches: LowerCaches::default(),
+        };
+        // SAFETY: `call` is live in `function` and not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+        String::from_utf8(m.print()).unwrap()
+    };
+
+    for stage in [shader_kind::PIXEL, shader_kind::COMPUTE] {
+        let ir = run_case(stage, false);
+        assert_eq!(
+            ir.lines()
+                .filter(|l| l.contains("= call ") && l.contains("@air.fma.f32"))
+                .count(),
+            2,
+            "{ir}"
+        );
+        assert!(
+            ir.contains("call reassoc nsz arcp contract afn float @air.fma.f32"),
+            "{ir}"
+        );
+        assert!(!ir.contains("fmul"), "{ir}");
+        assert!(!ir.contains("fadd"), "{ir}");
+
+        let precise_ir = run_case(stage, true);
+        assert!(!precise_ir.contains("@air.fma.f32"), "{precise_ir}");
+        assert!(precise_ir.contains("fmul float"), "{precise_ir}");
+        assert!(precise_ir.contains("fadd float"), "{precise_ir}");
+    }
 }
 
 #[test]
