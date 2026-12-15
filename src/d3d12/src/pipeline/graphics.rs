@@ -213,12 +213,7 @@ impl GraphicsIcbRecipe {
         info.vertex_function = vs_obj.handle();
         info.fragment_function = ps_obj.as_ref().map_or(0, Obj::handle);
         let mut err_handle = 0u64;
-        let pso_handle = dev.create_render_pso(
-            metal.handle(),
-            &info,
-            self.shard_seed ^ u64::from(key.disabled_color_mask),
-            &mut err_handle,
-        );
+        let pso_handle = dev.create_render_pso_unarchived(metal.handle(), &info, &mut err_handle);
         drop(ps_obj);
         drop(vs_obj);
         // SAFETY: `err_handle` is 0 or a newly retained `NSError` handle.

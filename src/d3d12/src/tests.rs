@@ -74,6 +74,11 @@ extern "C-unwind" fn fake_nsobject_retain(_object: u64) {}
 #[unsafe(export_name = "NSObject_release")]
 extern "C-unwind" fn fake_nsobject_release(_object: u64) {}
 
+#[unsafe(export_name = "NSObject_description")]
+extern "C-unwind" fn fake_nsobject_description(_object: u64) -> u64 {
+    0
+}
+
 #[unsafe(export_name = "NSAutoreleasePool_alloc_init")]
 extern "C-unwind" fn fake_autorelease_pool_alloc_init() -> u64 {
     1
@@ -84,6 +89,21 @@ extern "C-unwind" fn fake_nsstring_string(_data: *const core::ffi::c_char, _enco
     1
 }
 
+#[unsafe(export_name = "NSString_lengthOfBytesUsingEncoding")]
+extern "C-unwind" fn fake_nsstring_length(_string: u64, _encoding: u64) -> u64 {
+    0
+}
+
+#[unsafe(export_name = "NSString_getCString")]
+extern "C-unwind" fn fake_nsstring_get_cstring(
+    _string: u64,
+    _buffer: *mut c_char,
+    _max: u64,
+    _encoding: u64,
+) -> u32 {
+    0
+}
+
 #[cfg(not(windows))]
 #[unsafe(export_name = "WMTGetWsiHooks")]
 extern "C-unwind" fn fake_wmt_get_wsi_hooks() -> *const core::ffi::c_void {
@@ -92,6 +112,7 @@ extern "C-unwind" fn fake_wmt_get_wsi_hooks() -> *const core::ffi::c_void {
 
 pub static BINARY_ARCHIVE_SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static SIMULATE_ARCHIVE_PROBE_MISS: AtomicBool = AtomicBool::new(false);
+pub static SIMULATE_ARCHIVE_SERIALIZE_ERROR: AtomicBool = AtomicBool::new(false);
 pub static LAST_RENDER_COMPILE_ARCHIVE: AtomicU64 = AtomicU64::new(0);
 pub static RENDER_PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static RENDER_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
@@ -132,6 +153,13 @@ extern "C-unwind" fn fake_binary_archive_serialize(
     err_out: *mut u64,
 ) {
     BINARY_ARCHIVE_SERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+    if SIMULATE_ARCHIVE_SERIALIZE_ERROR.load(Ordering::Relaxed) {
+        if !err_out.is_null() {
+            // SAFETY: `err_out` is a writable stack pointer.
+            unsafe { *err_out = 0xE100 };
+        }
+        return;
+    }
     if !err_out.is_null() {
         // SAFETY: `err_out` is a writable stack pointer.
         unsafe { *err_out = 0 };

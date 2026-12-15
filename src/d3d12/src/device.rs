@@ -94,7 +94,10 @@ impl ComRefCounted for Device {
 
 macro_rules! two_step_pso {
     ($ba_opt:expr, $shard_seed:expr, $info:expr, $err_out:expr, |$arg:ident, $err:ident| $call:expr) => {{
-        if let Some(ba) = $ba_opt {
+        let _compile_gate = crate::shader_cache::archive_compile_read_lock();
+        if let Some(ba) = $ba_opt
+            && !ba.shard($shard_seed).is_poisoned()
+        {
             let shard = ba.shard($shard_seed);
             let arch_h = shard.archive_handle();
             let mut probe_info = *$info;
@@ -118,41 +121,34 @@ macro_rules! two_step_pso {
                 return probe_pso;
             }
 
-            let mut want_flush = false;
-            let pso = {
-                let w_guard = shard.write_lock();
-                let mut reprobe_err = 0_u64;
-                let reprobe_pso = {
-                    let $arg = &raw const probe_info;
-                    let $err = &raw mut reprobe_err;
-                    $call
-                };
-                // SAFETY: adopts +1 reference returned via `reprobe_err`, if any.
-                let _ = unsafe { Obj::adopt(reprobe_err) };
-                if reprobe_pso != 0 {
-                    drop(w_guard);
-                    *$err_out = 0;
-                    return reprobe_pso;
-                }
-                let mut compile_info = *$info;
-                compile_info.binary_archives_for_lookup = MemPtr::NULL;
-                compile_info.num_binary_archives_for_lookup = 0;
-                compile_info.fail_on_binary_archive_miss = 0;
-                compile_info.binary_archive_for_serialization = arch_h;
-                let pso = {
-                    let $arg = &raw const compile_info;
-                    let $err = &raw mut *$err_out;
-                    $call
-                };
-                if pso != 0 {
-                    want_flush = shard.note_added_unlocked();
-                }
-                drop(w_guard);
-                pso
+            let w_guard = shard.write_lock();
+            let mut reprobe_err = 0_u64;
+            let reprobe_pso = {
+                let $arg = &raw const probe_info;
+                let $err = &raw mut reprobe_err;
+                $call
             };
-            if want_flush {
-                shard.flush_if_dirty(false);
+            // SAFETY: adopts +1 reference returned via `reprobe_err`, if any.
+            let _ = unsafe { Obj::adopt(reprobe_err) };
+            if reprobe_pso != 0 {
+                drop(w_guard);
+                *$err_out = 0;
+                return reprobe_pso;
             }
+            let mut compile_info = *$info;
+            compile_info.binary_archives_for_lookup = MemPtr::NULL;
+            compile_info.num_binary_archives_for_lookup = 0;
+            compile_info.fail_on_binary_archive_miss = 0;
+            compile_info.binary_archive_for_serialization = arch_h;
+            let pso = {
+                let $arg = &raw const compile_info;
+                let $err = &raw mut *$err_out;
+                $call
+            };
+            if pso != 0 {
+                shard.note_added_unlocked();
+            }
+            drop(w_guard);
             pso
         } else {
             let $arg = &raw const *$info;
@@ -301,6 +297,22 @@ impl Device {
             None::<&Arc<crate::shader_cache::BinaryArchiveCache>>
         };
         two_step_pso!(ba, shard_seed, info, err_out, |arg, err| {
+            // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
+            unsafe { MTLDevice_newRenderPipelineState(metal_handle, arg, err) }
+        })
+    }
+
+    /// Creates a `MTLRenderPipelineState` without probing or mutating `self.binary_archive`.
+    ///
+    /// Used for runtime-synthesized merged-render-pass superset variants.
+    pub fn create_render_pso_unarchived(
+        &self,
+        metal_handle: u64,
+        info: &WMTRenderPipelineInfo,
+        err_out: &mut u64,
+    ) -> u64 {
+        let ba = None::<&Arc<crate::shader_cache::BinaryArchiveCache>>;
+        two_step_pso!(ba, 0, info, err_out, |arg, err| {
             // SAFETY: `metal_handle` is a live `MTLDevice`; `arg` and `err` are valid pointers.
             unsafe { MTLDevice_newRenderPipelineState(metal_handle, arg, err) }
         })

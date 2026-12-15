@@ -909,6 +909,182 @@ fn create_mesh_pso_bypasses_binary_archive() {
 }
 
 #[test]
+fn binary_archive_serialize_error_poisons_shard_without_requeue() {
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-ba-poison-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_base = dir.join("poison_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
+
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD008, &archive_str)
+        .expect("BinaryArchiveCache opens cleanly");
+    let mut dev = Device::new_dummy();
+    dev.binary_archive = Some(Arc::clone(&ba));
+
+    let seed = crate::shader_cache::digest_seed(&[0x66; 20]);
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
+    let shard_path = dir.join(format!("poison_test_s{shard_idx:02}.bin"));
+
+    // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
+    let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    info.vertex_function = 0x1001;
+    info.fragment_function = 0x1002;
+    info.rasterization_enabled = 1;
+    info.colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    info.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+
+    crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_COMPILE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::LAST_RENDER_COMPILE_ARCHIVE.store(0, Ordering::Relaxed);
+    RENDER_PSO_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
+    crate::tests::SIMULATE_ARCHIVE_SERIALIZE_ERROR.store(true, Ordering::Relaxed);
+
+    let mut err = 0_u64;
+    let pso = dev.create_render_pso(0xD008, &info, seed, &mut err);
+    assert_eq!(pso, 0xA100);
+    assert_eq!(err, 0);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+
+    // First flush hits serialize error, marks the shard poisoned, and drops dirty count.
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert!(ba.shard(seed).is_poisoned());
+    assert!(!shard_path.exists());
+
+    // Second flush makes 0 additional serialize calls because the error did not re-queue dirty entries.
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+
+    // Subsequent PSO creation on the poisoned shard bypasses archive probe/serialization cleanly.
+    let mut err2 = 0_u64;
+    let pso2 = dev.create_render_pso(0xD008, &info, seed, &mut err2);
+    assert_eq!(pso2, 0xA100);
+    assert_eq!(err2, 0);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 4);
+
+    crate::tests::SIMULATE_ARCHIVE_SERIALIZE_ERROR.store(false, Ordering::Relaxed);
+    crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn binary_archive_open_shared_deduplicates_and_release_device_flushes_last() {
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-ba-shared-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_base = dir.join("shared_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
+
+    let ba1 = crate::shader_cache::BinaryArchiveCache::open_shared_at_path(0xD009, &archive_str)
+        .expect("first open_shared_at_path succeeds");
+    let ba2 = crate::shader_cache::BinaryArchiveCache::open_shared_at_path(0xD009, &archive_str)
+        .expect("second open_shared_at_path succeeds");
+    assert!(Arc::ptr_eq(&ba1, &ba2));
+
+    let seed = crate::shader_cache::digest_seed(&[0x77; 20]);
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
+    let shard_path = dir.join(format!("shared_test_s{shard_idx:02}.bin"));
+
+    ba1.shard(seed).note_added_unlocked();
+    crate::tests::SIMULATE_ARCHIVE_SERIALIZE_ERROR.store(false, Ordering::Relaxed);
+    crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+
+    // Releasing the first device while `ba2` is still active does not flush.
+    ba1.release_device();
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+    assert!(!shard_path.exists());
+
+    // Releasing the last active device flushes dirty shards once and removes the registry entry.
+    ba2.release_device();
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert!(shard_path.exists());
+
+    let ba3 = crate::shader_cache::BinaryArchiveCache::open_shared_at_path(0xD009, &archive_str)
+        .expect("re-open after release_device succeeds");
+    assert!(!Arc::ptr_eq(&ba2, &ba3));
+    ba3.release_device();
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn create_render_pso_unarchived_bypasses_binary_archive() {
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-ba-unarchived-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_base = dir.join("unarchived_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
+
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD00A, &archive_str)
+        .expect("BinaryArchiveCache opens cleanly");
+    let mut dev = Device::new_dummy();
+    dev.binary_archive = Some(Arc::clone(&ba));
+
+    // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
+    let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    info.vertex_function = 0x1001;
+    info.fragment_function = 0x1002;
+    info.rasterization_enabled = 1;
+    info.colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    info.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+
+    RENDER_PSO_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::RENDER_COMPILE_CALLS.store(0, Ordering::Relaxed);
+    crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+
+    let mut err = 123_u64;
+    let pso = dev.create_render_pso_unarchived(0xD00A, &info, &mut err);
+    assert_eq!(pso, 0xA100);
+    assert_eq!(err, 0);
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        0
+    );
+
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
 fn build_vertex_pso_row_effect_deps_prunes_varyings_for_dead_targets() {
     let vs_sig = build_v4_sig_blob(&[
         (b"SV_Position", 0, 1, 0, 0b1111), // reg 0 -> bits 0..=3

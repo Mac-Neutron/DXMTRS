@@ -6,11 +6,13 @@ use core::{
     ffi::c_void,
     mem::{size_of, zeroed},
     ptr,
-    sync::atomic::{AtomicU32, AtomicU64, Ordering},
+    sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering},
 };
 use std::{
     ffi::CString,
-    sync::{Arc, LazyLock, Mutex, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard},
+    sync::{
+        Arc, LazyLock, Mutex, Once, PoisonError, RwLock, RwLockReadGuard, RwLockWriteGuard, Weak,
+    },
 };
 
 use airconv_ir::container::Container;
@@ -797,12 +799,35 @@ fn open_or_create_archive(mtl_device_handle: u64, path: &str) -> Option<Obj> {
     unsafe { Obj::adopt(raw_empty) }
 }
 
+static ARCHIVE_SERIALIZE_GATE: RwLock<()> = RwLock::new(());
+
+/// Shared guard held across Metal PSO creation and archive probe/add calls.
+///
+/// Ensures `MTLBinaryArchive_serialize` never races `MTLCompilerService`'s per-process LMDB.
+pub fn archive_compile_read_lock() -> RwLockReadGuard<'static, ()> {
+    ARCHIVE_SERIALIZE_GATE
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+fn archive_serialize_write_lock() -> RwLockWriteGuard<'static, ()> {
+    ARCHIVE_SERIALIZE_GATE
+        .write()
+        .unwrap_or_else(PoisonError::into_inner)
+}
+
+type ArchiveRegistryMap = FxHashMap<(u64, String), Weak<BinaryArchiveCache>>;
+
+static ARCHIVE_REGISTRY: LazyLock<Mutex<ArchiveRegistryMap>> =
+    LazyLock::new(|| Mutex::new(FxHashMap::default()));
+
 /// One `RwLock`-protected shard of [`BinaryArchiveCache`].
 pub struct ArchiveShard {
     archive: Obj,
     path: String,
     rw: RwLock<()>,
     dirty_entries: AtomicU32,
+    serialize_poisoned: AtomicBool,
     flush_meta: Mutex<(u64, std::time::Instant)>,
 }
 
@@ -811,6 +836,12 @@ impl ArchiveShard {
     #[must_use]
     pub const fn archive_handle(&self) -> u64 {
         self.archive.handle()
+    }
+
+    /// Returns `true` if `MTLBinaryArchive_serialize` previously failed on this shard.
+    #[must_use]
+    pub fn is_poisoned(&self) -> bool {
+        self.serialize_poisoned.load(Ordering::Acquire)
     }
 
     /// Acquires the shard's read lock for concurrent Step 1 archive probes.
@@ -823,15 +854,16 @@ impl ArchiveShard {
         self.rw.write().unwrap_or_else(PoisonError::into_inner)
     }
 
-    /// Increments `dirty_entries` and returns `true` when the async flush threshold is reached.
-    #[must_use]
-    pub fn note_added_unlocked(&self) -> bool {
-        let prev = self.dirty_entries.fetch_add(1, Ordering::Relaxed);
-        prev.wrapping_add(1) >= 256
+    /// Increments `dirty_entries` to record a newly added pipeline in this shard.
+    pub fn note_added_unlocked(&self) {
+        self.dirty_entries.fetch_add(1, Ordering::Relaxed);
     }
 
     /// Serializes pending additions atomically to disk under `flush_meta` + exclusive `write_lock`.
     pub fn flush_if_dirty(&self, blocking: bool) {
+        if self.is_poisoned() || self.dirty_entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
         let mut meta = if blocking {
             self.flush_meta
                 .lock()
@@ -841,13 +873,18 @@ impl ArchiveShard {
         } else {
             return;
         };
+        if self.is_poisoned() || self.dirty_entries.load(Ordering::Acquire) == 0 {
+            return;
+        }
         if !blocking && meta.1.elapsed() < std::time::Duration::from_secs(90) {
             return;
         }
+        let gate = archive_serialize_write_lock();
         let w = self.write_lock();
         let dirty = self.dirty_entries.swap(0, Ordering::AcqRel);
         if dirty == 0 {
             drop(w);
+            drop(gate);
             return;
         }
         let seq = meta.0;
@@ -873,17 +910,19 @@ impl ArchiveShard {
                     library::description(&err)
                 );
                 let _ = std::fs::remove_file(&tmp_fs);
-                self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
+                self.serialize_poisoned.store(true, Ordering::Release);
             } else if let Err(err) = std::fs::rename(&tmp_fs, &dst_fs) {
                 crate::warn!("Failed to commit serialized MTLBinaryArchive: {err}");
                 let _ = std::fs::remove_file(&tmp_fs);
                 self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
             }
             drop(w);
+            drop(gate);
             meta.1 = std::time::Instant::now();
         } else {
             self.dirty_entries.fetch_add(dirty, Ordering::Relaxed);
             drop(w);
+            drop(gate);
         }
         drop(meta);
     }
@@ -891,6 +930,9 @@ impl ArchiveShard {
 
 /// Sharded persistent `MTLBinaryArchive` cache storing compiled AGX machine-code PSOs across runs.
 pub struct BinaryArchiveCache {
+    mtl_device_handle: u64,
+    base_path: String,
+    active_devices: AtomicUsize,
     shards: Box<[ArchiveShard; ARCHIVE_SHARDS]>,
 }
 
@@ -906,7 +948,29 @@ impl BinaryArchiveCache {
             cache_version(),
             (major, minor, patch),
         )?;
-        Self::open_at_path(mtl_device_handle, &base_path)
+        Self::open_shared_at_path(mtl_device_handle, &base_path)
+    }
+
+    /// Opens or reuses a process-wide shared [`BinaryArchiveCache`].
+    ///
+    /// Deduplicates caches across `ID3D12Device`s sharing `(mtl_device_handle, base_path)`.
+    #[must_use]
+    pub fn open_shared_at_path(mtl_device_handle: u64, base_path: &str) -> Option<Arc<Self>> {
+        let mut registry = ARCHIVE_REGISTRY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let key = (mtl_device_handle, base_path.to_owned());
+        if let Some(existing) = registry.get(&key).and_then(Weak::upgrade)
+            && existing.active_devices.load(Ordering::Acquire) > 0
+        {
+            existing.active_devices.fetch_add(1, Ordering::AcqRel);
+            return Some(existing);
+        }
+        let ba = Self::open_at_path(mtl_device_handle, base_path)?;
+        ba.active_devices.store(1, Ordering::Release);
+        registry.insert(key, Arc::downgrade(&ba));
+        drop(registry);
+        Some(ba)
     }
 
     /// Opens or creates all 16 shards rooted at `base_path` (explicit path entry for tests).
@@ -922,12 +986,36 @@ impl BinaryArchiveCache {
                 path,
                 rw: RwLock::new(()),
                 dirty_entries: AtomicU32::new(0),
+                serialize_poisoned: AtomicBool::new(false),
                 flush_meta: Mutex::new((0, now)),
             });
         }
         let shards: Box<[ArchiveShard; ARCHIVE_SHARDS]> =
             shards.into_boxed_slice().try_into().ok()?;
-        Some(Arc::new(Self { shards }))
+        Some(Arc::new(Self {
+            mtl_device_handle,
+            base_path: base_path.to_owned(),
+            active_devices: AtomicUsize::new(0),
+            shards,
+        }))
+    }
+
+    /// Decrements the active-device refcount and flushes when the last device drops.
+    pub fn release_device(&self) {
+        let mut registry = ARCHIVE_REGISTRY
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        let prev = self.active_devices.load(Ordering::Acquire);
+        if prev <= 1 {
+            if prev == 1 {
+                self.active_devices.store(0, Ordering::Release);
+                registry.remove(&(self.mtl_device_handle, self.base_path.clone()));
+            }
+            drop(registry);
+            self.flush_all(true);
+        } else {
+            self.active_devices.fetch_sub(1, Ordering::AcqRel);
+        }
     }
 
     /// Returns the deterministic shard for `seed`.

@@ -488,8 +488,18 @@ fn with_error<T: Message>(
     (object, unsafe { Retained::retain(error) })
 }
 
-/// Serializes mutations (`addFunction...` / `serializeToURL:`) to an `MTLBinaryArchive`.
-static ARCHIVE_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Serializes mutations (`addFunction...` / `serializeToURL:`) per `MTLBinaryArchive` handle.
+const ARCHIVE_LOCK_STRIPES: usize = 64;
+static ARCHIVE_WRITE_LOCKS: [std::sync::Mutex<()>; ARCHIVE_LOCK_STRIPES] =
+    [const { std::sync::Mutex::new(()) }; ARCHIVE_LOCK_STRIPES];
+
+fn archive_write_lock(handle: u64) -> std::sync::MutexGuard<'static, ()> {
+    let mixed = (handle ^ (handle >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let idx = usize::try_from(mixed % (ARCHIVE_LOCK_STRIPES as u64)).unwrap_or(0);
+    ARCHIVE_WRITE_LOCKS[idx]
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
 
 /// Adds the functions of a pipeline to the serialisation archive, whatever the result.
 fn add_functions(
@@ -497,9 +507,7 @@ fn add_functions(
     add: impl FnOnce(&ProtocolObject<dyn MTLBinaryArchive>, &mut *mut NSError) -> bool,
 ) {
     if let Some(archive) = archive(handle) {
-        let _guard = ARCHIVE_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = archive_write_lock(handle);
         let mut error: *mut NSError = ptr::null_mut();
         add(archive, &mut error);
     }
@@ -1056,9 +1064,7 @@ pub unsafe extern "C-unwind" fn mtl_binary_archive_serialize(args: *mut c_void) 
     let url = file_url(string_from_c_str(path).as_deref());
     let mut error: *mut NSError = ptr::null_mut();
     if let Some(archive) = archive(p.archive) {
-        let _guard = ARCHIVE_WRITE_LOCK
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let _guard = archive_write_lock(p.archive);
         archive.serialize_to_url(url.as_deref(), &mut error);
     }
     // SAFETY: `error` is null or the autoreleased error the send set.
