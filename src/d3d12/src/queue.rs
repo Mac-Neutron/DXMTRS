@@ -103,8 +103,8 @@ use crate::{
     },
     device::Device,
     encoder::{
-        BlitEncoderData, ClearEncoderData, ComputeEncoderData, EncoderData, EncoderType,
-        FrameGenUiEncoderData, RenderEncoderData, ResolveEncoderData,
+        BLIT_READS_CAP, BlitEncoderData, ClearEncoderData, ComputeEncoderData, EncoderData,
+        EncoderType, FrameGenUiEncoderData, RenderEncoderData, ResolveEncoderData,
         TemporalDenoisedUpscaleEncoderData, TemporalUpscaleEncoderData, TextureViewRef,
         TimestampResolve,
     },
@@ -1826,7 +1826,7 @@ impl Queue {
                 next: MemPtr::NULL,
             },
             cmd_tail: ptr::null_mut(),
-            reads: [ptr::null(); 8],
+            reads: [ptr::null(); BLIT_READS_CAP],
             read_count: 0,
             reads_unknown: false,
             has_query_resolve: false,
@@ -2153,8 +2153,11 @@ impl Queue {
                                 if w_cnt < t_mut.base.writes.len() {
                                     t_mut.base.writes[w_cnt] = dsv_key;
                                     t_mut.base.write_count += 1;
+                                    t_mut.base.write_scope |= WMT_BARRIER_SCOPE_TEXTURES;
                                 } else {
                                     t_mut.base.writes_unknown = true;
+                                    t_mut.base.write_scope =
+                                        WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
                                 }
                             }
                         }
@@ -3609,7 +3612,7 @@ impl Queue {
                             let mut merge_barriers: Vec<WmtcmdComputeMemoryBarrier> =
                                 Vec::with_capacity(commit.merge.merged.len());
                             let mut tail = data.cmd_tail;
-                            for (&m, &needs_barrier) in commit
+                            for (&m, &step_scope) in commit
                                 .merge
                                 .merged
                                 .iter()
@@ -3621,13 +3624,12 @@ impl Queue {
                                     // SAFETY: `m_comp` is a valid `ComputeEncoderData`.
                                     let next_head =
                                         unsafe { &raw mut (*m_comp).cmd_head }.cast::<u8>();
-                                    if concurrent && needs_barrier {
+                                    if concurrent && step_scope != 0 {
                                         merge_barriers.push(WmtcmdComputeMemoryBarrier {
                                             r#type: WMT_COMPUTE_COMMAND_MEMORY_BARRIER,
                                             reserved: [0; 3],
                                             next: MemPtr::from_ptr(next_head),
-                                            scope: WMT_BARRIER_SCOPE_BUFFERS
-                                                | WMT_BARRIER_SCOPE_TEXTURES,
+                                            scope: step_scope,
                                         });
                                         let bar_idx = merge_barriers.len() - 1;
                                         let bar_ptr = ptr::from_mut(&mut merge_barriers[bar_idx])

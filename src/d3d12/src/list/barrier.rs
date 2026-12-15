@@ -324,6 +324,10 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         list.barrier_scratch.push(key);
     }
 
+    let effective_scope = match open_compute {
+        Some(enc) if !enc.writes_unknown => compute_scope & enc.write_scope,
+        _ => compute_scope,
+    };
     let call = if list.allocator.is_null() {
         list.submission.barrier_count += 1;
         list.submission.barrier_count
@@ -334,8 +338,8 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
         if alloc.encoder_current.is_null() {
             list.inside_render_pass = false;
         }
-        if compute_scope != 0 && settings().enabled(Flags::CONCURRENT_COMPUTE) {
-            alloc.compute_memory_barrier(compute_scope);
+        if effective_scope != 0 && settings().enabled(Flags::CONCURRENT_COMPUTE) {
+            alloc.compute_memory_barrier(effective_scope);
         }
         alloc.barrier_calls()
     };
@@ -382,36 +386,53 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                         tr.state_before,
                         tr.state_after,
                     ));
-                    let kind = if end_only && !precise {
-                        BarrierEventKind::Opaque {
-                            opacity: BarrierOpacity::SplitEnd,
-                        }
+                    let (kind, ev_compute_scope) = if end_only && !precise {
+                        (
+                            BarrierEventKind::Opaque {
+                                opacity: BarrierOpacity::SplitEnd,
+                            },
+                            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+                        )
                     } else if key.is_null() {
-                        BarrierEventKind::Opaque {
-                            opacity: BarrierOpacity::Unknown,
-                        }
-                    } else if simultaneous {
-                        BarrierEventKind::SimultaneousTransition {
-                            key,
-                            before: tr.state_before,
-                            after: tr.state_after,
-                            all_subresources: tr.subresource
-                                == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            is_texture,
-                        }
+                        (
+                            BarrierEventKind::Opaque {
+                                opacity: BarrierOpacity::Unknown,
+                            },
+                            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+                        )
                     } else {
-                        BarrierEventKind::Transition {
-                            key,
-                            before: tr.state_before,
-                            after: tr.state_after,
-                            all_subresources: tr.subresource
-                                == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
-                            is_texture,
-                        }
+                        let ev_scope =
+                            if state_needs_compute_barrier(tr.state_before, tr.state_after) {
+                                // SAFETY: `tr.resource` is null or a valid `Resource`.
+                                unsafe { resource_compute_scope(tr.resource.cast_const()) }
+                            } else {
+                                0
+                            };
+                        let kind = if simultaneous {
+                            BarrierEventKind::SimultaneousTransition {
+                                key,
+                                before: tr.state_before,
+                                after: tr.state_after,
+                                all_subresources: tr.subresource
+                                    == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                is_texture,
+                            }
+                        } else {
+                            BarrierEventKind::Transition {
+                                key,
+                                before: tr.state_before,
+                                after: tr.state_after,
+                                all_subresources: tr.subresource
+                                    == D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                                is_texture,
+                            }
+                        };
+                        (kind, ev_scope)
                     };
                     list.submission.barrier_events.push(BarrierEvent {
                         barrier_id: call,
                         kind,
+                        compute_scope: ev_compute_scope,
                     });
                 }
                 if key.is_null() {
@@ -441,9 +462,12 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                 if !key.is_null() {
                     list.submission.barrier_names.push((call, key));
                 }
+                // SAFETY: `uav.resource` is null or a valid `Resource`.
+                let uav_scope = unsafe { resource_compute_scope(uav.resource.cast_const()) };
                 list.submission.barrier_events.push(BarrierEvent {
                     barrier_id: call,
                     kind: BarrierEventKind::Uav { key, simultaneous },
+                    compute_scope: uav_scope,
                 });
                 if key.is_null() {
                     list.discarded_resources.clear();
@@ -487,6 +511,7 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                         kind: BarrierEventKind::Opaque {
                             opacity: BarrierOpacity::Unknown,
                         },
+                        compute_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
                     });
                 } else {
                     list.submission.barrier_aliasing.push(AliasingBarrier {
@@ -496,32 +521,48 @@ pub unsafe fn resource_barrier(this: *mut c_void, num_barriers: u32, barriers: *
                         before_range,
                         after_range,
                     });
-                    let kind = if after_key.is_null() {
-                        BarrierEventKind::Opaque {
-                            opacity: BarrierOpacity::Unknown,
-                        }
+                    let (kind, al_scope) = if after_key.is_null() {
+                        (
+                            BarrierEventKind::Opaque {
+                                opacity: BarrierOpacity::Unknown,
+                            },
+                            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+                        )
                     } else {
                         // SAFETY: `after_key` is non-null, so `al.resource_after` is a non-null
                         // `Resource`.
                         let after_flags =
                             unsafe { (*al.resource_after.cast::<Resource>()).desc_scoped().flags };
                         if (after_flags & D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS) != 0 {
-                            BarrierEventKind::Opaque {
-                                opacity: BarrierOpacity::Simultaneous,
-                            }
+                            (
+                                BarrierEventKind::Opaque {
+                                    opacity: BarrierOpacity::Simultaneous,
+                                },
+                                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+                            )
                         } else {
-                            BarrierEventKind::Aliasing {
-                                before_key,
-                                after_key,
-                                after_uav: (after_flags
-                                    & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
-                                    != 0,
-                            }
+                            // SAFETY: `al.resource_before` is null or a valid `Resource`.
+                            let scope_before =
+                                unsafe { resource_compute_scope(al.resource_before.cast_const()) };
+                            // SAFETY: `al.resource_after` is a non-null `Resource`.
+                            let scope_after =
+                                unsafe { resource_compute_scope(al.resource_after.cast_const()) };
+                            (
+                                BarrierEventKind::Aliasing {
+                                    before_key,
+                                    after_key,
+                                    after_uav: (after_flags
+                                        & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+                                        != 0,
+                                },
+                                scope_before | scope_after,
+                            )
                         }
                     };
                     list.submission.barrier_events.push(BarrierEvent {
                         barrier_id: call,
                         kind,
+                        compute_scope: al_scope,
                     });
                 }
             }

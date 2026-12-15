@@ -1020,3 +1020,64 @@ fn compute_indirect_needs_split_splits_on_any_opaque_barrier_after_barriers_last
         ptr::null()
     ));
 }
+
+#[test]
+fn compute_indirect_needs_split_skips_unrelated_uav_state_and_named_uav_barrier() {
+    let arg_key = ptr::without_provenance::<c_void>(0x1000);
+    let count_key = ptr::without_provenance::<c_void>(0x2000);
+    let unrelated_key = ptr::without_provenance::<c_void>(0x3000);
+
+    // Unrelated `UavState` or named `UavBarrier` on another resource must not split.
+    let uav_state = [(2, BarrierOpacity::UavState)];
+    let uav_named = [(2, BarrierOpacity::UavBarrier)];
+    let unrelated_names = [(2, unrelated_key)];
+    assert!(!compute_indirect_needs_split(
+        1,
+        2,
+        &[0, 0, 0],
+        &uav_state,
+        &unrelated_names,
+        arg_key,
+        count_key,
+    ));
+    assert!(!compute_indirect_needs_split(
+        1,
+        2,
+        &[0, 0, 1],
+        &uav_named,
+        &unrelated_names,
+        arg_key,
+        count_key,
+    ));
+
+    // Global `UavBarrier` (no `barrier_names` entry) still splits.
+    assert!(compute_indirect_needs_split(
+        1,
+        2,
+        &[0, 0, 1],
+        &uav_named,
+        &[],
+        arg_key,
+        count_key,
+    ));
+
+    // Named `UavBarrier` targeting `arg_key` or `count_key` still splits via `barrier_names`.
+    assert!(compute_indirect_needs_split(
+        1,
+        2,
+        &[0, 0, 1],
+        &uav_named,
+        &[(2, arg_key)],
+        arg_key,
+        count_key,
+    ));
+    assert!(compute_indirect_needs_split(
+        1,
+        2,
+        &[0, 0, 1],
+        &uav_named,
+        &[(2, count_key)],
+        arg_key,
+        count_key,
+    ));
+}

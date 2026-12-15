@@ -13,8 +13,9 @@ use dxmt_util::{
 use rustc_hash::FxHashMap;
 use winemetal_sys::Obj;
 use winemetal_wire::{
-    WMT_HEAP_TYPE_PLACEMENT, WMT_RESOURCE_STORAGE_MODE_PRIVATE, WMT_RESOURCE_STORAGE_MODE_SHARED,
-    WMT_SPARSE_PAGE_SIZE16, WMTHeapInfo,
+    WMT_HEAP_TYPE_PLACEMENT, WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
+    WMT_RESOURCE_STORAGE_MODE_PRIVATE, WMT_RESOURCE_STORAGE_MODE_SHARED, WMT_SPARSE_PAGE_SIZE16,
+    WMTHeapInfo,
 };
 
 use crate::{
@@ -424,11 +425,11 @@ pub unsafe fn create_heap(
 
     let mut info = WMTHeapInfo {
         size: size_aligned,
-        options: if is_private {
+        options: (if is_private {
             WMT_RESOURCE_STORAGE_MODE_PRIVATE
         } else {
             WMT_RESOURCE_STORAGE_MODE_SHARED
-        },
+        }) | WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED,
         r#type: WMT_HEAP_TYPE_PLACEMENT,
         sparse_page_size: WMT_SPARSE_PAGE_SIZE16,
     };

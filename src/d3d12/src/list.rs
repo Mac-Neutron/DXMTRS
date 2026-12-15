@@ -233,7 +233,7 @@ impl List {
     #[must_use]
     pub fn empty_render_pass() -> RenderEncoderData {
         let mut base = EncoderData::new(EncoderType::Render, 0);
-        base.writes_unknown = false;
+        base.clear_known_writes();
         RenderEncoderData {
             base,
             colors: core::array::from_fn(|_| RenderEncoderColorAttachmentData::default()),

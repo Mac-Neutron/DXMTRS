@@ -4,8 +4,9 @@ use core::{ffi::c_void, ptr};
 
 use dxmt_core::settings::{Flags, settings};
 use winemetal_sys::wire::{
-    WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
-    WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_LOAD_ACTION_CLEAR,
+    WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE,
+    WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
     WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_USAGE_SHADER_WRITE,
     WMTRenderPassInfo, WMTRenderPassSampleBufferInfo,
 };
@@ -124,7 +125,7 @@ pub struct MergePlan {
     pub order_precise: OrderPrecise,
     pub merged: Vec<*mut EncoderData>,
     pub merged_lists: Vec<usize>,
-    pub merge_step_barriers: Vec<bool>,
+    pub merge_step_barriers: Vec<u8>,
     pub folds: Vec<*mut EncoderData>,
     pub fold_lists: Vec<usize>,
     pub deferred: Vec<*mut EncoderData>,
@@ -930,8 +931,9 @@ impl MergePlan {
     ///
     /// `timestamp_only` blits) across submissions into a single `MTLComputeCommandEncoder`.
     ///
-    /// Populates `self.merge_step_barriers` aligned with `self.merged` indicating whether a
-    /// `WmtcmdComputeMemoryBarrier` must be spliced before each merged `ComputeEncoderData`
+    /// Populates `self.merge_step_barriers` aligned with `self.merged` holding the
+    ///
+    /// `WMT_BARRIER_SCOPE_*` mask (`0` = none) to splice before each merged `ComputeEncoderData`
     /// when `CONCURRENT_COMPUTE` is active.
     ///
     /// # Safety
@@ -944,6 +946,7 @@ impl MergePlan {
         lists: &[S],
         sampling: bool,
     ) {
+        const ALL_SCOPES: u8 = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
         self.merged.clear();
         self.merged_lists.clear();
         self.merge_step_barriers.clear();
@@ -970,6 +973,11 @@ impl MergePlan {
             return;
         }
         let mut accum_writes_unknown = base_ref.base.writes_unknown;
+        let mut accum_write_scope = if accum_writes_unknown {
+            ALL_SCOPES
+        } else {
+            base_ref.base.write_scope
+        };
         let mut accum_writes: Vec<*const c_void> = if accum_writes_unknown {
             Vec::new()
         } else {
@@ -1066,9 +1074,37 @@ impl MergePlan {
             let writes_hazard = accum_writes_unknown
                 || next_ref.base.writes_unknown
                 || next_writes.iter().any(|w| accum_writes.contains(w));
-            let needs_barrier =
-                l != prev_compute_list || !step_crossings.is_empty() || writes_hazard;
+            let mut crossing_scope = 0_u8;
+            for c in step_crossings {
+                let sub = lists[c.list_idx].as_submission();
+                if sub.barrier_events.is_empty() && c.until > c.after {
+                    crossing_scope = ALL_SCOPES;
+                    break;
+                }
+                for ev in &sub.barrier_events {
+                    if ev.barrier_id > c.after && ev.barrier_id <= c.until {
+                        crossing_scope |= ev.compute_scope;
+                    }
+                }
+            }
+            let written_scope = if accum_writes_unknown {
+                ALL_SCOPES
+            } else {
+                accum_write_scope
+            };
+            let mut raw_scope = crossing_scope;
+            if writes_hazard
+                || (l != prev_compute_list && (accum_writes_unknown || !accum_writes.is_empty()))
+            {
+                raw_scope |= written_scope;
+            }
+            let step_scope = raw_scope & written_scope;
             accum_writes_unknown |= next_ref.base.writes_unknown;
+            accum_write_scope |= if next_ref.base.writes_unknown {
+                ALL_SCOPES
+            } else {
+                next_ref.base.write_scope
+            };
             if !accum_writes_unknown {
                 for &w in next_writes {
                     if !accum_writes.contains(&w) {
@@ -1080,10 +1116,10 @@ impl MergePlan {
             self.merged.extend_from_slice(&self.folds);
             self.merged_lists.extend_from_slice(&self.fold_lists);
             self.merge_step_barriers
-                .resize(self.merge_step_barriers.len() + fold_count, false);
+                .resize(self.merge_step_barriers.len() + fold_count, 0);
             self.merged.push(cursor);
             self.merged_lists.push(l);
-            self.merge_step_barriers.push(needs_barrier);
+            self.merge_step_barriers.push(step_scope);
             self.folds.clear();
             self.fold_lists.clear();
             prev_enc = cursor;

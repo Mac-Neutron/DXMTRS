@@ -560,6 +560,8 @@ fn resolve_query_data_occlusion_pushes_always_opaque_barrier_event() {
             kind: BarrierEventKind::Opaque {
                 opacity: BarrierOpacity::ALWAYS,
             },
+            compute_scope: winemetal_wire::WMT_BARRIER_SCOPE_BUFFERS
+                | winemetal_wire::WMT_BARRIER_SCOPE_TEXTURES,
         }),
         "ResolveQueryData(OCCLUSION) must push BarrierEventKind::Opaque(ALWAYS); events={:?}",
         list.submission.barrier_events

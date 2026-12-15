@@ -42,9 +42,9 @@ use super::{
 use crate::{
     device::Device,
     encoder::{
-        BarrierOpacity, BlitEncoderData, ClearEncoderData, EncoderData, EncoderSample, EncoderType,
-        RenderEncoderColorAttachmentData, RenderEncoderData, RenderEncoderDepthAttachmentData,
-        RenderEncoderStencilAttachmentData, Submission,
+        BLIT_READS_CAP, BarrierOpacity, BlitEncoderData, ClearEncoderData, EncoderData,
+        EncoderSample, EncoderType, RenderEncoderColorAttachmentData, RenderEncoderData,
+        RenderEncoderDepthAttachmentData, RenderEncoderStencilAttachmentData, Submission,
     },
     list::List,
     tests::count_allocs,
@@ -888,7 +888,7 @@ fn make_blit_encoder(position: u32) -> BlitEncoderData {
             next: MemPtr::NULL,
         },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -3633,6 +3633,7 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
                 all_subresources: true,
                 is_texture: false,
             },
+            compute_scope: 0,
         });
         if read_state == D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE {
             assert!(
@@ -3678,6 +3679,7 @@ fn order_precise_persistent_active_raw_war_states_reads_unknown_and_slot_wraparo
                 all_subresources: true,
                 is_texture: false,
             },
+            compute_scope: 0,
         });
         assert!(
             !order.active_raw.contains_key(&res_a) && !order.active_raw_frag.contains_key(&res_a),
@@ -3766,6 +3768,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
             key: key_r,
             simultaneous: false,
         },
+        compute_scope: 0,
     });
 
     // Non-bindless Blit reading `key_r` (`has_shader_reads == false`) must wait on `f_c0`.
@@ -3796,6 +3799,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     let mut r1 = make_render_encoder(4, false);
     r1.base.writes[0] = key_x;
@@ -3819,6 +3823,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
             key: ptr::null(),
             simultaneous: true,
         },
+        compute_scope: 0,
     });
     let mut b1 = make_blit_encoder(6);
     b1.reads[0] = key_y;
@@ -3844,6 +3849,7 @@ fn order_precise_c2_bindless_uav_raw_waw_and_global_uav_non_bindless_waits() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     let mut b2 = make_blit_encoder(8);
     b2.reads[0] = key_y;
@@ -3887,6 +3893,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw.contains_key(&key_a));
 
@@ -3899,6 +3906,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: false,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order.active_raw.contains_key(&key_a),
@@ -3913,6 +3921,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         !order.active_raw.contains_key(&key_a),
@@ -3929,6 +3938,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order
@@ -3954,6 +3964,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         !order.pending_full_join,
@@ -3986,6 +3997,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order.pending_full_join,
@@ -4005,6 +4017,7 @@ fn order_precise_c3_common_transitions_and_partial_subresource_active_raw() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order.pending_full_join,
@@ -4062,6 +4075,7 @@ fn order_precise_c4_multi_reader_blit_and_render_war_and_writer_clears_readers()
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     let mut writer = make_render_encoder(5, false);
@@ -4100,6 +4114,7 @@ fn c6_empty_list_execute_still_advances_barrier_events_under_order_precise() {
         kind: BarrierEventKind::Opaque {
             opacity: BarrierOpacity::SplitEnd,
         },
+        compute_scope: 0,
     });
 
     COMMIT_COUNT.with(|c| c.set(0));
@@ -4186,6 +4201,7 @@ fn c7_merged_render_pass_reapplies_intermediate_war_barriers_after_commit() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
@@ -4929,6 +4945,7 @@ fn order_precise_post_join_non_join_encoders_wait_on_last_join_fence_in_parallel
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw.contains_key(&r0_key) || order.active_raw_frag.contains_key(&r0_key));
 
@@ -5173,6 +5190,7 @@ fn order_precise_bug5_mid_encoder_barriers_raw_and_post_commit_uav_to_srv() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     list.submission.barrier_events.push(BarrierEvent {
         barrier_id: 2,
@@ -5183,6 +5201,7 @@ fn order_precise_bug5_mid_encoder_barriers_raw_and_post_commit_uav_to_srv() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
@@ -5306,6 +5325,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
         list.submission.barrier_events.push(BarrierEvent {
             barrier_id: 2,
@@ -5317,6 +5337,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
 
         RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
@@ -5410,6 +5431,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
         list.submission.barrier_events.push(BarrierEvent {
             barrier_id: 2,
@@ -5420,6 +5442,7 @@ fn order_precise_bug6_mid_encoder_and_merged_srv_to_rt_non_pruning_pre_pass() {
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
 
         RENDER_FENCE_OPS.with(|v| v.borrow_mut().clear());
@@ -5500,6 +5523,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order
@@ -5538,6 +5562,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     order2.advance_barriers(&BarrierEvent {
         barrier_id: 2,
@@ -5548,6 +5573,7 @@ fn order_precise_bug7_common_to_read_with_compute_and_blit_to_srv_to_uav() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     // Bindless Compute (key_t not in c1.writes) must still wait on Blit blit_fence via active_uav_war!
@@ -7374,7 +7400,7 @@ fn open_cb_signal_target_seq_and_zero_csb_query_heap() {
             next: MemPtr::from_ptr((&raw mut copy_cmd).cast::<u8>()),
         },
         cmd_tail: (&raw mut copy_cmd).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -7679,7 +7705,7 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
             next: MemPtr::from_ptr((&raw mut copy_cmd).cast::<u8>()),
         },
         cmd_tail: (&raw mut copy_cmd).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -7744,7 +7770,7 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
             next: MemPtr::from_ptr((&raw mut copy_cmd2).cast::<u8>()),
         },
         cmd_tail: (&raw mut copy_cmd2).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -7975,7 +8001,7 @@ fn deferred_present_copy_defers_when_signal_timeline_disabled() {
             next: MemPtr::from_ptr((&raw mut copy_cmd).cast::<u8>()),
         },
         cmd_tail: (&raw mut copy_cmd).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -8091,6 +8117,7 @@ fn stage_precise_pixel_srv_waits_at_fragment_while_join_stays_at_vertex() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw_frag.contains_key(&key_a));
     assert!(!order.active_raw.contains_key(&key_a));
@@ -8150,6 +8177,7 @@ fn stage_precise_non_pixel_srv_and_common_wait_at_vertex() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     let e1 = make_render_encoder(2, false);
     let f1 = order.order_precise(&e1.base, &[], false, false, false);
@@ -8177,6 +8205,7 @@ fn stage_precise_non_pixel_srv_and_common_wait_at_vertex() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     let e3 = make_render_encoder(4, false);
     let f3 = order.order_precise(&e3.base, &[], false, false, false);
@@ -8221,6 +8250,7 @@ fn stage_precise_read_to_read_promotion_moves_frag_raw_to_vertex() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw_frag.contains_key(&key_a));
     assert!(!order.active_raw.contains_key(&key_a));
@@ -8234,6 +8264,7 @@ fn stage_precise_read_to_read_promotion_moves_frag_raw_to_vertex() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     assert!(!order.active_raw_frag.contains_key(&key_a));
     assert!(order.active_raw.contains_key(&key_a));
@@ -8280,6 +8311,7 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         !order.pending_full_join,
@@ -8317,6 +8349,7 @@ fn stage_precise_common_to_render_target_avoids_full_join_and_waits_at_fragment(
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order.pending_full_join,
@@ -8354,6 +8387,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     // `e_b` waits on `f_a` (via `active_raw[key_a]`), so `f_b` transitively dominates `f_a`.
@@ -8371,6 +8405,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     let e_c = make_render_encoder(3, false);
@@ -8413,6 +8448,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     // `e_y` waits on `f_x` (via `active_raw_frag[key_x]`), so `f_y` transitively dominates `f_x`.
@@ -8430,6 +8466,7 @@ fn stage_precise_asymmetric_transitive_dominance() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     let e_z = make_render_encoder(3, false);
@@ -8507,6 +8544,7 @@ fn stage_precise_fallbacks_to_before_stage() {
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
 
         let mut e1 = make_render_encoder(2, false);
@@ -8566,6 +8604,7 @@ fn stage_precise_fallbacks_to_before_stage() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
@@ -8625,6 +8664,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_render,
             after_uav: false,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
 
@@ -8666,6 +8706,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_wild,
             after_uav: false,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
     let mut e_w1 = make_render_encoder(4, false);
@@ -8697,6 +8738,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_read,
             after_uav: false,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
     let mut b_read = make_blit_encoder(6);
@@ -8723,6 +8765,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_blit,
             after_uav: false,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
     let mut b_write = make_blit_encoder(8);
@@ -8750,6 +8793,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_uav,
             after_uav: true,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
     let mut c4 = EncoderData::new(EncoderType::Compute, 10);
@@ -8776,6 +8820,7 @@ fn stage_precise_aliasing_sets_pending_full_join_and_fences_all_encoders() {
             after_key: after_compute,
             after_uav: false,
         },
+        compute_scope: 0,
     });
     assert!(order.pending_full_join);
     let mut c5 = EncoderData::new(EncoderType::Compute, 12);
@@ -8825,6 +8870,7 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw_tex.contains_key(&key_tex));
     assert!(!order.active_raw.contains_key(&key_tex));
@@ -8872,6 +8918,7 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw.contains_key(&key_buf));
     assert!(!order.active_raw_tex.contains_key(&key_buf));
@@ -8905,6 +8952,7 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw_tex.contains_key(&key_tex_gen));
     assert!(!order.active_raw.contains_key(&key_tex_gen));
@@ -8951,6 +8999,7 @@ fn stage_precise_texture_non_pixel_srv_respects_vs_reads_texture() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     assert!(order.active_raw.contains_key(&key_buf_gen));
     assert!(!order.active_raw_tex.contains_key(&key_buf_gen));
@@ -9252,6 +9301,7 @@ fn order_precise_simultaneous_transition_stage_splits_without_full_join() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(!order.pending_full_join);
 
@@ -9281,6 +9331,7 @@ fn order_precise_simultaneous_transition_stage_splits_without_full_join() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(!order.pending_full_join);
 
@@ -9329,6 +9380,7 @@ fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     order.advance_barriers(&BarrierEvent {
         barrier_id: 2,
@@ -9339,6 +9391,7 @@ fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(!order.active_raw_frag.is_empty());
     assert!(order.active_uav_raw_frag.iter().any(|r| r.fence == f_uav));
@@ -9375,6 +9428,7 @@ fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     order2.advance_barriers(&BarrierEvent {
         barrier_id: 2,
@@ -9385,6 +9439,7 @@ fn order_precise_compute_skips_active_raw_frag_and_fences_uav_psr_uav_war() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
     assert!(
         order2.active_uav_war.iter().any(|r| r.fence == f_c1),
@@ -9444,6 +9499,7 @@ fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     order.advance_barriers(&BarrierEvent {
         barrier_id: 2,
@@ -9454,6 +9510,7 @@ fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     let mut pre_cmd = WmtcmdComputeNop {
@@ -9550,6 +9607,7 @@ fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     list.submission.barrier_events.push(BarrierEvent {
         barrier_id: 2,
@@ -9560,6 +9618,7 @@ fn stage_precise_splits_vertex_and_fragment_across_has_any_pre_tail() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     RENDER_FENCE_STAGES.with(|v| v.borrow_mut().clear());
@@ -9650,6 +9709,7 @@ fn stage_precise_keyed_uav_barrier_and_srv_transition_waits_at_frag_only() {
             key: key_uav,
             simultaneous: false,
         },
+        compute_scope: 0,
     });
     assert!(order.active_uav_barrier_raw.iter().any(|r| r.fence == f_c1));
     assert_eq!(order.active_uav_raw, []);
@@ -9668,6 +9728,7 @@ fn stage_precise_keyed_uav_barrier_and_srv_transition_waits_at_frag_only() {
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: 0,
     });
 
     let r_srv = make_render_encoder(3, false);
@@ -9731,6 +9792,7 @@ fn stage_precise_keyed_uav_barrier_ps_reads_uav_waits_at_frag_only() {
             key: key_uav,
             simultaneous: false,
         },
+        compute_scope: 0,
     });
 
     let mut r_ps_uav = make_render_encoder(2, false);
@@ -9782,6 +9844,7 @@ fn stage_precise_keyed_uav_barrier_pre_raster_reads_uav_waits_at_vertex() {
             key: key_uav,
             simultaneous: false,
         },
+        compute_scope: 0,
     });
 
     let mut r_pre_uav = make_render_encoder(2, false);
@@ -9825,6 +9888,7 @@ fn stage_precise_simultaneous_or_null_uav_barrier_waits_at_vertex() {
                 key: barrier_key,
                 simultaneous: true,
             },
+            compute_scope: 0,
         });
         assert!(order.active_uav_raw.iter().any(|r| r.fence == f_comp));
 
@@ -10458,6 +10522,7 @@ fn stage_precise_common_to_uav_avoids_full_join_and_fences_only_uav_and_stage_co
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
         assert!(
             !order.pending_full_join,
@@ -10610,6 +10675,7 @@ fn common_to_write_falls_back_to_full_join_when_simultaneous_or_stage_precise_of
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         order_sim.pending_full_join,
@@ -10633,6 +10699,7 @@ fn common_to_write_falls_back_to_full_join_when_simultaneous_or_stage_precise_of
                 all_subresources: true,
                 is_texture: true,
             },
+            compute_scope: 0,
         });
         assert!(
             order_off.pending_full_join,
@@ -10680,6 +10747,7 @@ fn stage_precise_common_to_copy_dest_avoids_full_join_and_fences_blit_writer() {
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
     assert!(
         !order.pending_full_join,

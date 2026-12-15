@@ -124,19 +124,11 @@ impl<'cx> Lowering<'_, 'cx> {
 
             // -> {hi, lo}
             op::I_MUL | op::U_MUL => {
-                let wide = tcx.int(64);
-                let extend = |v| {
-                    if opcode == op::I_MUL {
-                        b.sext(v, wide)
-                    } else {
-                        b.zext(v, wide)
-                    }
-                };
-                let a = extend(arg(1)?);
-                let c = extend(arg(2)?);
-                let p = b.mul(a, c);
-                let hi = b.trunc(b.lshr(p, cx.const_int(wide, 32, false)), i32_ty);
-                let lo = b.trunc(p, i32_ty);
+                let signed = opcode == op::I_MUL;
+                let lhs = arg(1)?;
+                let rhs = arg(2)?;
+                let hi = air.create_int_bin_op(IntBinOp::MulHi, lhs, rhs, signed)?;
+                let lo = b.mul(lhs, rhs);
                 done(self.aggregate(ty, &[Some(hi), Some(lo)]))
             }
             // -> {quotient, remainder}; D3D: division by zero gives ~0u for both

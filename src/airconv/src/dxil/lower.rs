@@ -81,6 +81,7 @@ pub struct LowerCaches<'cx> {
     pub wave_helper: RefCell<FxHashMap<sys::BasicBlockRef, WaveHelperTuple<'cx>>>,
     pub wave_lanes: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
     pub wave_first_lane: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
+    pub helper_thread: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
 }
 
 impl LowerCaches<'_> {
@@ -897,6 +898,53 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
         }
     }
 
+    /// Splits `before`'s block on `cond`, records `idom`, and returns the `then` terminator.
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from lifting the `then` terminator value.
+    pub(super) fn split_if_then(
+        &self,
+        cond: Val<'cx>,
+        before: Val<'cx>,
+    ) -> Result<Val<'cx>, Error> {
+        // SAFETY: `before` is a live instruction in a basic block.
+        let old_bb = unsafe { sys::get_instruction_parent(before.raw()) };
+        // SAFETY: `cond` is `i1` and `before` is a live instruction in the function built.
+        let then = self
+            .val(unsafe { sys::air_split_block_and_insert_if_then(cond.raw(), before.raw(), 0) })?;
+        // SAFETY: `before` stays in the split tail basic block.
+        let new_tail_bb = unsafe { sys::get_instruction_parent(before.raw()) };
+        if !old_bb.is_null() && !new_tail_bb.is_null() && new_tail_bb != old_bb {
+            self.caches.idom.borrow_mut().insert(new_tail_bb, old_bb);
+        }
+        Ok(then)
+    }
+
+    /// Whether this pixel lane is a helper thread (`air.simd_is_helper_thread`).
+    ///
+    /// # Errors
+    ///
+    /// Propagates errors from declaring or calling `air.simd_is_helper_thread`.
+    pub(super) fn helper_thread(&self) -> Result<Val<'cx>, Error> {
+        let i1 = self.tcx().int(1);
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let bb = cur_bb.raw();
+            if let Some(cached) = self
+                .caches
+                .lookup_dom(bb, |b| self.caches.helper_thread.borrow().get(&b).copied())
+            {
+                return Ok(cached);
+            }
+            let val = self.simd(b"air.simd_is_helper_thread", i1, &[])?;
+            self.caches.helper_thread.borrow_mut().insert(bb, val);
+            return Ok(val);
+        }
+        self.simd(b"air.simd_is_helper_thread", i1, &[])
+    }
+
     /// `(participates, live_ballot, none)` computed once when helper lanes are left out.
     fn participates_and_lanes(&self) -> Result<(Val<'cx>, Val<'cx>, Val<'cx>), Error> {
         let b = self.b();
@@ -914,7 +962,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             if let Some(&cached) = self.caches.wave_helper.borrow().get(&bb) {
                 return Ok(cached);
             }
-            let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
+            let helper = self.helper_thread()?;
             let live = b.not(helper);
             let live_ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[live])?;
             let none = b.icmp(sys::INT_EQ, b.trunc(live_ballot, tcx.int(32)), self.int(0));
@@ -923,7 +971,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             self.caches.wave_helper.borrow_mut().insert(bb, res);
             return Ok(res);
         }
-        let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
+        let helper = self.helper_thread()?;
         let live = b.not(helper);
         let live_ballot = self.simd(b"air.simd_ballot.i64", i64_ty, &[live])?;
         let none = b.icmp(
@@ -1237,17 +1285,9 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
                 if cond.const_u64() == Some(0) {
                     return Ok(None);
                 }
-                // SAFETY: `call` is a live instruction in a basic block.
-                let old_bb = unsafe { sys::get_instruction_parent(call.raw()) };
-                // SAFETY: a condition and the call it splits before, of the function built.
-                let then =
-                    unsafe { sys::air_split_block_and_insert_if_then(cond.raw(), call.raw(), 0) };
-                // SAFETY: `call` stays in the split tail basic block.
-                let new_tail_bb = unsafe { sys::get_instruction_parent(call.raw()) };
-                if !old_bb.is_null() && !new_tail_bb.is_null() && new_tail_bb != old_bb {
-                    self.caches.idom.borrow_mut().insert(new_tail_bb, old_bb);
-                }
-                b.position_before(self.val(then)?);
+                let then = self.split_if_then(cond, call)?;
+                self.caches.helper_thread.borrow_mut().clear();
+                b.position_before(then);
                 air.create_discard()?;
                 Ok(None)
             }
@@ -1724,7 +1764,7 @@ impl<'a, 'cx> Lowering<'a, 'cx> {
             // (221): only a pixel shader has helper lanes
             op::IS_HELPER_LANE => {
                 let value = if self.entry.kind == shader_kind::PIXEL {
-                    self.simd(b"air.simd_is_helper_thread", i1, &[])?
+                    self.helper_thread()?
                 } else {
                     air.get_bool(false)
                 };

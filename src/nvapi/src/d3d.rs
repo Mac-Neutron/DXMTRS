@@ -399,7 +399,7 @@ fn query_with(id: u32, reflex_enabled: bool) -> *mut c_void {
         0x65b9_3ca8 => addr(begin_uav_overlap as *const ()),
         0x2216_a357 => addr(end_uav_overlap as *const ()),
         0x7aaf_7a04 => addr(set_depth_bounds_test as *const ()),
-        0x5f68_da40 => addr(is_extn_op_code_supported as *const ()),
+        0x5f68_da40 | 0x3dfa_cec8 => addr(is_extn_op_code_supported as *const ()),
         0x8e90_bb9f => addr(set_extn_slot as *const ()),
         0xfcea_c864 => addr(get_object_handle_for_resource as *const ()),
         0x6c0e_d98c => addr(set_resource_hint as *const ()),

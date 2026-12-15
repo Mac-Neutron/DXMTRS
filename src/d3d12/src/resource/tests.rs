@@ -5,9 +5,10 @@ use dxmt_util::{
     com::ComObject,
     dxgi_consts::{
         DXGI_FORMAT_B8G8R8A8_TYPELESS, DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_BC1_UNORM,
-        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_R8G8B8A8_TYPELESS,
-        DXGI_FORMAT_R8G8B8A8_UNORM, DXGI_FORMAT_R8G8B8A8_UNORM_SRGB,
-        DXGI_FORMAT_R10G10B10A2_TYPELESS, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT,
+        DXGI_FORMAT_BC7_TYPELESS, DXGI_FORMAT_BC7_UNORM, DXGI_FORMAT_D16_UNORM,
+        DXGI_FORMAT_D32_FLOAT, DXGI_FORMAT_R8G8B8A8_TYPELESS, DXGI_FORMAT_R8G8B8A8_UNORM,
+        DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, DXGI_FORMAT_R10G10B10A2_TYPELESS,
+        DXGI_FORMAT_R10G10B10A2_UNORM, DXGI_FORMAT_R16_TYPELESS, DXGI_FORMAT_R16_UINT,
         DXGI_FORMAT_R16G16_FLOAT, DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32_FLOAT,
         DXGI_FORMAT_R32_TYPELESS, DXGI_FORMAT_R32_UINT, DXGI_FORMAT_R32G32_UINT,
         DXGI_FORMAT_UNKNOWN,
@@ -42,6 +43,7 @@ use crate::{
             D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE1D,
             D3D12_RESOURCE_DIMENSION_TEXTURE2D, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
             D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_FLAG_NONE,
             D3D12_TEXTURE_LAYOUT_ROW_MAJOR, D3D12_TEXTURE_LAYOUT_UNKNOWN, D3d12Box, HeapProperties,
             ResourceDesc, ResourceDesc1,
@@ -2020,4 +2022,122 @@ fn buffer_rejects_allow_depth_stencil_and_create_dsv() {
     );
     // SAFETY: releases the single ref owned by this test.
     unsafe { com::release_com(out_ptr.cast::<Resource>()) };
+}
+
+#[test]
+fn pixel_format_view_omitted_for_concrete_non_srgb_and_included_when_needed() {
+    let base_desc = |format: u32, flags: u32| ResourceDesc {
+        dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+        alignment: 0,
+        width: 1280,
+        height: 720,
+        depth_or_array_size: 1,
+        mip_levels: 1,
+        format,
+        sample_desc: SampleDesc {
+            count: 1,
+            quality: 0,
+        },
+        layout: D3D12_TEXTURE_LAYOUT_UNKNOWN,
+        flags,
+    };
+    let mut info = WMTTextureInfo {
+        pixel_format: 0,
+        width: 0,
+        height: 0,
+        depth: 0,
+        array_length: 0,
+        bits: 0,
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+
+    // Concrete HDR, depth, RG16F, and RGB10A2 textures omit `WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW`.
+    for (format, flags) in [
+        (
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+        (
+            DXGI_FORMAT_D32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ),
+        (
+            DXGI_FORMAT_D16_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL,
+        ),
+        (
+            DXGI_FORMAT_R16G16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+        ),
+        (
+            DXGI_FORMAT_R10G10B10A2_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+        ),
+    ] {
+        let desc = base_desc(format, flags);
+        // SAFETY: null device is valid for descriptor population.
+        let hr = unsafe { populate_texture_info_opt(ptr::null(), &desc, &[], &mut info) };
+        assert_eq!(hr, S_OK);
+        assert_eq!(
+            info.usage() & WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+            0,
+            "concrete format {format} should omit PIXEL_FORMAT_VIEW"
+        );
+    }
+
+    // Same-format-only `castable_formats` on a concrete non-sRGB texture also omits it.
+    let same_only = [DXGI_FORMAT_R16G16B16A16_FLOAT];
+    let hdr_desc = base_desc(
+        DXGI_FORMAT_R16G16B16A16_FLOAT,
+        D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+    );
+    // SAFETY: null device is valid for descriptor population.
+    let hr_same_cast =
+        unsafe { populate_texture_info_opt(ptr::null(), &hdr_desc, &same_only, &mut info) };
+    assert_eq!(hr_same_cast, S_OK);
+    assert_eq!(info.usage() & WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW, 0);
+
+    // Typeless, sRGB-pairable, R32_FLOAT UAV, ALLOW_SIMULTANEOUS_ACCESS, and distinct castable
+    // formats all include `WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW`.
+    for (format, flags, castable) in [
+        (
+            DXGI_FORMAT_R10G10B10A2_TYPELESS,
+            D3D12_RESOURCE_FLAG_NONE,
+            &[][..],
+        ),
+        (
+            DXGI_FORMAT_R8G8B8A8_UNORM,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            &[][..],
+        ),
+        (DXGI_FORMAT_BC7_UNORM, D3D12_RESOURCE_FLAG_NONE, &[][..]),
+        (
+            DXGI_FORMAT_R32_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
+            &[][..],
+        ),
+        (
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            &[][..],
+        ),
+        (
+            DXGI_FORMAT_R16G16B16A16_FLOAT,
+            D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+            &[DXGI_FORMAT_R16G16B16A16_FLOAT, DXGI_FORMAT_R32G32_UINT][..],
+        ),
+    ] {
+        let desc = base_desc(format, flags);
+        // SAFETY: null device is valid for descriptor population.
+        let hr = unsafe { populate_texture_info_opt(ptr::null(), &desc, castable, &mut info) };
+        assert_eq!(hr, S_OK);
+        assert_ne!(
+            info.usage() & WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
+            0,
+            "format {format} with flags {flags:#x} should include PIXEL_FORMAT_VIEW"
+        );
+    }
 }

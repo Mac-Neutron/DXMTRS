@@ -12,8 +12,8 @@ use winemetal_wire::{
 
 use super::*;
 use crate::encoder::{
-    BlitEncoderData, EncoderData, EncoderType, RenderEncoderColorAttachmentData, RenderEncoderData,
-    RenderEncoderDepthAttachmentData, RenderEncoderStencilAttachmentData,
+    BLIT_READS_CAP, BlitEncoderData, EncoderData, EncoderType, RenderEncoderColorAttachmentData,
+    RenderEncoderData, RenderEncoderDepthAttachmentData, RenderEncoderStencilAttachmentData,
 };
 
 fn empty_render(id: u64) -> RenderEncoderData {
@@ -107,7 +107,7 @@ fn passes_txt_as_cpp() {
             next: MemPtr::from_ptr(&raw mut copy_buf),
         },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -123,7 +123,7 @@ fn passes_txt_as_cpp() {
             next: MemPtr::NULL,
         },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,

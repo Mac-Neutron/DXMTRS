@@ -24,8 +24,9 @@ use dxmt_util::{
     },
 };
 use winemetal_wire::{
-    WMT_PIXEL_FORMAT_INVALID, WMT_TEXTURE_TYPE2D, WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW,
-    WMT_TEXTURE_USAGE_RENDER_TARGET, WMT_TEXTURE_USAGE_SHADER_READ, WMT_TEXTURE_USAGE_SHADER_WRITE,
+    WMT_BARRIER_SCOPE_TEXTURES, WMT_PIXEL_FORMAT_INVALID, WMT_TEXTURE_TYPE2D,
+    WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW, WMT_TEXTURE_USAGE_RENDER_TARGET,
+    WMT_TEXTURE_USAGE_SHADER_READ, WMT_TEXTURE_USAGE_SHADER_WRITE,
     WMTFXTemporalDenoisedScalerProps, WMTFXTemporalScalerProps, WMTOrigin, WMTSize,
     original_format,
 };
@@ -410,7 +411,10 @@ pub unsafe fn temporal_upscale(
         alloc.invalidate_current_pass();
         copy::pre_blit(alloc, ptr::null(), false);
         if let Some(ref scratch) = depth_scratch {
-            alloc.writes(Arc::as_ptr(scratch).cast::<c_void>());
+            alloc.writes_scoped(
+                Arc::as_ptr(scratch).cast::<c_void>(),
+                WMT_BARRIER_SCOPE_TEXTURES,
+            );
             let src_fmt = as_format_desc(depth.info().pixel_format, 4);
             let dst_fmt = as_format_desc(info.depth_format, 4);
             copy::copy_reinterpret(
@@ -444,7 +448,10 @@ pub unsafe fn temporal_upscale(
             depth = Arc::clone(scratch);
         }
         if let Some(ref scratch) = motion_scratch {
-            alloc.writes(Arc::as_ptr(scratch).cast::<c_void>());
+            alloc.writes_scoped(
+                Arc::as_ptr(scratch).cast::<c_void>(),
+                WMT_BARRIER_SCOPE_TEXTURES,
+            );
             let src_fmt = as_format_desc(
                 motion.info().pixel_format,
                 format::texel_size(motion.info().pixel_format),
@@ -484,7 +491,10 @@ pub unsafe fn temporal_upscale(
         if let Some(scratch) = reactive_scratch
             && let Some(ref m) = mask
         {
-            alloc.writes(Arc::as_ptr(&scratch).cast::<c_void>());
+            alloc.writes_scoped(
+                Arc::as_ptr(&scratch).cast::<c_void>(),
+                WMT_BARRIER_SCOPE_TEXTURES,
+            );
             let src_fmt = as_format_desc(
                 m.info().pixel_format,
                 format::texel_size(m.info().pixel_format),
@@ -548,7 +558,7 @@ pub unsafe fn temporal_upscale(
     let mut base = EncoderData::new(EncoderType::TemporalUpscale, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let init = TemporalUpscaleEncoderData {
         base,
         scaler: Some(Arc::clone(&scaler.scaler)),
@@ -585,9 +595,15 @@ pub unsafe fn temporal_upscale(
     unsafe { ptr::write(ptr, init) };
     alloc.encoder_current = ptr.cast::<EncoderData>();
     if let Some(ref scratch) = output_scratch {
-        alloc.writes(Arc::as_ptr(scratch).cast::<c_void>());
+        alloc.writes_scoped(
+            Arc::as_ptr(scratch).cast::<c_void>(),
+            WMT_BARRIER_SCOPE_TEXTURES,
+        );
     } else {
-        alloc.writes(Arc::as_ptr(&output).cast::<c_void>());
+        alloc.writes_scoped(
+            Arc::as_ptr(&output).cast::<c_void>(),
+            WMT_BARRIER_SCOPE_TEXTURES,
+        );
     }
     alloc.writes(Arc::as_ptr(&scaler.scaler).cast::<c_void>());
     alloc.invalidate_current_pass();
@@ -595,7 +611,7 @@ pub unsafe fn temporal_upscale(
     if let Some(scratch) = output_scratch {
         // SAFETY: `d.output` is a valid non-null `Resource` pointer.
         let dst_key = unsafe { copy::resource_key(d.output) };
-        copy::pre_blit(alloc, dst_key, false);
+        copy::pre_blit_scoped(alloc, dst_key, WMT_BARRIER_SCOPE_TEXTURES, false);
         let bytes = format::texel_size(output.info().pixel_format);
         let src_fmt = as_format_desc(info.output_format, bytes);
         let dst_fmt = as_format_desc(output.info().pixel_format, bytes);
@@ -647,7 +663,10 @@ fn copy_input_scratch(
         copy::pre_blit(alloc, ptr::null(), false);
         *pre_blitted = true;
     }
-    alloc.writes(Arc::as_ptr(dst).cast::<c_void>());
+    alloc.writes_scoped(
+        Arc::as_ptr(dst).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
     let src_pix = src.info().pixel_format;
     let src_bytes = format::texel_size(src_pix);
     let dst_bytes = format::texel_size(dst_format);
@@ -1131,7 +1150,7 @@ pub unsafe fn temporal_denoised_upscale(
     let mut base = EncoderData::new(EncoderType::TemporalDenoisedScale, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let init = TemporalDenoisedUpscaleEncoderData {
         base,
         scaler: Some(Arc::clone(&scaler.scaler)),
@@ -1202,11 +1221,14 @@ pub unsafe fn temporal_denoised_upscale(
     unsafe { ptr::write(ptr, init) };
     alloc.encoder_current = ptr.cast::<EncoderData>();
     if let Some(ref scratch) = output_scratch {
-        alloc.writes(Arc::as_ptr(scratch).cast::<c_void>());
+        alloc.writes_scoped(
+            Arc::as_ptr(scratch).cast::<c_void>(),
+            WMT_BARRIER_SCOPE_TEXTURES,
+        );
     } else {
         // SAFETY: `d.output` is a valid non-null `Resource` pointer.
         let dst_key = unsafe { copy::resource_key(d.output) };
-        alloc.writes(dst_key);
+        alloc.writes_scoped(dst_key, WMT_BARRIER_SCOPE_TEXTURES);
     }
     alloc.writes(Arc::as_ptr(&scaler.scaler).cast::<c_void>());
     alloc.invalidate_current_pass();
@@ -1214,7 +1236,7 @@ pub unsafe fn temporal_denoised_upscale(
     if let Some(scratch) = output_scratch {
         // SAFETY: `d.output` is a valid non-null `Resource` pointer.
         let dst_key = unsafe { copy::resource_key(d.output) };
-        copy::pre_blit(alloc, dst_key, false);
+        copy::pre_blit_scoped(alloc, dst_key, WMT_BARRIER_SCOPE_TEXTURES, false);
         let bytes = format::texel_size(output.info().pixel_format);
         let src_fmt = as_format_desc(info.output_format, bytes);
         let dst_fmt = as_format_desc(output.info().pixel_format, bytes);
@@ -1321,7 +1343,7 @@ pub unsafe fn set_frame_gen_ui(this: *mut c_void, desc: *const D3D12FrameGenUiDe
     let mut base = EncoderData::new(EncoderType::FrameGenUi, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let init = FrameGenUiEncoderData {
         base,
         ui_texture,

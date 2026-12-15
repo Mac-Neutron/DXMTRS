@@ -24,13 +24,13 @@ use winemetal_sys::{
 use winemetal_wire::{
     MemPtr, SM50_BINDING_INDEX_DRAW_ARGUMENTS, SM50_BINDING_INDEX_ROOT_ARGUMENTS,
     SM50_BINDING_INDEX_STATIC_SAMPLERS, SM50_BINDING_INDEX_VERTEX_BUFFER,
-    WMT_COMPUTE_COMMAND_DISPATCH, WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT,
-    WMT_COMPUTE_COMMAND_DISPATCH_THREADS, WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER,
-    WMT_COMPUTE_COMMAND_NOP, WMT_COMPUTE_COMMAND_SET_BUFFER, WMT_COMPUTE_COMMAND_SET_PSO,
-    WMT_INDEX_TYPE_U_INT32, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
-    WMT_RENDER_COMMAND_DRAW, WMT_RENDER_COMMAND_DRAW_INDEXED,
-    WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW, WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW_INDEXED,
-    WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW,
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_COMPUTE_COMMAND_DISPATCH,
+    WMT_COMPUTE_COMMAND_DISPATCH_INDIRECT, WMT_COMPUTE_COMMAND_DISPATCH_THREADS,
+    WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER, WMT_COMPUTE_COMMAND_NOP,
+    WMT_COMPUTE_COMMAND_SET_BUFFER, WMT_COMPUTE_COMMAND_SET_PSO, WMT_INDEX_TYPE_U_INT32,
+    WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD, WMT_RENDER_COMMAND_DRAW,
+    WMT_RENDER_COMMAND_DRAW_INDEXED, WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW,
+    WMT_RENDER_COMMAND_DXMT_GEOMETRY_DRAW_INDEXED, WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW,
     WMT_RENDER_COMMAND_DXMT_TESSELLATION_MESH_DRAW_INDEXED, WMT_RENDER_COMMAND_NOP,
     WMT_RENDER_COMMAND_SET_BLEND_FACTOR, WMT_RENDER_COMMAND_SET_DEPTH_STENCIL_STATE,
     WMT_RENDER_COMMAND_SET_FRAGMENT_BUFFER, WMT_RENDER_COMMAND_SET_MESH_BUFFER,
@@ -234,24 +234,6 @@ pub fn alloc_gpu_heap(alloc: &mut Allocator, length: usize, alignment: usize) ->
         }
     }
     alloc.allocate_gpu_heap(length, alignment)
-}
-
-fn alloc_writes(alloc: &mut Allocator, resource: *const c_void) {
-    if alloc.encoder_current.is_null() {
-        return;
-    }
-    // SAFETY: `alloc.encoder_current` is a live `EncoderData` node.
-    let enc = unsafe { &mut *alloc.encoder_current };
-    let count = usize::from(enc.write_count);
-    if resource.is_null() || count == enc.writes.len() {
-        enc.writes_unknown = true;
-        return;
-    }
-    if enc.writes[..count].contains(&resource) {
-        return;
-    }
-    enc.writes[count] = resource;
-    enc.write_count += 1;
 }
 
 /// Appends `cmd` to the active [`RenderEncoderData`]'s command chain (`EncodeRenderCommand`,
@@ -694,6 +676,7 @@ pub fn pre_draw_with_options(
         pass.base.barriers = alloc.barriers;
         pass.base.barriers_last = alloc.barriers;
         pass.base.writes_unknown = list.render_pass.base.writes_unknown;
+        pass.base.write_scope = list.render_pass.base.write_scope;
         pass.base.writes = list.render_pass.base.writes;
         pass.base.write_count = list.render_pass.base.write_count;
 
@@ -783,7 +766,7 @@ pub fn pre_draw_with_options(
             );
             render.visibility_buffer_key = vis_key;
             render.use_visibility_result = true;
-            alloc_writes(alloc, vis_key);
+            alloc.writes_scoped(vis_key, WMT_BARRIER_SCOPE_BUFFERS);
         }
         if render.visibility_buffer != 0 {
             let (mode, offset) = if list.active_visibility_offset == u64::MAX {
@@ -870,7 +853,7 @@ pub fn pre_draw_with_options(
         }
     };
     if let Some(dsv_ptr) = dsv_write_ptr {
-        alloc.writes(dsv_ptr);
+        alloc.writes_scoped(dsv_ptr, WMT_BARRIER_SCOPE_TEXTURES);
     }
     if pso_gfx.writes_uav {
         // SAFETY: `alloc.encoder_current` is the active `RenderEncoderData`.
@@ -1284,7 +1267,7 @@ pub fn pre_dispatch_with_options(list: &mut List, skip_resource_binding: bool) -
         let mut base = EncoderData::new(EncoderType::Compute, 0);
         base.barriers = alloc.barriers;
         base.barriers_last = alloc.barriers;
-        base.writes_unknown = false;
+        base.clear_known_writes();
         let pass = ComputeEncoderData {
             base,
             cmd_head: WmtcmdComputeNop {

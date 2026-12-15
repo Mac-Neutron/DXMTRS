@@ -145,7 +145,7 @@ static MESH_COMPILE_WITH_ARCHIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
 static COMPUTE_PSO_CALLS: AtomicUsize = AtomicUsize::new(0);
 static LAST_COMPUTE_ICB: AtomicUsize = AtomicUsize::new(usize::MAX);
 static LAST_COMPUTE_MAX_THREADS: AtomicUsize = AtomicUsize::new(usize::MAX);
-static ARCHIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+use crate::tests::ARCHIVE_TEST_LOCK;
 
 #[unsafe(export_name = "MTLDevice_newRenderPipelineState")]
 extern "C-unwind" fn fake_new_render_pso(
@@ -763,6 +763,7 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
     let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
     let shard_path = dir.join(format!("pipelines_test_s{shard_idx:02}.bin"));
+    let delta1_path = dir.join(format!("pipelines_test_s{shard_idx:02}_d1.bin"));
 
     // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
     let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
@@ -777,6 +778,35 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     crate::tests::RENDER_COMPILE_CALLS.store(0, Ordering::Relaxed);
     crate::tests::LAST_RENDER_COMPILE_ARCHIVE.store(0, Ordering::Relaxed);
 
+    // 0. Empty shard has `lookup_len == 0`: skips Step 1/2 probes, compiles into staging, and
+    //    `flush_all(true)` atomically writes the `_sXX.bin` shard file.
+    crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
+    let mut err = 123_u64;
+    let pso_cold = dev.create_render_pso(0xD001, &info, seed, &mut err);
+    assert_eq!(pso_cold, 0xA100);
+    assert_eq!(err, 0);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(
+        crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert_eq!(
+        crate::tests::LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
+        ba.shard(seed).staging_handle()
+    );
+    ba.flush_all(true);
+    assert_eq!(
+        crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
+        1
+    );
+    assert!(shard_path.exists());
+    assert_eq!(std::fs::read(&shard_path).unwrap(), b"ARCHIVE");
+
+    // Reopen cache with `sXX.bin` on disk for warm lookup tests.
+    let ba = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD001, &archive_str)
+        .expect("BinaryArchiveCache reopens cleanly");
+    dev.binary_archive = Some(Arc::clone(&ba));
+
     // 1. Archive probe hit: Step 1 returns PSO directly; no serialize, no dirty entries.
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);
     let mut err = 123_u64;
@@ -786,14 +816,14 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
     ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
-    assert!(!shard_path.exists());
+    assert!(!delta1_path.exists());
 
     // 2. Depth-only (`fragment_function == 0`) bypasses archive lookup and serialization.
     let mut depth_only = info;
@@ -804,12 +834,12 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
     ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
 
     // 2b. Zero-color-write (`color_writes_mask == 0`) bypasses archive lookup and serialization.
@@ -821,16 +851,16 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 1);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
     ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
-        0
+        1
     );
 
-    // 3. Archive probe miss: Step 1 + Step 2 re-probe fail, compile serializes into shard,
-    //    marks dirty, and `flush_all(true)` atomically writes the `_sXX.bin` shard file.
+    // 3. Archive probe miss on warm shard: Step 1 + Step 2 re-probe fail, compile serializes
+    //    into fresh staging, marks dirty, and `flush_all(true)` atomically writes `_d1.bin`.
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
     let mut err = 0_u64;
     let pso_miss = dev.create_render_pso(0xD001, &info, seed, &mut err);
@@ -838,7 +868,7 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 3);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
-        1
+        2
     );
     assert_eq!(
         crate::tests::LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
@@ -847,10 +877,10 @@ fn binary_archive_two_step_hit_and_miss_flush() {
     ba.flush_all(true);
     assert_eq!(
         crate::tests::BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed),
-        1
+        2
     );
-    assert!(shard_path.exists());
-    assert_eq!(std::fs::read(&shard_path).unwrap(), b"ARCHIVE");
+    assert!(delta1_path.exists());
+    assert_eq!(std::fs::read(&delta1_path).unwrap(), b"ARCHIVE");
 
     // Clean up test temp folder.
     let _ = std::fs::remove_dir_all(&dir);
@@ -948,7 +978,7 @@ fn binary_archive_serialize_error_poisons_shard_without_requeue() {
     let pso = dev.create_render_pso(0xD008, &info, seed, &mut err);
     assert_eq!(pso, 0xA100);
     assert_eq!(err, 0);
-    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
         1
@@ -975,12 +1005,12 @@ fn binary_archive_serialize_error_poisons_shard_without_requeue() {
     let pso2 = dev.create_render_pso(0xD008, &info, seed, &mut err2);
     assert_eq!(pso2, 0xA100);
     assert_eq!(err2, 0);
-    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(crate::tests::RENDER_PROBE_CALLS.load(Ordering::Relaxed), 0);
     assert_eq!(
         crate::tests::RENDER_COMPILE_CALLS.load(Ordering::Relaxed),
         1
     );
-    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 4);
+    assert_eq!(RENDER_PSO_CALLS.load(Ordering::Relaxed), 2);
 
     crate::tests::SIMULATE_ARCHIVE_SERIALIZE_ERROR.store(false, Ordering::Relaxed);
     crate::tests::SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);

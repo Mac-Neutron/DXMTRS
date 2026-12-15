@@ -11,10 +11,17 @@ pub use dxmt_core::presenter::framegen::{CameraParams, FrameGenUi, TemporalScale
 use dxmt_core::resource::{Texture, TextureAllocation, TextureViewKey};
 use winemetal_sys::Obj;
 use winemetal_wire::{
-    WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE, WMTClearColor,
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_LOAD_ACTION_LOAD,
+    WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE, WMTClearColor,
     WMTFXTemporalDenoisedScalerProps, WMTFXTemporalScalerProps, WmtcmdBase, WmtcmdBlitNop,
     WmtcmdComputeMemoryBarrier, WmtcmdComputeNop, WmtcmdRenderNop, WmtcmdRenderSetpso,
 };
+
+/// Maximum per-encoder tracked resource writes before falling back to `writes_unknown`.
+pub const ENCODER_WRITES_CAP: usize = 64;
+
+/// Maximum per-blit tracked source reads before falling back to `reads_unknown`.
+pub const BLIT_READS_CAP: usize = 32;
 
 use crate::{pipeline::graphics::GraphicsIcbRecipe, query_heap::QueryValues};
 
@@ -163,7 +170,8 @@ pub struct EncoderData {
     pub join: bool,
     pub writes_unknown: bool,
     pub write_count: u8,
-    pub writes: [*const c_void; 16],
+    pub write_scope: u8,
+    pub writes: [*const c_void; ENCODER_WRITES_CAP],
     pub dep_count: u32,
     pub deps: *const u32,
     pub timestamp_only: bool,
@@ -187,12 +195,20 @@ impl EncoderData {
             join: false,
             writes_unknown: true,
             write_count: 0,
-            writes: [ptr::null(); 16],
+            write_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+            writes: [ptr::null(); ENCODER_WRITES_CAP],
             dep_count: 0,
             deps: ptr::null(),
             timestamp_only: false,
             query_resolve_only: false,
         }
+    }
+
+    /// Clears `writes_unknown`, `write_count`, and `write_scope` for a freshly opened encoder.
+    pub const fn clear_known_writes(&mut self) {
+        self.writes_unknown = false;
+        self.write_count = 0;
+        self.write_scope = 0;
     }
 }
 
@@ -498,7 +514,7 @@ pub struct BlitEncoderData {
     pub base: EncoderData,
     pub cmd_head: WmtcmdBlitNop,
     pub cmd_tail: *mut WmtcmdBase,
-    pub reads: [*const c_void; 8],
+    pub reads: [*const c_void; BLIT_READS_CAP],
     pub read_count: u8,
     pub reads_unknown: bool,
     pub has_query_resolve: bool,
@@ -673,6 +689,7 @@ pub enum BarrierEventKind {
 pub struct BarrierEvent {
     pub barrier_id: u32,
     pub kind: BarrierEventKind,
+    pub compute_scope: u8,
 }
 
 /// Recorded aliasing barrier with resource keys and placed-heap byte ranges.

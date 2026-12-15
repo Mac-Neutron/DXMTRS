@@ -1763,6 +1763,54 @@ impl<'a, 'cx> AirBuilder<'a, 'cx> {
         call.finish(&name, pointee, ATOMIC)
     }
 
+    /// Non-fetch 64-bit unsigned device `min`/`max` (`air.atomic.global.{min,max}.u.i64`).
+    ///
+    /// # Errors
+    ///
+    /// An operation other than `ATOMIC_RMW_BIN_OP_U_MIN` / `ATOMIC_RMW_BIN_OP_U_MAX`, or operands
+    /// that are not a `ptr addrspace(1)` to `i64` and an `i64`.
+    pub fn create_atomic_global_u64_minmax(
+        &self,
+        op: sys::AtomicRMWBinOp,
+        ptr: Val<'cx>,
+        v: Val<'cx>,
+    ) -> Result<Val<'cx>, Error> {
+        const ATTRS: &Attrs = &[
+            (FN, b"mustprogress"),
+            (FN, b"nounwind"),
+            (FN, b"willreturn"),
+        ];
+        let name: &[u8] = match op {
+            sys::ATOMIC_RMW_BIN_OP_U_MIN => b"air.atomic.global.min.u.i64",
+            sys::ATOMIC_RMW_BIN_OP_U_MAX => b"air.atomic.global.max.u.i64",
+            _ => {
+                return Err(Error::new(
+                    b"invalid operation: unsupported 64-bit global atomic minmax op.",
+                ));
+            }
+        };
+        let tcx = self.tcx();
+        let i64_ty = tcx.int(64);
+        let TyKind::Ptr { pointee, addrspace } = tcx.kind(ptr.ty()) else {
+            return Err(Error::new(
+                b"invalid operation: atomic global u64 minmax: not a pointer.",
+            ));
+        };
+        if addrspace != 1 || pointee != i64_ty || v.ty() != i64_ty {
+            return Err(Error::new(
+                b"invalid operation: atomic global u64 minmax: mismatched operands.",
+            ));
+        }
+        let mut call = Call::new(self);
+        call.push(ptr.ty(), ptr);
+        call.push(i64_ty, v);
+        call.push(self.int_ty(1), self.get_int(0));
+        call.push(self.int_ty(1), self.get_int(2));
+        call.push(self.int_ty(1), self.get_int(0));
+        call.push(self.bool_ty(), self.get_bool(true));
+        call.finish(name, self.void_ty(), ATTRS)
+    }
+
     /// The position, or `(0, 0, 1, 0)` when a lane is not finite (`SanitizePosition`).
     #[must_use]
     pub fn sanitize_position(&self, pos: Val<'cx>) -> Val<'cx> {

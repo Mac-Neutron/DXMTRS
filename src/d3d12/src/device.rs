@@ -99,47 +99,59 @@ macro_rules! two_step_pso {
             && !ba.shard($shard_seed).is_poisoned()
         {
             let shard = ba.shard($shard_seed);
-            let arch_h = shard.archive_handle();
-            let mut probe_info = *$info;
-            probe_info.binary_archives_for_lookup = MemPtr::from_ptr(&raw const arch_h);
-            probe_info.num_binary_archives_for_lookup = 1;
-            probe_info.fail_on_binary_archive_miss = 1;
-            probe_info.binary_archive_for_serialization = 0;
+            let (lookup_arr, lookup_len) = shard.lookup_handles();
+            if lookup_len > 0 {
+                let mut probe_info = *$info;
+                probe_info.binary_archives_for_lookup = MemPtr::from_ptr(lookup_arr.as_ptr());
+                probe_info.num_binary_archives_for_lookup = u8::try_from(lookup_len).unwrap_or(0);
+                probe_info.fail_on_binary_archive_miss = 1;
+                probe_info.binary_archive_for_serialization = 0;
 
-            let r_guard = shard.read_lock();
-            let mut probe_err = 0_u64;
-            let probe_pso = {
-                let $arg = &raw const probe_info;
-                let $err = &raw mut probe_err;
-                $call
-            };
-            drop(r_guard);
-            // SAFETY: adopts +1 reference returned via `probe_err`, if any.
-            let _ = unsafe { Obj::adopt(probe_err) };
-            if probe_pso != 0 {
-                *$err_out = 0;
-                return probe_pso;
+                let r_guard = shard.read_lock();
+                let mut probe_err = 0_u64;
+                let probe_pso = {
+                    let $arg = &raw const probe_info;
+                    let $err = &raw mut probe_err;
+                    $call
+                };
+                drop(r_guard);
+                // SAFETY: adopts +1 reference returned via `probe_err`, if any.
+                let _ = unsafe { Obj::adopt(probe_err) };
+                if probe_pso != 0 {
+                    *$err_out = 0;
+                    return probe_pso;
+                }
             }
 
             let w_guard = shard.write_lock();
-            let mut reprobe_err = 0_u64;
-            let reprobe_pso = {
-                let $arg = &raw const probe_info;
-                let $err = &raw mut reprobe_err;
-                $call
-            };
-            // SAFETY: adopts +1 reference returned via `reprobe_err`, if any.
-            let _ = unsafe { Obj::adopt(reprobe_err) };
-            if reprobe_pso != 0 {
-                drop(w_guard);
-                *$err_out = 0;
-                return reprobe_pso;
+            let (w_lookup_arr, w_lookup_len) = shard.lookup_handles();
+            if w_lookup_len > 0 {
+                let mut reprobe_info = *$info;
+                reprobe_info.binary_archives_for_lookup = MemPtr::from_ptr(w_lookup_arr.as_ptr());
+                reprobe_info.num_binary_archives_for_lookup =
+                    u8::try_from(w_lookup_len).unwrap_or(0);
+                reprobe_info.fail_on_binary_archive_miss = 1;
+                reprobe_info.binary_archive_for_serialization = 0;
+
+                let mut reprobe_err = 0_u64;
+                let reprobe_pso = {
+                    let $arg = &raw const reprobe_info;
+                    let $err = &raw mut reprobe_err;
+                    $call
+                };
+                // SAFETY: adopts +1 reference returned via `reprobe_err`, if any.
+                let _ = unsafe { Obj::adopt(reprobe_err) };
+                if reprobe_pso != 0 {
+                    drop(w_guard);
+                    *$err_out = 0;
+                    return reprobe_pso;
+                }
             }
             let mut compile_info = *$info;
             compile_info.binary_archives_for_lookup = MemPtr::NULL;
             compile_info.num_binary_archives_for_lookup = 0;
             compile_info.fail_on_binary_archive_miss = 0;
-            compile_info.binary_archive_for_serialization = arch_h;
+            compile_info.binary_archive_for_serialization = shard.staging_handle();
             let pso = {
                 let $arg = &raw const compile_info;
                 let $err = &raw mut *$err_out;

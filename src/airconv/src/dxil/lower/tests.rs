@@ -2284,3 +2284,99 @@ fn wave_read_lane_first_cse_and_post_discard_requery() {
     );
     assert_eq!(post_ir.matches("call i32 @air.ctz.i32(").count(), 1, "{ir}");
 }
+
+#[test]
+fn i_mul_and_u_mul_emit_native_32bit_mul_hi() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"mul_hi.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let i32_ty = tcx.int(32);
+    let pair_ty = tcx.literal_struct(&[i32_ty, i32_ty], false);
+
+    let function = ok(m.add_function(b"main", tcx.function(i32_ty, &[i32_ty, i32_ty], false)));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(entry_bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+
+    let lhs = function.param(tcx, 0).unwrap();
+    let rhs = function.param(tcx, 1).unwrap();
+    let imul_fn = declare(
+        &m,
+        b"dx.op.binaryWithTwoOuts.i32",
+        pair_ty,
+        &[i32_ty, i32_ty, i32_ty],
+    );
+    let imul = b.call(
+        imul_fn,
+        &[cx.const_int(i32_ty, u64::from(op::I_MUL), false), lhs, rhs],
+    );
+    let umul = b.call(
+        imul_fn,
+        &[cx.const_int(i32_ty, u64::from(op::U_MUL), false), lhs, rhs],
+    );
+    let s_hi = b.extract_value(imul, 0);
+    let u_hi = b.extract_value(umul, 0);
+    b.ret(b.add(s_hi, u_hi));
+
+    let entry = EntryInfo {
+        kind: shader_kind::COMPUTE,
+        ..EntryInfo::default()
+    };
+    let shader = DxilShader {
+        program_type: shader_kind::COMPUTE,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: Io::default(),
+        bitcode: Vec::new(),
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
+    };
+    let res = Resources::default();
+    let bindings = NoBindings;
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: shader_kind::COMPUTE,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in [imul, umul] {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(ir.contains("call i32 @air.mul_hi.s.i32("), "{ir}");
+    assert!(ir.contains("call i32 @air.mul_hi.u.i32("), "{ir}");
+    assert!(!ir.contains("sext i32"), "{ir}");
+    assert!(!ir.contains("zext i32"), "{ir}");
+}

@@ -110,12 +110,15 @@ extern "C-unwind" fn fake_wmt_get_wsi_hooks() -> *const core::ffi::c_void {
     core::ptr::null()
 }
 
+pub static ARCHIVE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 pub static BINARY_ARCHIVE_SERIALIZE_CALLS: AtomicUsize = AtomicUsize::new(0);
+pub static LAST_SERIALIZED_ARCHIVE_HANDLE: AtomicU64 = AtomicU64::new(0);
 pub static SIMULATE_ARCHIVE_PROBE_MISS: AtomicBool = AtomicBool::new(false);
 pub static SIMULATE_ARCHIVE_SERIALIZE_ERROR: AtomicBool = AtomicBool::new(false);
 pub static LAST_RENDER_COMPILE_ARCHIVE: AtomicU64 = AtomicU64::new(0);
 pub static RENDER_PROBE_CALLS: AtomicUsize = AtomicUsize::new(0);
 pub static RENDER_COMPILE_CALLS: AtomicUsize = AtomicUsize::new(0);
+static NEXT_ARCHIVE_HANDLE: AtomicU64 = AtomicU64::new(0xC100);
 
 #[unsafe(export_name = "WMTGetOSVersion")]
 extern "C-unwind" fn fake_wmt_get_os_version(major: *mut u64, minor: *mut u64, patch: *mut u64) {
@@ -143,16 +146,17 @@ extern "C-unwind" fn fake_new_binary_archive(
         // SAFETY: `err_out` is a writable stack pointer.
         unsafe { *err_out = 0 };
     }
-    0xC100
+    NEXT_ARCHIVE_HANDLE.fetch_add(1, Ordering::Relaxed)
 }
 
 #[unsafe(export_name = "MTLBinaryArchive_serialize")]
 extern "C-unwind" fn fake_binary_archive_serialize(
-    _archive: u64,
+    archive: u64,
     url: *const c_char,
     err_out: *mut u64,
 ) {
     BINARY_ARCHIVE_SERIALIZE_CALLS.fetch_add(1, Ordering::Relaxed);
+    LAST_SERIALIZED_ARCHIVE_HANDLE.store(archive, Ordering::Relaxed);
     if SIMULATE_ARCHIVE_SERIALIZE_ERROR.load(Ordering::Relaxed) {
         if !err_out.is_null() {
             // SAFETY: `err_out` is a writable stack pointer.
@@ -250,4 +254,139 @@ fn vtables_have_the_cpp_slot_counts() {
     assert_eq!(size_of::<D3D12CommandListExt1Vtbl>(), 6 * PTR);
     assert_eq!(size_of::<D3D12TemporalScalerVtbl>(), 3 * PTR);
     assert_eq!(size_of::<IMTLSwapChainFactoryVtbl>(), 4 * PTR);
+}
+
+#[test]
+fn binary_archive_incremental_delta_shards_never_reserialize_loaded_archive() {
+    use std::sync::Arc;
+
+    use winemetal_wire::{
+        WMT_COLOR_WRITE_MASK_ALL, WMT_PIXEL_FORMAT_RGBA8_UNORM, WMTRenderPipelineInfo,
+    };
+
+    let _guard = dxmt_util::sync::lock(&ARCHIVE_TEST_LOCK);
+
+    let dir = std::env::temp_dir().join(format!("dxmt-ba-delta-test-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create test temp dir");
+    let archive_base = dir.join("delta_test.bin");
+    let archive_str = archive_base.to_str().expect("utf8 path").to_owned();
+
+    let seed = crate::shader_cache::digest_seed(&[0x33; 20]);
+    let mixed = (seed ^ (seed >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    let shard_idx = usize::try_from(mixed % (crate::shader_cache::ARCHIVE_SHARDS as u64)).unwrap();
+    let shard0_path = dir.join(format!("delta_test_s{shard_idx:02}.bin"));
+    let shard1_path = dir.join(format!("delta_test_s{shard_idx:02}_d1.bin"));
+
+    // SAFETY: `WMTRenderPipelineInfo` is a POD C struct of plain integers/pointers.
+    let mut info: WMTRenderPipelineInfo = unsafe { core::mem::zeroed() };
+    info.vertex_function = 0x1001;
+    info.fragment_function = 0x1002;
+    info.rasterization_enabled = 1;
+    info.colors[0].pixel_format = WMT_PIXEL_FORMAT_RGBA8_UNORM;
+    info.colors[0].write_mask = WMT_COLOR_WRITE_MASK_ALL;
+
+    SIMULATE_ARCHIVE_SERIALIZE_ERROR.store(false, Ordering::Relaxed);
+    SIMULATE_ARCHIVE_PROBE_MISS.store(true, Ordering::Relaxed);
+    BINARY_ARCHIVE_SERIALIZE_CALLS.store(0, Ordering::Relaxed);
+    RENDER_PROBE_CALLS.store(0, Ordering::Relaxed);
+    RENDER_COMPILE_CALLS.store(0, Ordering::Relaxed);
+    LAST_SERIALIZED_ARCHIVE_HANDLE.store(0, Ordering::Relaxed);
+
+    // Run 1: empty cache skips probe, compiles into fresh staging, and writes `sXX.bin`.
+    let ba1 = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD011, &archive_str)
+        .expect("run 1 open_at_path succeeds");
+    let staging1 = ba1.shard(seed).staging_handle();
+    assert_eq!(ba1.shard(seed).lookup_handles().1, 0);
+
+    let mut dev1 = super::device::Device::new_dummy();
+    dev1.binary_archive = Some(Arc::clone(&ba1));
+    let mut err = 0_u64;
+    assert_eq!(
+        dev1.create_render_pso(0xD011, &info, seed, &mut err),
+        0xA100
+    );
+    assert_eq!(err, 0);
+    assert_eq!(RENDER_PROBE_CALLS.load(Ordering::Relaxed), 0);
+    assert_eq!(RENDER_COMPILE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
+        staging1
+    );
+
+    let (arr1, len1) = ba1.shard(seed).lookup_handles();
+    assert_eq!(len1, 1);
+    assert_eq!(arr1[0], staging1);
+
+    ba1.flush_all(true);
+    assert_eq!(BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed), 1);
+    assert_eq!(
+        LAST_SERIALIZED_ARCHIVE_HANDLE.load(Ordering::Relaxed),
+        staging1
+    );
+    assert!(!ba1.shard(seed).is_poisoned());
+    assert!(shard0_path.exists());
+    assert!(!shard1_path.exists());
+
+    // Run 2: reopens `sXX.bin` read-only (`loaded`), creates fresh `staging2`, and writes new
+    // incremental PSOs into `sXX_d1.bin` with 0 errors without re-serializing the loaded archive.
+    let ba2 = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD011, &archive_str)
+        .expect("run 2 open_at_path succeeds");
+    let staging2 = ba2.shard(seed).staging_handle();
+    assert_ne!(staging2, staging1);
+    let (arr2_before, len2_before) = ba2.shard(seed).lookup_handles();
+    assert_eq!(len2_before, 1);
+    let loaded0 = arr2_before[0];
+    assert_ne!(loaded0, staging2);
+
+    let mut dev2 = super::device::Device::new_dummy();
+    dev2.binary_archive = Some(Arc::clone(&ba2));
+    assert_eq!(
+        dev2.create_render_pso(0xD011, &info, seed, &mut err),
+        0xA100
+    );
+    assert_eq!(err, 0);
+    assert_eq!(RENDER_PROBE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(RENDER_COMPILE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        LAST_RENDER_COMPILE_ARCHIVE.load(Ordering::Relaxed),
+        staging2
+    );
+
+    let (arr2_after, len2_after) = ba2.shard(seed).lookup_handles();
+    assert_eq!(len2_after, 2);
+    assert_eq!(arr2_after[0], staging2);
+    assert_eq!(arr2_after[1], loaded0);
+
+    ba2.flush_all(true);
+    assert_eq!(BINARY_ARCHIVE_SERIALIZE_CALLS.load(Ordering::Relaxed), 2);
+    assert_eq!(
+        LAST_SERIALIZED_ARCHIVE_HANDLE.load(Ordering::Relaxed),
+        staging2
+    );
+    assert!(!ba2.shard(seed).is_poisoned());
+    assert!(shard0_path.exists());
+    assert!(shard1_path.exists());
+
+    // Run 3: reopens both `sXX.bin` and `sXX_d1.bin` read-only and hits both on Step 1 probe.
+    SIMULATE_ARCHIVE_PROBE_MISS.store(false, Ordering::Relaxed);
+    let ba3 = crate::shader_cache::BinaryArchiveCache::open_at_path(0xD011, &archive_str)
+        .expect("run 3 open_at_path succeeds");
+    let staging3 = ba3.shard(seed).staging_handle();
+    let (arr3, len3) = ba3.shard(seed).lookup_handles();
+    assert_eq!(len3, 2);
+    assert_ne!(arr3[0], staging3);
+    assert_ne!(arr3[1], staging3);
+
+    let mut dev3 = super::device::Device::new_dummy();
+    dev3.binary_archive = Some(Arc::clone(&ba3));
+    assert_eq!(
+        dev3.create_render_pso(0xD011, &info, seed, &mut err),
+        0xA100
+    );
+    assert_eq!(err, 0);
+    assert_eq!(RENDER_PROBE_CALLS.load(Ordering::Relaxed), 3);
+    assert_eq!(RENDER_COMPILE_CALLS.load(Ordering::Relaxed), 2);
+
+    let _ = std::fs::remove_dir_all(&dir);
 }

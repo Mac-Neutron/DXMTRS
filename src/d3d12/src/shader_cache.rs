@@ -757,6 +757,9 @@ fn host_fs_path(path: &str) -> String {
 /// Number of independent `MTLBinaryArchive` shards used to avoid Apple's LMDB ~221 MiB cap.
 pub const ARCHIVE_SHARDS: usize = 16;
 
+/// Maximum number of incremental delta files (`_d1.bin`..=`_d3.bin`) per shard.
+pub const MAX_ARCHIVE_DELTAS: usize = 3;
+
 /// Extracts a deterministic 64-bit seed from the first 8 bytes of a 20-byte SHA-1 digest.
 #[must_use]
 pub const fn digest_seed(d: &[u8; 20]) -> u64 {
@@ -768,27 +771,41 @@ fn shard_path(base_path: &str, shard: usize) -> String {
     format!("{stem}_s{shard:02}.bin")
 }
 
-fn open_or_create_archive(mtl_device_handle: u64, path: &str) -> Option<Obj> {
+fn delta_shard_path(shard_path: &str, delta_idx: usize) -> String {
+    if delta_idx == 0 {
+        shard_path.to_owned()
+    } else {
+        let stem = shard_path.strip_suffix(".bin").unwrap_or(shard_path);
+        format!("{stem}_d{delta_idx}.bin")
+    }
+}
+
+fn load_existing_archive(mtl_device_handle: u64, path: &str) -> Option<Obj> {
     let c_path = CString::new(path).ok()?;
     let fs_path = host_fs_path(path);
-    if std::path::Path::new(&fs_path).exists() {
-        let mut err_handle = 0_u64;
-        // SAFETY: `mtl_device_handle` is a live `MTLDevice`; `c_path` and `err_handle` are valid.
-        let raw = unsafe {
-            MTLDevice_newBinaryArchive(mtl_device_handle, c_path.as_ptr(), &raw mut err_handle)
-        };
-        // SAFETY: adopts +1 reference returned via `err_handle`, if any.
-        let err_obj = unsafe { Obj::adopt(err_handle) };
-        // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
-        if let Some(loaded) = unsafe { Obj::adopt(raw) } {
-            return Some(loaded);
-        }
-        let msg = err_obj
-            .as_ref()
-            .map_or_else(String::new, library::description);
-        crate::warn!("Failed to open MTLBinaryArchive at {path}: {msg}");
-        let _ = std::fs::remove_file(&fs_path);
+    if !std::path::Path::new(&fs_path).exists() {
+        return None;
     }
+    let mut err_handle = 0_u64;
+    // SAFETY: `mtl_device_handle` is a live `MTLDevice`; `c_path` and `err_handle` are valid.
+    let raw = unsafe {
+        MTLDevice_newBinaryArchive(mtl_device_handle, c_path.as_ptr(), &raw mut err_handle)
+    };
+    // SAFETY: adopts +1 reference returned via `err_handle`, if any.
+    let err_obj = unsafe { Obj::adopt(err_handle) };
+    // SAFETY: adopts +1 reference returned by `MTLDevice_newBinaryArchive`, if any.
+    if let Some(loaded) = unsafe { Obj::adopt(raw) } {
+        return Some(loaded);
+    }
+    let msg = err_obj
+        .as_ref()
+        .map_or_else(String::new, library::description);
+    crate::warn!("Failed to open MTLBinaryArchive at {path}: {msg}");
+    let _ = std::fs::remove_file(&fs_path);
+    None
+}
+
+fn create_empty_archive(mtl_device_handle: u64) -> Option<Obj> {
     let mut empty_err = 0_u64;
     // SAFETY: `mtl_device_handle` is a live `MTLDevice` and `empty_err` is a stack out-pointer.
     let raw_empty =
@@ -823,8 +840,9 @@ static ARCHIVE_REGISTRY: LazyLock<Mutex<ArchiveRegistryMap>> =
 
 /// One `RwLock`-protected shard of [`BinaryArchiveCache`].
 pub struct ArchiveShard {
-    archive: Obj,
-    path: String,
+    loaded: Vec<Obj>,
+    staging: Obj,
+    write_path: String,
     rw: RwLock<()>,
     dirty_entries: AtomicU32,
     serialize_poisoned: AtomicBool,
@@ -832,10 +850,37 @@ pub struct ArchiveShard {
 }
 
 impl ArchiveShard {
-    /// Raw handle of the underlying `MTLBinaryArchive`.
+    /// Raw handle of the fresh writable staging `MTLBinaryArchive` used for serialization.
+    #[must_use]
+    pub const fn staging_handle(&self) -> u64 {
+        self.staging.handle()
+    }
+
+    /// Raw handle of the shard's writable `MTLBinaryArchive` (alias for [`Self::staging_handle`]).
     #[must_use]
     pub const fn archive_handle(&self) -> u64 {
-        self.archive.handle()
+        self.staging.handle()
+    }
+
+    /// Returns the `MTLBinaryArchive` lookup handles and active length for this shard.
+    ///
+    /// Includes `staging` first when `dirty_entries > 0`, followed by all immutable loaded
+    /// disk archives.
+    #[must_use]
+    pub fn lookup_handles(&self) -> ([u64; MAX_ARCHIVE_DELTAS + 2], usize) {
+        let mut arr = [0_u64; MAX_ARCHIVE_DELTAS + 2];
+        let mut len = 0_usize;
+        if self.dirty_entries.load(Ordering::Acquire) > 0 {
+            arr[len] = self.staging.handle();
+            len += 1;
+        }
+        for obj in &self.loaded {
+            if len < arr.len() {
+                arr[len] = obj.handle();
+                len += 1;
+            }
+        }
+        (arr, len)
     }
 
     /// Returns `true` if `MTLBinaryArchive_serialize` previously failed on this shard.
@@ -889,13 +934,14 @@ impl ArchiveShard {
         }
         let seq = meta.0;
         meta.0 = seq.wrapping_add(1);
-        let tmp_path = format!("{}.tmp.{}.{}", self.path, std::process::id(), seq);
+        let tmp_path = format!("{}.tmp.{}.{}", self.write_path, std::process::id(), seq);
         if let Ok(c_tmp) = CString::new(tmp_path.as_str()) {
             let mut err_handle = 0_u64;
-            // SAFETY: `self.archive` is a live `MTLBinaryArchive`; `c_tmp` and `err_handle` are valid.
+            // SAFETY: `self.staging` is a live `MTLBinaryArchive`; `c_tmp` and `err_handle` are
+            // valid.
             unsafe {
                 MTLBinaryArchive_serialize(
-                    self.archive.handle(),
+                    self.staging.handle(),
                     c_tmp.as_ptr(),
                     &raw mut err_handle,
                 );
@@ -903,7 +949,7 @@ impl ArchiveShard {
             // SAFETY: adopts +1 reference returned via `err_handle`, if any.
             let err_obj = unsafe { Obj::adopt(err_handle) };
             let tmp_fs = host_fs_path(&tmp_path);
-            let dst_fs = host_fs_path(&self.path);
+            let dst_fs = host_fs_path(&self.write_path);
             if let Some(err) = err_obj {
                 crate::warn!(
                     "Failed to serialize MTLBinaryArchive: {}",
@@ -979,11 +1025,24 @@ impl BinaryArchiveCache {
         let mut shards = Vec::with_capacity(ARCHIVE_SHARDS);
         let now = std::time::Instant::now();
         for s in 0..ARCHIVE_SHARDS {
-            let path = shard_path(base_path, s);
-            let archive = open_or_create_archive(mtl_device_handle, &path)?;
+            let base_shard = shard_path(base_path, s);
+            let mut loaded = Vec::new();
+            let mut write_path: Option<String> = None;
+            for delta_idx in 0..=MAX_ARCHIVE_DELTAS {
+                let p = delta_shard_path(&base_shard, delta_idx);
+                if let Some(obj) = load_existing_archive(mtl_device_handle, &p) {
+                    loaded.push(obj);
+                } else if write_path.is_none() {
+                    write_path = Some(p);
+                }
+            }
+            let write_path =
+                write_path.unwrap_or_else(|| delta_shard_path(&base_shard, MAX_ARCHIVE_DELTAS));
+            let staging = create_empty_archive(mtl_device_handle)?;
             shards.push(ArchiveShard {
-                archive,
-                path,
+                loaded,
+                staging,
+                write_path,
                 rw: RwLock::new(()),
                 dirty_entries: AtomicU32::new(0),
                 serialize_poisoned: AtomicBool::new(false),

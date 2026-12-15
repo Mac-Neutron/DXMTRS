@@ -296,9 +296,13 @@ fn fold_clear_into_render(c: &ClearEncoderData, r: &mut RenderEncoderData, apply
             let count = usize::from(r.base.write_count);
             if count >= r.base.writes.len() {
                 r.base.writes_unknown = true;
-            } else if !r.base.writes[..count].contains(&key) {
-                r.base.writes[count] = key;
-                r.base.write_count += 1;
+                r.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
+            } else {
+                r.base.write_scope |= WMT_BARRIER_SCOPE_TEXTURES;
+                if !r.base.writes[..count].contains(&key) {
+                    r.base.writes[count] = key;
+                    r.base.write_count += 1;
+                }
             }
         }
         return true;
@@ -478,7 +482,7 @@ impl Allocator {
         if already_written {
             self.compute_memory_barrier(scope);
         }
-        self.writes(resource);
+        self.writes_scoped(resource, scope);
     }
 
     fn encode_render_pre_cmd<T>(&mut self, cmd: T) -> *mut T {
@@ -871,10 +875,8 @@ impl Allocator {
         }
     }
 
-    /// Marks `resource` as written by the current encoder (`Writes`,
-    ///
-    /// `d3d12_command_allocator.hpp:334`).
-    pub fn writes(&mut self, resource: *const c_void) {
+    /// Marks `resource` as written by the current encoder with `scope` (`WMT_BARRIER_SCOPE_*`).
+    pub fn writes_scoped(&mut self, resource: *const c_void, scope: u8) {
         if self.encoder_current.is_null() {
             return;
         }
@@ -887,13 +889,25 @@ impl Allocator {
         let count = usize::from(enc.write_count);
         if resource.is_null() || count == enc.writes.len() {
             enc.writes_unknown = true;
+            enc.write_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
             return;
         }
+        enc.write_scope |= scope;
         if enc.writes[..count].contains(&resource) {
             return;
         }
         enc.writes[count] = resource;
         enc.write_count += 1;
+    }
+
+    /// Marks `resource` as written by the current encoder (`Writes`,
+    ///
+    /// `d3d12_command_allocator.hpp:334`).
+    pub fn writes(&mut self, resource: *const c_void) {
+        self.writes_scoped(
+            resource,
+            WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+        );
     }
 
     /// Retains `texture` until the allocator is reset (`KeepTexture`,
@@ -1339,7 +1353,7 @@ impl SimpleCommandContext for Allocator {
         let mut base = EncoderData::new(EncoderType::Compute, 0);
         base.barriers = barriers;
         base.barriers_last = barriers;
-        base.writes_unknown = false;
+        base.clear_known_writes();
         let init = ComputeEncoderData {
             base,
             cmd_head: winemetal_wire::WmtcmdComputeNop {
@@ -1502,7 +1516,7 @@ impl SimpleCommandContext for Allocator {
         let mut base = EncoderData::new(EncoderType::Render, 0);
         base.barriers = barriers;
         base.barriers_last = barriers;
-        base.writes_unknown = false;
+        base.clear_known_writes();
         let init = RenderEncoderData {
             base,
             colors: Default::default(),
@@ -1567,7 +1581,10 @@ impl SimpleCommandContext for Allocator {
         view: TextureViewKey,
         depth_plane: u32,
     ) {
-        self.writes(Arc::as_ptr(texture).cast::<c_void>());
+        self.writes_scoped(
+            Arc::as_ptr(texture).cast::<c_void>(),
+            WMT_BARRIER_SCOPE_TEXTURES,
+        );
         let idx = usize::try_from(index).unwrap_or(0);
         // SAFETY: `self.encoder_current` is a `RenderEncoderData` initialized by `start_render_pass`.
         let enc = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
@@ -1598,7 +1615,10 @@ impl SimpleCommandContext for Allocator {
         view: TextureViewKey,
         dsv_flag: u32,
     ) {
-        self.writes(Arc::as_ptr(texture).cast::<c_void>());
+        self.writes_scoped(
+            Arc::as_ptr(texture).cast::<c_void>(),
+            WMT_BARRIER_SCOPE_TEXTURES,
+        );
         // SAFETY: `self.encoder_current` is a `RenderEncoderData` initialized by `start_render_pass`.
         let enc = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
         let view_ref = TextureViewRef::from_texture(texture, view);

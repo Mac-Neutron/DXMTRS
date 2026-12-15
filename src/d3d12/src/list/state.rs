@@ -16,8 +16,9 @@ use dxmt_core::{
 };
 use dxmt_util::private_data;
 use winemetal_wire::{
-    WMT_INDEX_TYPE_U_INT16, WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE,
-    WMT_STORE_ACTION_STORE, WMTScissorRect, WMTViewport,
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_INDEX_TYPE_U_INT16,
+    WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_STORE, WMTScissorRect,
+    WMTViewport,
 };
 
 use crate::{
@@ -274,8 +275,10 @@ fn record_pass_write(render_pass: &mut RenderEncoderData, resource: *const c_voi
     let count = usize::from(render_pass.base.write_count);
     if count >= render_pass.base.writes.len() {
         render_pass.base.writes_unknown = true;
+        render_pass.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES;
         return;
     }
+    render_pass.base.write_scope |= WMT_BARRIER_SCOPE_TEXTURES;
     if render_pass.base.writes[..count].contains(&resource) {
         return;
     }

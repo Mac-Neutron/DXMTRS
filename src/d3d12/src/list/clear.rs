@@ -15,8 +15,9 @@ use dxmt_core::{
     settings::{Flags, settings},
 };
 use winemetal_wire::{
-    WMT_LOAD_ACTION_DONT_CARE, WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_MULTISAMPLE_RESOLVE,
-    WMT_STORE_ACTION_STORE, WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_TYPE2D,
+    WMT_BARRIER_SCOPE_TEXTURES, WMT_LOAD_ACTION_DONT_CARE, WMT_STORE_ACTION_DONT_CARE,
+    WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
+    WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_TYPE2D,
     WMT_TEXTURE_USAGE_SHADER_WRITE, WMTClearColor, WMTScissorRect, original_format,
 };
 
@@ -163,7 +164,7 @@ pub unsafe fn clear_depth_stencil_view(
     let mut base = EncoderData::new(EncoderType::Clear, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let init = ClearEncoderData {
         base,
         color: WMTClearColor {
@@ -186,7 +187,10 @@ pub unsafe fn clear_depth_stencil_view(
     // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `ClearEncoderData`.
     unsafe { ptr::write(ptr, init) };
     alloc.encoder_current = ptr.cast::<EncoderData>();
-    alloc.writes(Arc::as_ptr(&texture).cast::<c_void>());
+    alloc.writes_scoped(
+        Arc::as_ptr(&texture).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
     alloc.invalidate_current_pass();
 }
 
@@ -281,7 +285,7 @@ pub unsafe fn clear_render_target_view(
     let mut base = EncoderData::new(EncoderType::Clear, 0);
     base.barriers = barriers;
     base.barriers_last = barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let mut clear_color = WMTClearColor {
         r: f64::from(color[0]),
         g: f64::from(color[1]),
@@ -306,7 +310,10 @@ pub unsafe fn clear_render_target_view(
     // SAFETY: `ptr` points to freshly allocated aligned CPU heap storage for `ClearEncoderData`.
     unsafe { ptr::write(ptr, init) };
     alloc.encoder_current = ptr.cast::<EncoderData>();
-    alloc.writes(Arc::as_ptr(&texture).cast::<c_void>());
+    alloc.writes_scoped(
+        Arc::as_ptr(&texture).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
     alloc.invalidate_current_pass();
 }
 
@@ -1163,7 +1170,7 @@ pub unsafe fn end_render_pass(this: *mut c_void) {
             }
         }
         for (tex_ptr, tex) in inline_writes {
-            alloc.writes(tex_ptr);
+            alloc.writes_scoped(tex_ptr, WMT_BARRIER_SCOPE_TEXTURES);
             alloc.keep_texture(tex);
         }
         alloc.invalidate_current_pass();

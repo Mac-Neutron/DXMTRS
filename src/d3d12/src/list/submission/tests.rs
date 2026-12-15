@@ -60,6 +60,7 @@ fn fields_as_cpp() {
             kind: crate::encoder::BarrierEventKind::Opaque {
                 opacity: BarrierOpacity::UavBarrier,
             },
+            compute_scope: 0,
         });
 
     // First `finish` succeeds and marks the submission closed; a second `finish` returns `E_FAIL`.
@@ -127,6 +128,7 @@ fn command_list_reset_clears_barrier_aliasing_and_barrier_events_across_frame_re
             kind: crate::encoder::BarrierEventKind::Opaque {
                 opacity: BarrierOpacity::Aliasing,
             },
+            compute_scope: 0,
         });
     // SAFETY: `list` is open and valid.
     assert_eq!(unsafe { state::close((&raw mut *list).cast()) }, S_OK);
@@ -167,6 +169,7 @@ fn command_list_reset_clears_barrier_aliasing_and_barrier_events_across_frame_re
                 key: key_a,
                 simultaneous: false,
             },
+            compute_scope: 0,
         });
     // SAFETY: `list` is open and valid.
     assert_eq!(unsafe { state::close((&raw mut *list).cast()) }, S_OK);

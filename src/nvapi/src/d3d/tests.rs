@@ -377,3 +377,23 @@ fn reflex_query_disabled_when_d3d12_or_streamline_loaded_unless_forced() {
     // Non-Reflex D3D entry points remain unaffected even when Reflex query is disabled.
     assert!(!query_with(0x4b70_8b54, false).is_null());
 }
+
+#[test]
+fn d3d12_is_extn_op_code_supported_returns_ok_and_writes_zero() {
+    let ptr = query(0x3dfa_cec8);
+    assert!(!ptr.is_null());
+    // SAFETY: `query(0x3dfa_cec8)` returns `is_extn_op_code_supported` with `extern "C"` ABI.
+    let func = unsafe {
+        core::mem::transmute::<*mut c_void, extern "C" fn(*mut c_void, u32, *mut u8) -> i32>(ptr)
+    };
+    let mut supported = 1_u8;
+    assert_eq!(
+        func(
+            core::ptr::null_mut(),
+            EXTN_OP_UINT64_ATOMIC,
+            &raw mut supported
+        ),
+        OK
+    );
+    assert_eq!(supported, 0);
+}

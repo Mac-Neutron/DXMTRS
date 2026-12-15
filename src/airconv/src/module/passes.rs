@@ -1,7 +1,8 @@
 //! airconv's function passes, which the pass pipeline runs where its text names them.
 //!
-//! `Lower16BitTexReadPass`, `SimdgroupImplicitMemBarrierPass`, `PromoteSmallAllocaPass`, and
-//! `LegalizeI1VectorBitcastPass` run inside LLVM's pass manager via [`table`] (`LLVMAIRRunPasses`).
+//! `Lower16BitTexReadPass`, `SimdgroupImplicitMemBarrierPass`, `PromoteSmallAllocaPass`,
+//! `LegalizeI1VectorBitcastPass`, and `LowerFastMathIntrinsicsPass` run inside LLVM's pass manager
+//! via [`table`] (`LLVMAIRRunPasses`).
 
 use core::{
     cmp::Ordering,
@@ -9,7 +10,7 @@ use core::{
     ptr,
 };
 
-use crate::llvm::{sys, value_name};
+use crate::llvm::{FastMath, sys, value_name};
 
 /// The 16-bit read pass's name in the pipeline's text, as LLVM printed the C++ class.
 pub const LOWER_16BIT_TEXREAD: &str = "air::Lower16BitTexReadPass";
@@ -19,6 +20,8 @@ pub const SIMDGROUP_IMPLICIT_MEMBARRIER: &str = "air::SimdgroupImplicitMemBarrie
 pub const PROMOTE_SMALL_ALLOCA: &str = "air::PromoteSmallAllocaPass";
 /// The `i1`-vector bitcast legalization pass's name in the pipeline's text.
 pub const LEGALIZE_I1_VECTOR_BITCAST: &str = "air::LegalizeI1VectorBitcastPass";
+/// The fast-math intrinsic lowering pass's name in the pipeline's text.
+pub const LOWER_FAST_MATH_INTRINSICS: &str = "air::LowerFastMathIntrinsicsPass";
 
 /// `MemFlags::Threadgroup`, the barrier's first argument.
 const THREADGROUP_MEM_FLAGS: u64 = 2;
@@ -27,7 +30,7 @@ const THREADGROUP_ADDRESS_SPACE: u32 = 3;
 
 /// The registered airconv function passes, as the pipeline's parser is told of them.
 #[must_use]
-pub fn table() -> [sys::AirFunctionPass; 4] {
+pub fn table() -> [sys::AirFunctionPass; 5] {
     [
         sys::AirFunctionPass {
             name: LOWER_16BIT_TEXREAD.as_ptr().cast(),
@@ -51,6 +54,12 @@ pub fn table() -> [sys::AirFunctionPass; 4] {
             name: LEGALIZE_I1_VECTOR_BITCAST.as_ptr().cast(),
             name_len: LEGALIZE_I1_VECTOR_BITCAST.len(),
             run: run_legalize_i1_vector_bitcast,
+            ctx: ptr::null_mut(),
+        },
+        sys::AirFunctionPass {
+            name: LOWER_FAST_MATH_INTRINSICS.as_ptr().cast(),
+            name_len: LOWER_FAST_MATH_INTRINSICS.len(),
+            run: run_lower_fast_math_intrinsics,
             ctx: ptr::null_mut(),
         },
     ]
@@ -86,6 +95,14 @@ extern "C" fn run_legalize_i1_vector_bitcast(
     _analyses: sys::AirFunctionAnalysesRef,
 ) -> sys::Bool {
     legalize_i1_vector_bitcast(function).into()
+}
+
+extern "C" fn run_lower_fast_math_intrinsics(
+    _ctx: *mut c_void,
+    function: sys::ValueRef,
+    _analyses: sys::AirFunctionAnalysesRef,
+) -> sys::Bool {
+    lower_fast_math_intrinsics(function).into()
 }
 
 /// The type of `value`, a live value of the function a pass was handed.
@@ -1251,6 +1268,249 @@ fn legalize_i1_vector_bitcast(function: sys::ValueRef) -> bool {
         });
         if !erased_any {
             break;
+        }
+    }
+
+    // SAFETY: `builder` was created above and is disposed once.
+    unsafe { sys::dispose_builder(builder) };
+    changed
+}
+
+/// Intrinsic name for `air.fast_divide.{f32,v2f32,v3f32,v4f32}`, or `None` for other types.
+fn fast_divide_name(ty: sys::TypeRef) -> Option<&'static CStr> {
+    // SAFETY: `ty` is a live type in the module's context.
+    match unsafe { sys::get_type_kind(ty) } {
+        sys::FLOAT_TYPE_KIND => Some(c"air.fast_divide.f32"),
+        sys::VECTOR_TYPE_KIND => {
+            // SAFETY: `ty` is a vector type.
+            let elem = unsafe { sys::get_element_type(ty) };
+            // SAFETY: `elem` is a live type in the module's context.
+            if unsafe { sys::get_type_kind(elem) } != sys::FLOAT_TYPE_KIND {
+                return None;
+            }
+            // SAFETY: `ty` is a fixed vector type.
+            match unsafe { sys::get_vector_size(ty) } {
+                2 => Some(c"air.fast_divide.v2f32"),
+                3 => Some(c"air.fast_divide.v3f32"),
+                4 => Some(c"air.fast_divide.v4f32"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Intrinsic name for `air.fma.{f32,f16,v2f32,...,v4f16}`, or `None` for other types.
+fn fma_name(ty: sys::TypeRef) -> Option<&'static CStr> {
+    // SAFETY: `ty` is a live type in the module's context.
+    match unsafe { sys::get_type_kind(ty) } {
+        sys::FLOAT_TYPE_KIND => Some(c"air.fma.f32"),
+        sys::HALF_TYPE_KIND => Some(c"air.fma.f16"),
+        sys::VECTOR_TYPE_KIND => {
+            // SAFETY: `ty` is a vector type.
+            let elem = unsafe { sys::get_element_type(ty) };
+            // SAFETY: `elem` is a live type in the module's context.
+            let elem_kind = unsafe { sys::get_type_kind(elem) };
+            // SAFETY: `ty` is a fixed vector type.
+            let size = unsafe { sys::get_vector_size(ty) };
+            match (elem_kind, size) {
+                (sys::FLOAT_TYPE_KIND, 2) => Some(c"air.fma.v2f32"),
+                (sys::FLOAT_TYPE_KIND, 3) => Some(c"air.fma.v3f32"),
+                (sys::FLOAT_TYPE_KIND, 4) => Some(c"air.fma.v4f32"),
+                (sys::HALF_TYPE_KIND, 2) => Some(c"air.fma.v2f16"),
+                (sys::HALF_TYPE_KIND, 3) => Some(c"air.fma.v3f16"),
+                (sys::HALF_TYPE_KIND, 4) => Some(c"air.fma.v4f16"),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Declares or finds a pure AIR intrinsic in `module` matching `AirBuilder`'s `PURE` attributes.
+fn declare_pure_intrinsic(module: sys::ModuleRef, name: &CStr, ty: sys::TypeRef) -> sys::ValueRef {
+    // SAFETY: `module` is live and `name` is NUL-terminated.
+    let found = unsafe { sys::get_named_function(module, name.as_ptr()) };
+    if !found.is_null() {
+        return found;
+    }
+    // SAFETY: `module` is live.
+    let cx = unsafe { sys::get_module_context(module) };
+    // SAFETY: `module` is live, `name` is NUL-terminated, and `ty` is a function type of `cx`.
+    let function = unsafe { sys::add_function(module, name.as_ptr(), ty) };
+    for attr_name in [
+        &b"mustprogress"[..],
+        b"nofree",
+        b"nosync",
+        b"nounwind",
+        b"willreturn",
+    ] {
+        // SAFETY: `attr_name` holds its length.
+        let kind = unsafe {
+            sys::get_enum_attribute_kind_for_name(attr_name.as_ptr().cast(), attr_name.len())
+        };
+        // SAFETY: `cx` is live and `kind` is an LLVM enum attribute kind.
+        let attribute = unsafe { sys::create_enum_attribute(cx, kind, 0) };
+        // SAFETY: `function` was created in `cx` and `attribute` belongs to `cx`.
+        unsafe { sys::add_attribute_at_index(function, sys::ATTRIBUTE_FUNCTION_INDEX, attribute) };
+    }
+    // `readnone` maps to `memory(none)` (`MemoryEffects::none()` = 0) in LLVM 23.
+    // SAFETY: `"memory"` holds its length.
+    let mem_kind = unsafe { sys::get_enum_attribute_kind_for_name(b"memory".as_ptr().cast(), 6) };
+    // SAFETY: `cx` is live and `mem_kind` is LLVM's `memory` attribute kind.
+    let mem_attr = unsafe { sys::create_enum_attribute(cx, mem_kind, 0) };
+    // SAFETY: `function` was created in `cx` and `mem_attr` belongs to `cx`.
+    unsafe { sys::add_attribute_at_index(function, sys::ATTRIBUTE_FUNCTION_INDEX, mem_attr) };
+    function
+}
+
+/// Whether `v` is a single-use `fmul` with `contract` fast-math flag enabled.
+fn is_contractable_single_use_fmul(v: sys::ValueRef) -> bool {
+    // SAFETY: `v` is a live operand value.
+    if unsafe { sys::is_a_instruction(v) }.is_null() {
+        return false;
+    }
+    // SAFETY: `v` is a live instruction.
+    if unsafe { sys::get_instruction_opcode(v) } != sys::F_MUL {
+        return false;
+    }
+    // SAFETY: `v` is an `FMul` instruction, which supports fast-math flags.
+    if (unsafe { sys::get_fast_math_flags(v) } & FastMath::ALLOW_CONTRACT.bits()) == 0 {
+        return false;
+    }
+    // SAFETY: `v` is a live value.
+    let first_use = unsafe { sys::get_first_use(v) };
+    // SAFETY: `first_use` is valid when non-null.
+    !first_use.is_null() && unsafe { sys::get_next_use(first_use) }.is_null()
+}
+
+/// Builds `fneg v` at `builder`'s current position and copies `fmf` if it is an instruction.
+fn build_fneg_with_fmf(builder: sys::BuilderRef, v: sys::ValueRef, fmf: u32) -> sys::ValueRef {
+    // SAFETY: `builder` is positioned and `v` is a floating-point value of its context.
+    let neg = unsafe { sys::build_f_neg(builder, v, c"".as_ptr()) };
+    // SAFETY: `neg` is a live value of the module's context.
+    if !unsafe { sys::is_a_instruction(neg) }.is_null()
+        // SAFETY: `neg` is a live instruction.
+        && unsafe { sys::can_value_use_fast_math_flags(neg) } != 0
+    {
+        // SAFETY: `neg` is an instruction supporting fast-math flags.
+        unsafe { sys::air_copy_fast_math_flags(neg, fmf) };
+    }
+    neg
+}
+
+/// `LowerFastMathIntrinsicsPass`: lowers fast `fdiv` and contractable `fmul + fadd`/`fsub`.
+///
+/// Rewrites fast `fdiv` to `@air.fast_divide.*` and single-use contractable `fmul` + `fadd` or
+/// `fsub` trees to `@air.fma.*`. Answers whether the function changed.
+fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
+    // SAFETY: `function` is a live function.
+    let module = unsafe { sys::get_global_parent(function) };
+    // SAFETY: `function` is a live value.
+    let cx = unsafe { sys::get_type_context(type_of(function)) };
+    // SAFETY: `cx` is a live context; `builder` is disposed below.
+    let builder = unsafe { sys::create_builder_in_context(cx) };
+    let mut changed = false;
+    let mut to_erase = Vec::new();
+
+    for_each_instruction(function, |inst| {
+        // SAFETY: `inst` is a live instruction.
+        let opcode = unsafe { sys::get_instruction_opcode(inst) };
+        if !matches!(opcode, sys::F_DIV | sys::F_ADD | sys::F_SUB) {
+            return;
+        }
+        // SAFETY: `inst` is a live instruction.
+        if unsafe { sys::can_value_use_fast_math_flags(inst) } == 0 {
+            return;
+        }
+        // SAFETY: `inst` supports fast-math flags.
+        let fmf = unsafe { sys::get_fast_math_flags(inst) };
+        let ty = type_of(inst);
+
+        if opcode == sys::F_DIV {
+            if (fmf & FastMath::ALLOW_RECIPROCAL.bits()) == 0 {
+                return;
+            }
+            let Some(name) = fast_divide_name(ty) else {
+                return;
+            };
+            let mut params = [ty, ty];
+            // SAFETY: `ty` is a live type of `cx`; `params` has length 2.
+            let fn_ty = unsafe { sys::function_type(ty, params.as_mut_ptr(), 2, 0) };
+            let callee = declare_pure_intrinsic(module, name, fn_ty);
+            // SAFETY: `builder` is live and `inst` is in a block.
+            unsafe { sys::position_builder_before(builder, inst) };
+            let mut args = [operand(inst, 0), operand(inst, 1)];
+            // SAFETY: `builder` is positioned, `callee` has type `fn_ty`, and `args` has length 2.
+            let call = unsafe {
+                sys::build_call2(builder, fn_ty, callee, args.as_mut_ptr(), 2, c"".as_ptr())
+            };
+            // SAFETY: `call` is a floating-point call instruction.
+            unsafe { sys::air_copy_fast_math_flags(call, fmf) };
+            // SAFETY: `inst` and `call` have identical type `ty`.
+            unsafe { sys::replace_all_uses_with(inst, call) };
+            to_erase.push(inst);
+            changed = true;
+            return;
+        }
+
+        if (fmf & FastMath::ALLOW_CONTRACT.bits()) == 0 {
+            return;
+        }
+        let Some(name) = fma_name(ty) else {
+            return;
+        };
+        let lhs = operand(inst, 0);
+        let rhs = operand(inst, 1);
+        let (a, b, c, mul) = if opcode == sys::F_ADD {
+            if is_contractable_single_use_fmul(lhs) {
+                // SAFETY: `builder` is live and `inst` is in a block.
+                unsafe { sys::position_builder_before(builder, inst) };
+                (operand(lhs, 0), operand(lhs, 1), rhs, lhs)
+            } else if is_contractable_single_use_fmul(rhs) {
+                // SAFETY: `builder` is live and `inst` is in a block.
+                unsafe { sys::position_builder_before(builder, inst) };
+                (operand(rhs, 0), operand(rhs, 1), lhs, rhs)
+            } else {
+                return;
+            }
+        } else if is_contractable_single_use_fmul(lhs) {
+            // SAFETY: `builder` is live and `inst` is in a block.
+            unsafe { sys::position_builder_before(builder, inst) };
+            let neg_rhs = build_fneg_with_fmf(builder, rhs, fmf);
+            (operand(lhs, 0), operand(lhs, 1), neg_rhs, lhs)
+        } else if is_contractable_single_use_fmul(rhs) {
+            // SAFETY: `builder` is live and `inst` is in a block.
+            unsafe { sys::position_builder_before(builder, inst) };
+            let neg_x = build_fneg_with_fmf(builder, operand(rhs, 0), fmf);
+            (neg_x, operand(rhs, 1), lhs, rhs)
+        } else {
+            return;
+        };
+
+        let mut params = [ty, ty, ty];
+        // SAFETY: `ty` is a live type of `cx`; `params` has length 3.
+        let fn_ty = unsafe { sys::function_type(ty, params.as_mut_ptr(), 3, 0) };
+        let callee = declare_pure_intrinsic(module, name, fn_ty);
+        let mut args = [a, b, c];
+        // SAFETY: `builder` is positioned, `callee` has type `fn_ty`, and `args` has length 3.
+        let call =
+            unsafe { sys::build_call2(builder, fn_ty, callee, args.as_mut_ptr(), 3, c"".as_ptr()) };
+        // SAFETY: `call` is a floating-point call instruction.
+        unsafe { sys::air_copy_fast_math_flags(call, fmf) };
+        // SAFETY: `inst` and `call` have identical type `ty`.
+        unsafe { sys::replace_all_uses_with(inst, call) };
+        to_erase.push(inst);
+        to_erase.push(mul);
+        changed = true;
+    });
+
+    for inst in to_erase {
+        // SAFETY: `inst` is still in `function` until erased below.
+        let unused = unsafe { sys::get_first_use(inst) }.is_null();
+        if unused {
+            // SAFETY: `inst` has no remaining uses.
+            unsafe { sys::instruction_erase_from_parent(inst) };
         }
     }
 

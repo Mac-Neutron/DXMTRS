@@ -71,6 +71,7 @@ const PIPELINE_WAVE3: &str = concat!(
     "air::PromoteSmallAllocaPass,",
     "sroa<modify-cfg>,",
     "instcombine<max-iterations=2;no-verify-fixpoint>,",
+    "reassociate,",
     "correlated-propagation,",
     "gvn,",
     "adce,",
@@ -82,6 +83,7 @@ const PIPELINE_WAVE3: &str = concat!(
     "loop-mssa(licm<allowspeculation>),",
     "loop(loop-deletion),",
     "gvn,",
+    "air::LowerFastMathIntrinsicsPass,",
     "adce,",
     "air::LegalizeI1VectorBitcastPass,air::Lower16BitTexReadPass,air::SimdgroupImplicitMemBarrierPass",
     ")"

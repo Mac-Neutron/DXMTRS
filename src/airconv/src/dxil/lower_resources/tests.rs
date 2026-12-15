@@ -5295,3 +5295,179 @@ fn structured_buffer_does_not_coalesce_across_barrier_or_uav_store() {
     );
     assert!(!store_ir.contains("!invariant.load"), "{store_ir}");
 }
+
+#[test]
+fn metal32_non_fetch_u64_buffer_umin_umax_avoids_atomic64_locks() {
+    use crate::abi::SM50_SHADER_METAL_310;
+
+    let run =
+        |metal_version: u32, kind: u32, op_code: u32, use_result: bool| -> Result<String, Error> {
+            let cx = Context::new();
+            let m = module::initialize(&cx, c"atomic64_u64.air");
+            let tcx = cx.tcx();
+            let types = AirTypes::new(tcx);
+            let bool_ty = tcx.int(1);
+            let byte_ty = tcx.int(8);
+            let int_ty = tcx.int(32);
+            let i64_ty = tcx.int(64);
+            let handle_ty = tcx.ptr(byte_ty, 0);
+            let buf_ptr_ty = tcx.ptr(int_ty, DEVICE);
+
+            let function = ok(m.add_function(
+                b"main",
+                tcx.function(
+                    tcx.void(),
+                    &[buf_ptr_ty, i64_ty, int_ty, i64_ty, tcx.ptr(i64_ty, DEVICE)],
+                    false,
+                ),
+            ));
+            let entry_bb = function.append_block(&cx, c"entry").unwrap();
+            let b = Builder::new(&cx);
+            b.position_at_end(entry_bb);
+            let air = AirBuilder::new(&b, &m, &types, 0);
+
+            let buf_ptr = function.param(tcx, 0).unwrap();
+            let buf_meta = function.param(tcx, 1).unwrap();
+            let idx = function.param(tcx, 2).unwrap();
+            let val = function.param(tcx, 3).unwrap();
+            let out_ptr = function.param(tcx, 4).unwrap();
+            let bindings = StubBindings {
+                buf: Some(buf_ptr),
+                buf_meta: Some(buf_meta),
+                ..StubBindings::default()
+            };
+
+            let create_handle = declare_dx_op(
+                &m,
+                b"dx.op.createHandle",
+                handle_ty,
+                &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+            );
+            let h = b.call(
+                create_handle,
+                &[
+                    cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                    cx.const_int(byte_ty, u64::from(resource_class::UAV), false),
+                    cx.const_int(int_ty, 0, false),
+                    cx.const_int(int_ty, 0, false),
+                    cx.const_int(bool_ty, 0, false),
+                ],
+            );
+            let atomic_fn = declare_dx_op(
+                &m,
+                b"dx.op.atomicBinOp.i64",
+                i64_ty,
+                &[int_ty, handle_ty, int_ty, int_ty, int_ty, int_ty, i64_ty],
+            );
+            let call0 = b.call(
+                atomic_fn,
+                &[
+                    cx.const_int(int_ty, u64::from(op::ATOMIC_BIN_OP), false),
+                    h,
+                    cx.const_int(int_ty, u64::from(op_code), false),
+                    idx,
+                    cx.undef(int_ty),
+                    cx.undef(int_ty),
+                    val,
+                ],
+            );
+            let call1 = b.call(
+                atomic_fn,
+                &[
+                    cx.const_int(int_ty, u64::from(op::ATOMIC_BIN_OP), false),
+                    h,
+                    cx.const_int(int_ty, 6, false),
+                    idx,
+                    cx.undef(int_ty),
+                    cx.undef(int_ty),
+                    val,
+                ],
+            );
+            if use_result {
+                b.aligned_store(call0, out_ptr, 8);
+            }
+            b.ret_void();
+
+            let mut entry = make_entry();
+            entry.kind = kind;
+            entry.resources.clear();
+            entry.resources.push(Resource {
+                id: 0,
+                cls: resource_class::UAV,
+                kind: resource_kind::RAW_BUFFER,
+                space: 0,
+                lower_bound: 0,
+                size: 1,
+                element_type: 0,
+                stride: 0,
+                cbuffer_size: 0,
+                flags: ResourceFlags::NONE,
+                heap_props: [0; 2],
+            });
+            let shader = make_shader(entry);
+            let res = Resources::default();
+            let conv = Converter {
+                air: &air,
+                ir: &b,
+                function,
+                binding: &bindings,
+                res: &res,
+                types: &types,
+                pso_sample_mask: u32::MAX,
+                shader_type: kind,
+                metal_version,
+                geometry: None,
+            };
+            let lowering = Lowering {
+                conv: &conv,
+                dxil: &shader,
+                io: &shader.io,
+                lane_index_arg: shader.lane_index_arg,
+                lane_count_arg: shader.lane_count_arg,
+                entry: &shader.entry,
+                vertex_outputs: None,
+                uav_fences: None,
+                position_slice: None,
+                live_vertex_outputs: [u32::MAX; 4],
+                dead_ps_targets: 0,
+                caches: LowerCaches::default(),
+            };
+            for call in [call0, call1] {
+                // SAFETY: each call is live in `function` and is not reused after `lower`.
+                unsafe { lowering.lower(call) }?;
+            }
+            // SAFETY: `function` is live and handle calls are unused after lowering.
+            unsafe { Lowering::cleanup(function.val().raw()) };
+            assert_module_verified(&m);
+            Ok(String::from_utf8(m.print()).unwrap())
+        };
+
+    let cs_ir = ok(run(SM50_SHADER_METAL_320, shader_kind::COMPUTE, 7, false));
+    assert!(
+        cs_ir.contains("call void @air.atomic.global.max.u.i64(ptr addrspace(1)"),
+        "{cs_ir}"
+    );
+    assert!(
+        cs_ir.contains("call void @air.atomic.global.min.u.i64(ptr addrspace(1)"),
+        "{cs_ir}"
+    );
+    assert!(cs_ir.contains("i32 0, i32 2, i32 0, i1 true)"), "{cs_ir}");
+    assert!(!cs_ir.contains("cmpxchg"), "{cs_ir}");
+
+    let ps_ir = ok(run(SM50_SHADER_METAL_320, shader_kind::PIXEL, 7, false));
+    assert!(
+        ps_ir.contains("call void @air.atomic.global.max.u.i64(ptr addrspace(1)"),
+        "{ps_ir}"
+    );
+    assert_eq!(
+        ps_ir
+            .matches("call i1 @air.simd_is_helper_thread()")
+            .count(),
+        1,
+        "dominator cache must reuse helper_thread across sibling atomics:\n{ps_ir}"
+    );
+
+    assert!(run(SM50_SHADER_METAL_310, shader_kind::COMPUTE, 7, false).is_err());
+    assert!(run(SM50_SHADER_METAL_320, shader_kind::COMPUTE, 7, true).is_err());
+    assert!(run(SM50_SHADER_METAL_320, shader_kind::COMPUTE, 0, false).is_err());
+}

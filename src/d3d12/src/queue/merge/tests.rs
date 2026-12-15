@@ -8,8 +8,9 @@ use dxmt_util::{com::ComObject, private_data::PrivateData};
 use winemetal_sys::{
     Obj,
     wire::{
-        WMT_LOAD_ACTION_CLEAR, WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD,
-        WMT_STORE_ACTION_DONT_CARE, WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
+        WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_LOAD_ACTION_CLEAR,
+        WMT_LOAD_ACTION_DONT_CARE, WMT_LOAD_ACTION_LOAD, WMT_STORE_ACTION_DONT_CARE,
+        WMT_STORE_ACTION_MULTISAMPLE_RESOLVE, WMT_STORE_ACTION_STORE,
         WMT_STORE_ACTION_STORE_AND_MULTISAMPLE_RESOLVE, WMT_TEXTURE_TYPE2D, WMTClearColor,
         WMTRenderPassInfo, WMTTextureInfo,
     },
@@ -33,8 +34,9 @@ use crate::{
         vtbl::ID3D12Resource2Vtbl,
     },
     encoder::{
-        AliasingBarrier, CLEAR_DEPTH_STENCIL, ClearEncoderData, EncoderData, EncoderType,
-        PlacedRange, RenderEncoderData, ResolveEncoderData, Submission, TextureViewRef, clear_slot,
+        AliasingBarrier, BLIT_READS_CAP, CLEAR_DEPTH_STENCIL, ClearEncoderData, EncoderData,
+        EncoderType, PlacedRange, RenderEncoderData, ResolveEncoderData, Submission,
+        TextureViewRef, clear_slot,
     },
     list::{List, barrier::resource_barrier},
     resource::Resource,
@@ -1515,6 +1517,7 @@ fn mip_chain_subresource_transition_preserves_mip0_store() {
             after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
             all_subresources: false,
         },
+        compute_scope: 0,
     });
     sub0.barrier_events.push(BarrierEvent {
         barrier_id: 1,
@@ -1525,6 +1528,7 @@ fn mip_chain_subresource_transition_preserves_mip0_store() {
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,
         },
+        compute_scope: 0,
     });
 
     apply_execute_discards(&[&sub0]);
@@ -1894,6 +1898,7 @@ fn cross_list_trailing_discard_purged_by_transition_barrier() {
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: true,
         },
+        compute_scope: WMT_BARRIER_SCOPE_TEXTURES,
     });
 
     apply_execute_discards(&[&sub0, &sub1]);
@@ -1982,7 +1987,7 @@ fn merge_plan_allows_pre_tail_when_not_order_precise_and_merges_compatible_visib
         // SAFETY: `WmtcmdBlitNop` is a `#[repr(C)]` plain-old-data wire struct valid when zeroed.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: true,
@@ -2084,7 +2089,7 @@ fn multisample_resolve_downgrades_when_overwritten_before_read_and_preserves_whe
         // SAFETY: `WmtcmdBlitNop` is a `#[repr(C)]` POD wire struct valid when zeroed.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -2192,7 +2197,7 @@ fn clear_target_folds_across_non_conflicting_encoders_and_respects_barriers() {
         // SAFETY: `WmtcmdBlitNop` is a `#[repr(C)]` POD wire struct valid when zeroed.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -2256,6 +2261,7 @@ fn clear_target_folds_across_non_conflicting_encoders_and_respects_barriers() {
             after: D3D12_RESOURCE_STATE_RENDER_TARGET,
             all_subresources: false,
         },
+        compute_scope: WMT_BARRIER_SCOPE_TEXTURES,
     });
     // SAFETY: encoder chain and `sub_barrier` are valid.
     let blocked_target = unsafe { clear_target(&raw const clear, 0, &[&sub_barrier]) };
@@ -2535,7 +2541,7 @@ fn plan_blit_and_compute_merge_cross_cl_and_respect_barriers() {
         // SAFETY: POD wire struct.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: (&raw mut noop_cmd1).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -2551,7 +2557,7 @@ fn plan_blit_and_compute_merge_cross_cl_and_respect_barriers() {
         // SAFETY: POD wire struct.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: ptr::null_mut(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -2565,7 +2571,7 @@ fn plan_blit_and_compute_merge_cross_cl_and_respect_barriers() {
         // SAFETY: POD wire struct.
         cmd_head: unsafe { core::mem::zeroed() },
         cmd_tail: (&raw mut noop_cmd2).cast::<WmtcmdBase>(),
-        reads: [ptr::null(); 8],
+        reads: [ptr::null(); BLIT_READS_CAP],
         read_count: 0,
         reads_unknown: false,
         has_query_resolve: false,
@@ -2654,14 +2660,17 @@ fn plan_blit_and_compute_merge_cross_cl_and_respect_barriers() {
     // SAFETY: encoders and submission are valid for the call.
     unsafe { plan.plan_compute_merge(&raw mut comp1, 0, &[&c_sub_same], true) };
     assert_eq!(plan.merged, vec![&raw mut comp2.base]);
-    assert_eq!(plan.merge_step_barriers, vec![false]);
+    assert_eq!(plan.merge_step_barriers, vec![0]);
 
     // Overlapping write requires a Compute memory barrier between passes.
     comp2.base.writes[0] = rt_a;
     // SAFETY: encoders and submission are valid for the call.
     unsafe { plan.plan_compute_merge(&raw mut comp1, 0, &[&c_sub_same], true) };
     assert_eq!(plan.merged, vec![&raw mut comp2.base]);
-    assert_eq!(plan.merge_step_barriers, vec![true]);
+    assert_eq!(
+        plan.merge_step_barriers,
+        vec![WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES]
+    );
 
     // Cross-CL Compute merge also requires a Compute memory barrier.
     comp1.base.next = ptr::null_mut();
@@ -2679,7 +2688,10 @@ fn plan_blit_and_compute_merge_cross_cl_and_respect_barriers() {
     // SAFETY: encoders and submissions are valid for the call.
     unsafe { plan.plan_compute_merge(&raw mut comp1, 0, &[&c_sub0, &c_sub1], true) };
     assert_eq!(plan.merged, vec![&raw mut comp2.base]);
-    assert_eq!(plan.merge_step_barriers, vec![true]);
+    assert_eq!(
+        plan.merge_step_barriers,
+        vec![WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES]
+    );
 
     // Any Aliasing barrier (named or wildcard) between CLs stops Compute merge cleanly.
     c_sub1.barrier_count = 1;
@@ -2899,6 +2911,7 @@ fn clear_dsv_folds_into_ro_dsv_pass_and_intra_batch_elides_dead_stores() {
         kind: BarrierEventKind::Opaque {
             opacity: BarrierOpacity::Aliasing,
         },
+        compute_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
     });
     // SAFETY: encoder chain and `sub_long` are live.
     let target_long_found = unsafe { clear_target(&raw const c_long, 0, &[&sub_long]) };
@@ -3564,6 +3577,7 @@ fn merge_plan_simultaneous_transition_allows_disjoint_render_and_compute_and_blo
             all_subresources: true,
             is_texture: true,
         },
+        compute_scope: 0,
     });
 
     let mut plan = MergePlan::new(true, true, true);
@@ -3658,7 +3672,7 @@ fn merge_plan_simultaneous_transition_allows_disjoint_render_and_compute_and_blo
     // SAFETY: encoders and submission are valid for `plan_compute_merge`.
     unsafe { plan.plan_compute_merge(&raw mut comp0, 0, &[&c_sub], true) };
     assert_eq!(plan.merged, vec![&raw mut comp1.base]);
-    assert_eq!(plan.merge_step_barriers, vec![true]);
+    assert_eq!(plan.merge_step_barriers, vec![0]);
 }
 
 #[test]
@@ -3728,6 +3742,7 @@ fn superset_merge_allows_wide_gbuffer_4_to_5_and_5_to_4_and_unblocks_uav_state()
             all_subresources: true,
             is_texture: false,
         },
+        compute_scope: WMT_BARRIER_SCOPE_BUFFERS,
     });
     let mut info45 = make_info_mrt(&p4);
     // SAFETY: `p4` and `p5` are valid nodes in `sub45`.
@@ -3909,4 +3924,110 @@ fn apply_intra_batch_store_elision_elides_non_uav_non_sim_across_compute_and_pre
     assert_eq!(pass.depth.store_action, WMT_STORE_ACTION_DONT_CARE);
     assert_eq!(pass.colors[1].store_action, WMT_STORE_ACTION_STORE);
     assert_eq!(pass.colors[2].store_action, WMT_STORE_ACTION_STORE);
+}
+
+#[test]
+fn plan_compute_merge_clamps_scope_to_buffer_writes_and_skips_read_only_cross_list_barriers() {
+    use winemetal_sys::wire::{MemPtr, WMT_COMPUTE_COMMAND_NOP, WmtcmdBase, WmtcmdComputeNop};
+
+    use crate::encoder::{BarrierEvent, BarrierEventKind, ComputeEncoderData};
+
+    let buf_a = core::ptr::without_provenance::<c_void>(0xA101);
+    let buf_b = core::ptr::without_provenance::<c_void>(0xA102);
+    let tex_x = core::ptr::without_provenance::<c_void>(0xA103);
+
+    let mut c_cmd1 = WmtcmdComputeNop {
+        r#type: WMT_COMPUTE_COMMAND_NOP,
+        reserved: [0; 3],
+        next: MemPtr::NULL,
+    };
+    let mut c_cmd2 = c_cmd1;
+
+    // 1. Buffer-only compute pass followed by a crossing with mixed buffer+texture scope
+    //    clamps `merge_step_barriers` to `WMT_BARRIER_SCOPE_BUFFERS`.
+    let mut comp_buf = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 1),
+        // SAFETY: POD wire struct.
+        cmd_head: unsafe { core::mem::zeroed() },
+        cmd_tail: (&raw mut c_cmd1).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    comp_buf.base.clear_known_writes();
+    comp_buf.base.writes[0] = buf_a;
+    comp_buf.base.write_count = 1;
+    comp_buf.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS;
+
+    let mut comp_next = ComputeEncoderData {
+        base: EncoderData::new(EncoderType::Compute, 2),
+        // SAFETY: POD wire struct.
+        cmd_head: unsafe { core::mem::zeroed() },
+        cmd_tail: (&raw mut c_cmd2).cast::<WmtcmdBase>(),
+        emitted_barrier_scopes: 0xFF,
+        last_barrier_cmd: ptr::null_mut(),
+    };
+    comp_next.base.clear_known_writes();
+    comp_next.base.writes[0] = buf_b;
+    comp_next.base.write_count = 1;
+    comp_next.base.write_scope = WMT_BARRIER_SCOPE_BUFFERS;
+    comp_next.base.barriers_last = 1;
+    comp_buf.base.next = &raw mut comp_next.base;
+
+    let mut sub_mixed = Submission {
+        entry: &raw mut comp_buf.base,
+        encoder_count: 2,
+        barrier_count: 1,
+        ..Submission::default()
+    };
+    sub_mixed.barrier_events.push(BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Uav {
+            key: buf_a,
+            simultaneous: false,
+        },
+        compute_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+    });
+
+    let mut plan = MergePlan::new(true, true, true);
+    // SAFETY: encoders and submission are valid for `plan_compute_merge`.
+    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_mixed], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
+    assert_eq!(plan.merge_step_barriers, vec![WMT_BARRIER_SCOPE_BUFFERS]);
+
+    // Texture-only crossing after a buffer-only writer clamps to `0`.
+    sub_mixed.barrier_events[0] = BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: tex_x,
+            before: D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+        compute_scope: WMT_BARRIER_SCOPE_TEXTURES,
+    };
+    // SAFETY: encoders and submission are valid for `plan_compute_merge`.
+    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_mixed], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
+    assert_eq!(plan.merge_step_barriers, vec![0]);
+
+    // 2. Read-only cross-list compute merge (`write_scope == 0`, `write_count == 0`,
+    //    `!writes_unknown`) emits `step_scope == 0`.
+    comp_buf.base.next = ptr::null_mut();
+    comp_buf.base.clear_known_writes();
+    comp_next.base.barriers_last = 0;
+    let sub_ro0 = Submission {
+        entry: &raw mut comp_buf.base,
+        encoder_count: 1,
+        ..Submission::default()
+    };
+    let sub_ro1 = Submission {
+        entry: &raw mut comp_next.base,
+        encoder_count: 1,
+        ..Submission::default()
+    };
+    // SAFETY: encoders and submissions are valid for `plan_compute_merge`.
+    unsafe { plan.plan_compute_merge(&raw mut comp_buf, 0, &[&sub_ro0, &sub_ro1], true) };
+    assert_eq!(plan.merged, vec![&raw mut comp_next.base]);
+    assert_eq!(plan.merge_step_barriers, vec![0]);
 }

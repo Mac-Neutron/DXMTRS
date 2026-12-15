@@ -19,7 +19,8 @@ use dxmt_core::{
 use dxmt_util::sync::lock;
 use winemetal_sys::Obj;
 use winemetal_wire::{
-    MemPtr, WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_BUFFER,
+    MemPtr, WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES,
+    WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_BUFFER,
     WMT_BLIT_COMMAND_COPY_FROM_BUFFER_TO_TEXTURE_WITH_BLIT_OPTION,
     WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_BUFFER_WITH_BLIT_OPTION,
     WMT_BLIT_COMMAND_COPY_FROM_TEXTURE_TO_TEXTURE, WMT_BLIT_COMMAND_COPY_TEXTURE,
@@ -53,9 +54,9 @@ use crate::{
     },
     allocator::Allocator,
     encoder::{
-        BarrierEvent, BarrierEventKind, BarrierOpacity, BlitEncoderData, DeferredPresentCopyDesc,
-        EncoderData, EncoderSample, EncoderType, RenderEncoderData, ResolveEncoderData,
-        TextureViewRef, TimestampResolve,
+        BLIT_READS_CAP, BarrierEvent, BarrierEventKind, BarrierOpacity, BlitEncoderData,
+        DeferredPresentCopyDesc, EncoderData, EncoderSample, EncoderType, RenderEncoderData,
+        ResolveEncoderData, TextureViewRef, TimestampResolve,
     },
     list::{DirtyFlags, List, PendingResolve},
     query_heap::{QueryHeap, TIMESTAMPS_PER_BUFFER},
@@ -84,10 +85,46 @@ pub unsafe fn resource_key(resource: *mut c_void) -> *const c_void {
     ptr::null()
 }
 
+/// Barrier scope (`WMT_BARRIER_SCOPE_*`) for writes into `res`.
+#[must_use]
+pub fn resource_write_scope(res: &Resource) -> u8 {
+    res.buffer.as_ref().map_or_else(
+        || {
+            if res.texture.is_some() {
+                WMT_BARRIER_SCOPE_TEXTURES
+            } else {
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES
+            }
+        },
+        |buf| {
+            if buf.has_texel_views() {
+                WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES
+            } else {
+                WMT_BARRIER_SCOPE_BUFFERS
+            }
+        },
+    )
+}
+
 /// Opens or reuses a [`BlitEncoderData`] on `alloc` (`PreBlit`, `d3d12_command_list.cpp:823`).
 pub fn pre_blit(
     alloc: &mut Allocator,
     dst_key: *const c_void,
+    timestamp_resolve: bool,
+) -> *mut BlitEncoderData {
+    pre_blit_scoped(
+        alloc,
+        dst_key,
+        WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
+        timestamp_resolve,
+    )
+}
+
+/// Opens or reuses a [`BlitEncoderData`] on `alloc` with an explicit write `scope`.
+pub fn pre_blit_scoped(
+    alloc: &mut Allocator,
+    dst_key: *const c_void,
+    scope: u8,
     timestamp_resolve: bool,
 ) -> *mut BlitEncoderData {
     let need_new = if alloc.encoder_current.is_null() {
@@ -106,7 +143,7 @@ pub fn pre_blit(
         let mut base = EncoderData::new(EncoderType::Blit, 0);
         base.barriers = alloc.barriers;
         base.barriers_last = alloc.barriers;
-        base.writes_unknown = false;
+        base.clear_known_writes();
         base.query_resolve_only = timestamp_resolve;
         // SAFETY: `blit` points to aligned uninitialized storage from `allocate_cpu_heap`.
         unsafe {
@@ -120,7 +157,7 @@ pub fn pre_blit(
                         next: MemPtr::NULL,
                     },
                     cmd_tail: ptr::null_mut(),
-                    reads: [ptr::null(); 8],
+                    reads: [ptr::null(); BLIT_READS_CAP],
                     read_count: 0,
                     reads_unknown: false,
                     has_query_resolve: timestamp_resolve,
@@ -144,7 +181,7 @@ pub fn pre_blit(
         unsafe { (*blit).has_query_resolve |= timestamp_resolve };
     }
     if !dst_key.is_null() {
-        alloc.writes(dst_key);
+        alloc.writes_scoped(dst_key, scope);
     }
     alloc.encoder_current.cast::<BlitEncoderData>()
 }
@@ -230,7 +267,9 @@ pub fn copy_reinterpret(
     let one_layout = src_pf == dst.format.pixel_format
         || (src_layout != WMT_PIXEL_FORMAT_INVALID
             && src_layout == unsigned_integer(dst.format.pixel_format));
-    if !src_bc && !dst_bc && src_depth == 0 && dst_depth == 0 && one_layout {
+    let can_view = original_format(src_pf) == original_format(dst.format.pixel_format)
+        || (src.texture.info().usage() & WMT_TEXTURE_USAGE_PIXEL_FORMAT_VIEW) != 0;
+    if !src_bc && !dst_bc && src_depth == 0 && dst_depth == 0 && one_layout && can_view {
         let key = TextureViewDescriptor {
             format: original_format(dst.format.pixel_format),
             texture_type: src.texture.info().r#type(),
@@ -363,7 +402,7 @@ pub unsafe fn copy_buffer_region(
     // SAFETY: `src_buffer` is a valid `Resource` COM pointer.
     let src_key = unsafe { resource_key(src_buffer) };
     list.inside_render_pass = false;
-    pre_blit(alloc, dst_key, false);
+    pre_blit_scoped(alloc, dst_key, resource_write_scope(dst_res), false);
     blit_read(alloc, src_key);
     let src_handle = src_res
         .buffer
@@ -481,7 +520,7 @@ pub unsafe fn copy_texture_region(
     // SAFETY: `src_loc.resource` is a valid `Resource` COM pointer.
     let src_key = unsafe { resource_key(src_loc.resource) };
     list.inside_render_pass = false;
-    pre_blit(alloc, dst_key, false);
+    pre_blit_scoped(alloc, dst_key, resource_write_scope(dst_res), false);
     blit_read(alloc, src_key);
 
     let src_desc = src_res.desc_scoped();
@@ -900,7 +939,7 @@ pub unsafe fn copy_resource(
     // SAFETY: `src_resource` is a valid `Resource` COM pointer.
     let src_key = unsafe { resource_key(src_resource) };
     list.inside_render_pass = false;
-    pre_blit(alloc, dst_key, false);
+    pre_blit_scoped(alloc, dst_key, resource_write_scope(dst), false);
     blit_read(alloc, src_key);
 
     if dst.desc.dimension == D3D12_RESOURCE_DIMENSION_BUFFER {
@@ -1061,7 +1100,7 @@ pub fn encode_resolve(
     let mut base = EncoderData::new(EncoderType::Resolve, 0);
     base.barriers = alloc.barriers;
     base.barriers_last = alloc.barriers;
-    base.writes_unknown = false;
+    base.clear_known_writes();
     let src_key = TextureViewDescriptor {
         format: original_format(format),
         texture_type: src.info().r#type(),
@@ -1094,8 +1133,14 @@ pub fn encode_resolve(
         );
     };
     alloc.encoder_current = resolve.cast::<EncoderData>();
-    alloc.writes(Arc::as_ptr(dst).cast::<c_void>());
-    alloc.writes(Arc::as_ptr(src).cast::<c_void>());
+    alloc.writes_scoped(
+        Arc::as_ptr(dst).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
+    alloc.writes_scoped(
+        Arc::as_ptr(src).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
     alloc.invalidate_current_pass();
 }
 
@@ -1478,7 +1523,7 @@ unsafe fn resolve_query_data_with_gpu_timestamps(
             let alloc = unsafe { &mut *list.allocator };
             // SAFETY: `destination_buffer` is a valid `Resource` COM pointer.
             let dst_key = unsafe { resource_key(destination_buffer) };
-            let blit = pre_blit(alloc, dst_key, true);
+            let blit = pre_blit_scoped(alloc, dst_key, resource_write_scope(dst_res), true);
             blit_read(alloc, results_key);
             // SAFETY: `results_obj` is a live `MTLBuffer`.
             if let Some(retained) = unsafe { Obj::retain(results_obj.handle()) } {
@@ -1586,14 +1631,20 @@ unsafe fn resolve_query_data_with_gpu_timestamps(
         kind: BarrierEventKind::Opaque {
             opacity: BarrierOpacity::ALWAYS,
         },
+        compute_scope: WMT_BARRIER_SCOPE_BUFFERS | WMT_BARRIER_SCOPE_TEXTURES,
     });
     // SAFETY: `destination_buffer` is a valid `Resource` COM pointer.
     let dst_key = unsafe { resource_key(destination_buffer) };
-    pre_blit(alloc, dst_key, query_type == D3D12_QUERY_TYPE_TIMESTAMP);
+    pre_blit_scoped(
+        alloc,
+        dst_key,
+        resource_write_scope(dst_res),
+        query_type == D3D12_QUERY_TYPE_TIMESTAMP,
+    );
     let results_handle = heap.results.as_ref().map_or(0, Obj::handle);
     let results_key = ptr::with_exposed_provenance(usize::try_from(results_handle).unwrap_or(0));
     blit_read(alloc, results_key);
-    alloc.writes(results_key);
+    alloc.writes_scoped(results_key, WMT_BARRIER_SCOPE_BUFFERS);
     let src_offset = u64::from(start_index) * u64::from(heap.stride);
     let copy_length = u64::from(num_queries) * u64::from(heap.stride);
     let dst_handle = dst_res
@@ -1903,12 +1954,16 @@ pub fn execute_pending_resolve(list: &mut List, pending: &PendingResolve) {
         0,
         format_desc.pixel_format,
     );
-    pre_blit(
+    pre_blit_scoped(
         alloc,
         Arc::as_ptr(&dst_view.descriptor).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
         false,
     );
-    alloc.writes(Arc::as_ptr(&scratch).cast::<c_void>());
+    alloc.writes_scoped(
+        Arc::as_ptr(&scratch).cast::<c_void>(),
+        WMT_BARRIER_SCOPE_TEXTURES,
+    );
     copy_reinterpret(
         alloc,
         &CopyReinterpretSide {

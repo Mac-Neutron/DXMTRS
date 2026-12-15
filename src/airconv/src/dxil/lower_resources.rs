@@ -2019,9 +2019,6 @@ impl<'cx> Lowering<'_, 'cx> {
         let conv = self.conv;
         let arg = |i| self.arg(call, i);
         let kind = view.resource.kind;
-        let Some(locks) = conv.binding.atomic64_locks(air, conv.function)? else {
-            return Err(unsupported(call));
-        };
         let raw = kind == resource_kind::RAW_BUFFER || kind == resource_kind::STRUCTURED_BUFFER;
         let texel = !raw && kind != resource_kind::TYPED_BUFFER;
         let (buffer, d) = if raw {
@@ -2088,16 +2085,40 @@ impl<'cx> Lowering<'_, 'cx> {
                 ptr = Some(b.select(oob, cx.null(element.ty()), element));
             }
         }
+        // SAFETY: `call` is a live instruction in the module being lowered.
+        let unused_result = unsafe { sys::get_first_use(call.raw()) }.is_null();
+        let bin_op = atomic_op(const_arg(call, 2, 0));
+        if conv.metal_version >= crate::abi::SM50_SHADER_METAL_320
+            && !cas
+            && !texel
+            && unused_result
+            && matches!(
+                bin_op,
+                sys::ATOMIC_RMW_BIN_OP_U_MIN | sys::ATOMIC_RMW_BIN_OP_U_MAX
+            )
+            && let Some(ptr) = ptr
+        {
+            let mut skip = b.is_null(ptr);
+            if self.entry.kind == shader_kind::PIXEL {
+                skip = b.or(skip, self.helper_thread()?);
+            }
+            let run = b.not(skip);
+            let then = self.split_if_then(run, call)?;
+            b.position_before(then);
+            air.create_atomic_global_u64_minmax(bin_op, ptr, arg(6)?)?;
+            b.position_before(call);
+            return Ok(Some(cx.const_int(i64_ty, 0, false)));
+        }
+        let Some(locks) = conv.binding.atomic64_locks(air, conv.function)? else {
+            return Err(unsupported(call));
+        };
         let mut skip = ptr.map_or_else(|| air.get_bool(false), |ptr| b.is_null(ptr));
         if self.entry.kind == shader_kind::PIXEL {
-            let helper = self.simd(b"air.simd_is_helper_thread", tcx.int(1), &[])?;
-            skip = b.or(skip, helper);
+            skip = b.or(skip, self.helper_thread()?);
         }
         let head = self.insert_block()?;
         let run = b.not(skip);
-        // SAFETY: a condition and the call it splits before, of the function built.
-        let then =
-            self.val(unsafe { sys::air_split_block_and_insert_if_then(run.raw(), call.raw(), 0) })?;
+        let then = self.split_if_then(run, call)?;
         b.position_before(then);
         // The key, in 32-bit math: h = (the address's low 32 bits) >> 3, or x * 0x9E3779B1 + y;
         // h ^= h >> 16; lock h & (ATOMIC64_LOCKS - 1).

@@ -1103,3 +1103,129 @@ entry:
     assert!(!printed.contains("to <32 x i1>"), "{printed}");
     let _written = ok(writer::write(&m, &[]));
 }
+
+#[test]
+fn pipeline_wave3_lowers_fast_math_intrinsics() {
+    assert!(wave3_opt_enabled());
+    let printed_pipe = printed_pipeline(PIPELINE_WAVE3);
+    assert!(
+        printed_pipe.contains("air::LowerFastMathIntrinsicsPass"),
+        "{printed_pipe}"
+    );
+    assert!(
+        printed_pipe.contains("instcombine<max-iterations=2;no-verify-fixpoint>,reassociate,"),
+        "{printed_pipe}"
+    );
+
+    let ir = c"
+define float @fast_div_f32(float %a, float %b) {
+  %q = fdiv nsz arcp float %a, %b
+  ret float %q
+}
+
+define <4 x float> @fast_div_v4f32(<4 x float> %a, <4 x float> %b) {
+  %q = fdiv nsz arcp <4 x float> %a, %b
+  ret <4 x float> %q
+}
+
+define half @half_div_untouched(half %a, half %b) {
+  %q = fdiv nsz arcp half %a, %b
+  ret half %q
+}
+
+define float @precise_div_untouched(float %a, float %b) {
+  %q = fdiv nsz float %a, %b
+  ret float %q
+}
+
+define float @fma_fadd_lhs_rhs(float %x, float %y, float %z, float %w) {
+  %m0 = fmul contract float %x, %y
+  %a0 = fadd contract float %m0, %z
+  %m1 = fmul contract float %a0, %w
+  %a1 = fadd contract float %z, %m1
+  ret float %a1
+}
+
+define float @fma_fsub_both(float %x, float %y, float %z, float %w) {
+  %m0 = fmul contract float %x, %y
+  %s0 = fsub contract float %m0, %z
+  %m1 = fmul contract float %x, %w
+  %s1 = fsub contract float %s0, %m1
+  ret float %s1
+}
+
+define half @fma_f16(half %x, half %y, half %z) {
+  %m = fmul contract half %x, %y
+  %a = fadd contract half %m, %z
+  ret half %a
+}
+
+define float @precise_and_multiuse_untouched(float %x, float %y, float %z) {
+  %m_multi = fmul contract float %x, %y
+  %a_multi = fadd contract float %m_multi, %z
+  %m_no_contract = fmul float %x, %z
+  %a_no_contract = fadd contract float %m_no_contract, %y
+  %m_add_precise = fmul contract float %y, %z
+  %a_add_precise = fadd float %m_add_precise, %x
+  %sum0 = fadd float %m_multi, %a_multi
+  %sum1 = fadd float %a_no_contract, %a_add_precise
+  %out = fadd float %sum0, %sum1
+  ret float %out
+}
+";
+    let cx = Context::new();
+    let m = parse_ir(&cx, ir);
+    super::set_up(&m);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+    let printed = String::from_utf8(m.print()).unwrap();
+    let fn_body = |name: &str| -> &str {
+        let start = printed.find(name).unwrap();
+        let rest = &printed[start..];
+        let end = rest.find("\n}\n").unwrap();
+        &rest[..end]
+    };
+
+    assert!(
+        fn_body("@fast_div_f32")
+            .contains("call nsz arcp float @air.fast_divide.f32(float %a, float %b)"),
+        "{printed}"
+    );
+    assert!(
+        fn_body("@fast_div_v4f32").contains(
+            "call nsz arcp <4 x float> @air.fast_divide.v4f32(<4 x float> %a, <4 x float> %b)"
+        ),
+        "{printed}"
+    );
+    assert!(
+        fn_body("@half_div_untouched").contains("fdiv nsz arcp half %a, %b"),
+        "{printed}"
+    );
+    assert!(!printed.contains("air.fast_divide.f16"), "{printed}");
+    assert!(
+        fn_body("@precise_div_untouched").contains("fdiv nsz float %a, %b"),
+        "{printed}"
+    );
+
+    let fma_add = fn_body("@fma_fadd_lhs_rhs");
+    assert_eq!(fma_add.matches("@air.fma.f32(").count(), 2, "{fma_add}");
+    assert!(!fma_add.contains("fmul "), "{fma_add}");
+    assert!(!fma_add.contains("fadd "), "{fma_add}");
+
+    let fma_sub = fn_body("@fma_fsub_both");
+    assert_eq!(fma_sub.matches("@air.fma.f32(").count(), 2, "{fma_sub}");
+    assert!(!fma_sub.contains("fmul "), "{fma_sub}");
+    assert!(!fma_sub.contains("fsub "), "{fma_sub}");
+    assert!(fma_sub.contains("fneg contract float"), "{fma_sub}");
+
+    assert!(
+        fn_body("@fma_f16").contains("call contract half @air.fma.f16(half %x, half %y, half %z)"),
+        "{printed}"
+    );
+
+    let untouched = fn_body("@precise_and_multiuse_untouched");
+    assert!(!untouched.contains("@air.fma"), "{untouched}");
+    assert_eq!(untouched.matches("fmul ").count(), 3, "{untouched}");
+
+    let _written = ok(writer::write(&m, &[]));
+}
