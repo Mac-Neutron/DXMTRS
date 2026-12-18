@@ -78,6 +78,9 @@ pub struct LowerCaches<'cx> {
     pub raw_base_ptrs:
         RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
     pub struct_elem_ptrs: RefCell<FxHashMap<StructElemKey, Val<'cx>>>,
+    pub typed_addr0_cache:
+        RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, sys::ValueRef), Val<'cx>>>,
+    pub typed_limit_cache: RefCell<FxHashMap<(sys::BasicBlockRef, sys::ValueRef, u32), Val<'cx>>>,
     pub wave_helper: RefCell<FxHashMap<sys::BasicBlockRef, WaveHelperTuple<'cx>>>,
     pub wave_lanes: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,
     pub wave_first_lane: RefCell<FxHashMap<sys::BasicBlockRef, Val<'cx>>>,

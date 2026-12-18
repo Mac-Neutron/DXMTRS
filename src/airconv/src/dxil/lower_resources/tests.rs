@@ -184,6 +184,7 @@ fn make_shader(entry: EntryInfo) -> DxilShader {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -315,7 +316,7 @@ fn typed_buffer_store_emits_oob_guard() {
     let text = String::from_utf8(m.print()).unwrap();
     assert!(text.contains("icmp uge i32 "), "{text}");
     assert!(text.contains("select i1 "), "{text}");
-    assert!(text.contains(" i32 -1, i32 "), "{text}");
+    assert!(text.contains(", i32 -1,"), "{text}");
     assert!(text.contains("air.write_texture_buffer_1d"), "{text}");
 }
 
@@ -849,12 +850,12 @@ fn raw_buffer_load_and_store_lowering() {
             if let Some(align) = case.expected_align {
                 let suffix = format!(", align {align}");
                 let inv_prefix = format!("{suffix}, !invariant.load ");
-                let bounded_srv_load = !case.is_store && !case.root_desc && !case.global_coherent;
+                let srv_load = !case.is_store && !case.global_coherent;
                 assert_eq!(
                     ir.lines()
                         .filter(|l| {
                             l.contains(op_pat)
-                                && if bounded_srv_load && crate::module::wave3_opt_enabled() {
+                                && if srv_load && crate::module::wave3_opt_enabled() {
                                     l.contains(&inv_prefix)
                                 } else {
                                     l.ends_with(&suffix)
@@ -1106,6 +1107,7 @@ fn compile_rw_uav_cs(mode: &str) -> String {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: true,
+        writes_buffer_uav: true,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1782,6 +1784,7 @@ fn compile_static_sampler_ps(mip_lod_bias: f32) -> String {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -3766,12 +3769,17 @@ entry:
     assert_eq!(
         ir.matches("select i1 ").count(),
         4,
-        "expected exact per-load bounds checks without CFG splits:\n{ir}"
+        "expected per-load null selects using shared ok predicate:\n{ir}"
     );
     assert_eq!(
         ir.matches("icmp uge i32 ").count(),
-        4,
-        "expected 4 individual bounds checks:\n{ir}"
+        1,
+        "expected 1 shared bounds check across the 4 nuw offsets:\n{ir}"
+    );
+    assert!(ir.contains("icmp uge i32 %0, 480"), "{ir}");
+    assert!(
+        !ir.contains("getelementptr i8, ptr addrspace(1) null"),
+        "{ir}"
     );
 }
 
@@ -4002,13 +4010,14 @@ fn typed_buffer_loads_in_same_block_share_descriptor_and_metadata_unpack() {
     assert_eq!(
         ir.matches("lshr i64").count(),
         1,
-        "expected single metadata lshr i64 unpack:\n{ir}"
+        "expected one shared metadata unpack (high):\n{ir}"
     );
     assert_eq!(
         ir.matches("trunc i64").count(),
         2,
-        "expected one low trunc and one high trunc:\n{ir}"
+        "expected one shared low trunc and one high trunc:\n{ir}"
     );
+    assert_eq!(ir.matches("icmp uge i32 ").count(), 3, "{ir}");
     assert_eq!(
         ir.matches("call { <4 x float>, i8 } @air.read_texture_buffer_1d")
             .count(),
@@ -4744,6 +4753,7 @@ fn structured_buffer_compute_writes_uav_reuses_elem_ptr_across_blocks_without_in
         });
         let mut shader = make_shader(entry);
         shader.writes_uav = true;
+        shader.writes_buffer_uav = true;
         let res = Resources::default();
         let conv = Converter {
             air: &air,
@@ -5230,6 +5240,7 @@ fn structured_buffer_does_not_coalesce_across_barrier_or_uav_store() {
         });
         let mut shader = make_shader(entry);
         shader.writes_uav = matches!(hazard, Hazard::UavStore);
+        shader.writes_buffer_uav = shader.writes_uav;
         let res = Resources::default();
         let conv = Converter {
             air: &air,
@@ -5470,4 +5481,1152 @@ fn metal32_non_fetch_u64_buffer_umin_umax_avoids_atomic64_locks() {
     assert!(run(SM50_SHADER_METAL_310, shader_kind::COMPUTE, 7, false).is_err());
     assert!(run(SM50_SHADER_METAL_320, shader_kind::COMPUTE, 7, true).is_err());
     assert!(run(SM50_SHADER_METAL_320, shader_kind::COMPUTE, 0, false).is_err());
+}
+
+#[test]
+fn root_srv_structured_buffer_loads_coalesce_with_invariant_and_no_bounds() {
+    assert!(module::wave3_opt_enabled());
+
+    let cx = Context::new();
+    let module = module::initialize(&cx, c"root_struct_coalesce.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let float_ty = tcx.float();
+    let buf_ptr_ty = tcx.ptr(float_ty, 1);
+
+    let function = ok(module.add_function(
+        b"main",
+        tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, int_ty, tcx.ptr(float_ty, 1)],
+            false,
+        ),
+    ));
+    let entry_bb = function.append_block(&cx, c"entry").unwrap();
+    let builder = Builder::new(&cx);
+    builder.position_at_end(entry_bb);
+    let air = AirBuilder::new(&builder, &module, &types, 0);
+    let idx = function.param(tcx, 1).unwrap();
+    let out_ptr = function.param(tcx, 2).unwrap();
+
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(cx.const_int(long_ty, 0xffff_ffff, false)),
+        ..StubBindings::default()
+    };
+    let create_handle = declare_dx_op(
+        &module,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let srv_h = builder.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let f32_resret = tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+    let float_raw_op = declare_dx_op(
+        &module,
+        b"dx.op.rawBufferLoad.f32",
+        f32_resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+
+    let mut calls = Vec::new();
+    let mut acc = cx.const_real(float_ty, 0.0);
+    for (eoff, mask) in [(0_u64, 0b0111_u64), (12_u64, 0b0001_u64)] {
+        let call = builder.call(
+            float_raw_op,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                srv_h,
+                idx,
+                cx.const_int(int_ty, eoff, false),
+                cx.const_int(byte_ty, mask, false),
+                cx.const_int(int_ty, 4, false),
+            ],
+        );
+        for comp in 0..4_u32 {
+            if (mask & (1 << comp)) != 0 {
+                acc = builder.fadd(acc, builder.extract_value(call, comp));
+            }
+        }
+        calls.push(call);
+    }
+    builder.aligned_store(acc, out_ptr, 4);
+    builder.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources.push(Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::STRUCTURED_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 16,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    });
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &builder,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in calls {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    // SAFETY: `function` is live and handle calls are unused after lowering.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    assert_module_verified(&module);
+    let ir = String::from_utf8(module.print()).unwrap();
+
+    assert_eq!(
+        ir.matches("load <4 x i32>, ptr addrspace(1)").count(),
+        1,
+        "expected Root SRV StructuredBuffer loads to coalesce into one <4 x i32>:\n{ir}"
+    );
+    assert!(
+        ir.lines().any(
+            |l| l.contains("load <4 x i32>, ptr addrspace(1)") && l.contains("!invariant.load")
+        ),
+        "expected !invariant.load on coalesced Root SRV StructuredBuffer load:\n{ir}"
+    );
+    assert!(!ir.contains("icmp"), "unexpected bounds icmp:\n{ir}");
+    assert!(!ir.contains("select"), "unexpected bounds select:\n{ir}");
+}
+
+#[test]
+fn typed_buffer_address_handles_const_metadata_atomics_and_get_dimensions() {
+    use crate::air::builder::MemoryAccess;
+
+    #[derive(Default)]
+    struct TypedBindings<'cx> {
+        srv: Option<(Val<'cx>, Val<'cx>)>,
+        uav: Option<(Val<'cx>, Val<'cx>)>,
+    }
+
+    impl<'cx> BindingMap<'cx> for TypedBindings<'cx> {
+        fn constant_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<ConstantBufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn sampler(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<SamplerDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn srv_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(self.srv.map(|(handle, metadata)| TextureDescriptor {
+                handle,
+                metadata,
+                global_coherent: false,
+                kind: Kind::TextureBuffer,
+                kind_logical: Kind::TextureBuffer,
+                memory_access: MemoryAccess::Read,
+                sample_type: SampleType::Float,
+                buffer_address: None,
+            }))
+        }
+
+        fn uav_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(self.uav.map(|(handle, metadata)| TextureDescriptor {
+                handle,
+                metadata,
+                global_coherent: false,
+                kind: Kind::TextureBuffer,
+                kind_logical: Kind::TextureBuffer,
+                memory_access: MemoryAccess::ReadWrite,
+                sample_type: SampleType::Uint,
+                buffer_address: None,
+            }))
+        }
+
+        fn srv_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn uav_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+
+        fn uav_counter(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<CounterDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let run_const_srv = |meta_bits: u64, with_get_dims: bool| -> String {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"tbuf_const.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let handle_ty = tcx.ptr(tcx.int(8), 0);
+        let byte_ty = tcx.int(8);
+        let bool_ty = tcx.int(1);
+        let int_ty = tcx.int(32);
+        let long_ty = tcx.int(64);
+        let float_ty = tcx.float();
+        let tex_ty = tcx.ptr(tcx.named_struct(c"struct._texture_buffer_1d_t"), 1);
+        let resret_f32 =
+            tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+        let dims_ty = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty], false);
+
+        let fn_ty = tcx.function(
+            tcx.void(),
+            &[tex_ty, int_ty, tcx.ptr(float_ty, 1), tcx.ptr(int_ty, 1)],
+            false,
+        );
+        let function = ok(m.add_function(b"main", fn_ty));
+        let bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+
+        let bindings = TypedBindings {
+            srv: Some((
+                function.param(tcx, 0).unwrap(),
+                cx.const_int(long_ty, meta_bits, false),
+            )),
+            uav: None,
+        };
+        let idx = function.param(tcx, 1).unwrap();
+        let out_f = function.param(tcx, 2).unwrap();
+        let out_i = function.param(tcx, 3).unwrap();
+
+        let create_handle = declare_dx_op(
+            &m,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let h = b.call(
+            create_handle,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let load_fn = declare_dx_op(
+            &m,
+            b"dx.op.bufferLoad.f32",
+            resret_f32,
+            &[int_ty, handle_ty, int_ty, int_ty],
+        );
+        let load_call = b.call(
+            load_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+                h,
+                idx,
+                cx.undef(int_ty),
+            ],
+        );
+        b.aligned_store(b.extract_value(load_call, 0), out_f, 4);
+
+        let mut calls = vec![load_call];
+        if with_get_dims {
+            let dims_fn = declare_dx_op(
+                &m,
+                b"dx.op.getDimensions",
+                dims_ty,
+                &[int_ty, handle_ty, int_ty],
+            );
+            let dims_call = b.call(
+                dims_fn,
+                &[
+                    cx.const_int(int_ty, u64::from(op::GET_DIMENSIONS), false),
+                    h,
+                    cx.undef(int_ty),
+                ],
+            );
+            b.aligned_store(b.extract_value(dims_call, 0), out_i, 4);
+            calls.push(dims_call);
+        }
+        b.ret_void();
+
+        let mut entry = make_entry();
+        entry.resources = vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::TYPED_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: component_type::F32,
+            stride: 0,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }];
+        let shader = make_shader(entry);
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches: LowerCaches::default(),
+        };
+        for c in calls {
+            // SAFETY: live call in `function`.
+            ok(unsafe { lowering.lower(c) });
+        }
+        // SAFETY: `function` is live.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        String::from_utf8(m.print()).unwrap()
+    };
+
+    // 1. Constant metadata (`element_count == 64`, `first_element == 0`) unpacks high=64, low=0,
+    //    emits `icmp uge + select -1` bounds guard, and `GetDimensions` reads high32 = 64.
+    let zero_off = run_const_srv(64_u64 << 32, true);
+    assert!(!zero_off.contains("air.add_sat"), "{zero_off}");
+    assert!(zero_off.contains("icmp uge i32 %1, 64"), "{zero_off}");
+    assert!(zero_off.contains("add i32 %1, 0"), "{zero_off}");
+    assert!(zero_off.contains("select i1 "), "{zero_off}");
+    assert!(zero_off.contains(", i32 -1, i32 "), "{zero_off}");
+    assert!(
+        zero_off.contains(
+            "call { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32(ptr addrspace(1) %0, i32 "
+        ),
+        "{zero_off}"
+    );
+    assert!(
+        zero_off.contains("{ i32 64, i32 0, i32 0, i32 0 }"),
+        "GetDimensions must still read element_count=64 from high32:\n{zero_off}"
+    );
+
+    // 2. Nonzero `first_element` adds offset before selecting `-1` on `icmp uge index, count`.
+    let rem2_const = run_const_srv((10_u64 << 32) | 2, false);
+    assert!(!rem2_const.contains("air.add_sat"), "{rem2_const}");
+    assert!(rem2_const.contains("icmp uge i32 %1, 10"), "{rem2_const}");
+    assert!(rem2_const.contains("add i32 %1, 2"), "{rem2_const}");
+
+    // 3. Atomics (`ATOMIC_BIN_OP` + `ATOMIC_COMPARE_EXCHANGE`) on `TYPED_BUFFER` use
+    //    `icmp uge + add + select -1` and `GetDimensions` unpacks `high32`.
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"tbuf_atomic.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let handle_ty = tcx.ptr(tcx.int(8), 0);
+    let byte_ty = tcx.int(8);
+    let bool_ty = tcx.int(1);
+    let int_ty = tcx.int(32);
+    let long_ty = tcx.int(64);
+    let tex_ty = tcx.ptr(tcx.named_struct(c"struct._texture_buffer_1d_t"), 1);
+    let dims_ty = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty], false);
+
+    let fn_ty = tcx.function(
+        tcx.void(),
+        &[tex_ty, long_ty, int_ty, tcx.ptr(int_ty, 1)],
+        false,
+    );
+    let function = ok(m.add_function(b"main", fn_ty));
+    let bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let bindings = TypedBindings {
+        srv: None,
+        uav: Some((
+            function.param(tcx, 0).unwrap(),
+            function.param(tcx, 1).unwrap(),
+        )),
+    };
+    let idx = function.param(tcx, 2).unwrap();
+    let out_ptr = function.param(tcx, 3).unwrap();
+    let create_handle = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let uav_h = b.call(
+        create_handle,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::UAV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let abin = declare_dx_op(
+        &m,
+        b"dx.op.atomicBinOp.i32",
+        int_ty,
+        &[int_ty, handle_ty, int_ty, int_ty, int_ty, int_ty, int_ty],
+    );
+    let acas = declare_dx_op(
+        &m,
+        b"dx.op.atomicCompareExchange.i32",
+        int_ty,
+        &[int_ty, handle_ty, int_ty, int_ty, int_ty, int_ty, int_ty],
+    );
+    let dims_fn = declare_dx_op(
+        &m,
+        b"dx.op.getDimensions",
+        dims_ty,
+        &[int_ty, handle_ty, int_ty],
+    );
+    let c_abin = b.call(
+        abin,
+        &[
+            cx.const_int(int_ty, u64::from(op::ATOMIC_BIN_OP), false),
+            uav_h,
+            cx.const_int(int_ty, 0, false),
+            idx,
+            cx.undef(int_ty),
+            cx.undef(int_ty),
+            cx.const_int(int_ty, 1, false),
+        ],
+    );
+    let c_acas = b.call(
+        acas,
+        &[
+            cx.const_int(int_ty, u64::from(op::ATOMIC_COMPARE_EXCHANGE), false),
+            uav_h,
+            idx,
+            cx.undef(int_ty),
+            cx.undef(int_ty),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 2, false),
+        ],
+    );
+    let c_dims = b.call(
+        dims_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::GET_DIMENSIONS), false),
+            uav_h,
+            cx.undef(int_ty),
+        ],
+    );
+    let sum = b.add(b.add(c_abin, c_acas), b.extract_value(c_dims, 0));
+    b.aligned_store(sum, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources = vec![Resource {
+        id: 0,
+        cls: resource_class::UAV,
+        kind: resource_kind::TYPED_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: component_type::U32,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    }];
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for c in [c_abin, c_acas, c_dims] {
+        // SAFETY: live call in `function`.
+        ok(unsafe { lowering.lower(c) });
+    }
+    // SAFETY: `function` is live.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    let atomic_ir = String::from_utf8(m.print()).unwrap();
+    assert!(!atomic_ir.contains("air.add_sat"), "{atomic_ir}");
+    assert_eq!(atomic_ir.matches("icmp uge i32 ").count(), 2, "{atomic_ir}");
+    assert_eq!(atomic_ir.matches("select i1 ").count(), 2, "{atomic_ir}");
+    assert!(
+        atomic_ir.contains("lshr i64 %1, 32"),
+        "expected GetDimensions to still read high32:\n{atomic_ir}"
+    );
+}
+
+#[test]
+fn srv_structured_load_stays_invariant_when_writes_uav_without_buffer_uav() {
+    let run = |writes_buffer_uav: bool| -> String {
+        let cx = Context::new();
+        let m = module::initialize(&cx, c"cs_srv_invariant.air");
+        let tcx = cx.tcx();
+        let types = AirTypes::new(tcx);
+        let (bool_ty, byte_ty, int_ty, long_ty) =
+            (tcx.int(1), tcx.int(8), tcx.int(32), tcx.int(64));
+        let handle_ty = tcx.ptr(byte_ty, 0);
+        let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+        let resret = tcx.literal_struct(&[int_ty, int_ty, int_ty, int_ty, int_ty], false);
+
+        let fn_ty = tcx.function(
+            tcx.void(),
+            &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(int_ty, 1)],
+            false,
+        );
+        let function = ok(m.add_function(b"main", fn_ty));
+        let bb = function.append_block(&cx, c"entry").unwrap();
+        let b = Builder::new(&cx);
+        b.position_at_end(bb);
+        let air = AirBuilder::new(&b, &m, &types, 0);
+        let bindings = StubBindings {
+            buf: Some(function.param(tcx, 0).unwrap()),
+            buf_meta: Some(function.param(tcx, 1).unwrap()),
+            ..StubBindings::default()
+        };
+
+        let ch_fn = declare_dx_op(
+            &m,
+            b"dx.op.createHandle",
+            handle_ty,
+            &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+        );
+        let bl_fn = declare_dx_op(
+            &m,
+            b"dx.op.rawBufferLoad.i32",
+            resret,
+            &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+        );
+        let handle = b.call(
+            ch_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+                cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(bool_ty, 0, false),
+            ],
+        );
+        let idx = function.param(tcx, 2).unwrap();
+        let out_ptr = function.param(tcx, 3).unwrap();
+        let c = b.call(
+            bl_fn,
+            &[
+                cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+                handle,
+                idx,
+                cx.const_int(int_ty, 0, false),
+                cx.const_int(byte_ty, 0x1, false),
+                cx.const_int(int_ty, 4, false),
+            ],
+        );
+        let v = b.extract_value(c, 0);
+        b.aligned_store(v, out_ptr, 4);
+        b.ret_void();
+
+        let mut entry = make_entry();
+        entry.resources = vec![Resource {
+            id: 0,
+            cls: resource_class::SRV,
+            kind: resource_kind::STRUCTURED_BUFFER,
+            space: 0,
+            lower_bound: 0,
+            size: 1,
+            element_type: 0,
+            stride: 16,
+            cbuffer_size: 0,
+            flags: ResourceFlags::NONE,
+            heap_props: [0; 2],
+        }];
+        let mut shader = make_shader(entry);
+        shader.writes_uav = true;
+        shader.writes_buffer_uav = writes_buffer_uav;
+        let res = Resources::default();
+        let conv = Converter {
+            air: &air,
+            ir: &b,
+            function,
+            binding: &bindings,
+            res: &res,
+            types: &types,
+            pso_sample_mask: u32::MAX,
+            shader_type: 5,
+            metal_version: SM50_SHADER_METAL_320,
+            geometry: None,
+        };
+        let lowering = Lowering {
+            conv: &conv,
+            dxil: &shader,
+            io: &shader.io,
+            lane_index_arg: shader.lane_index_arg,
+            lane_count_arg: shader.lane_count_arg,
+            entry: &shader.entry,
+            vertex_outputs: None,
+            uav_fences: None,
+            position_slice: None,
+            live_vertex_outputs: [u32::MAX; 4],
+            dead_ps_targets: 0,
+            caches: LowerCaches::default(),
+        };
+        // SAFETY: `c` is a live call in `function`.
+        ok(unsafe { lowering.lower(c) });
+        // SAFETY: `function` is live.
+        unsafe { Lowering::cleanup(function.val().raw()) };
+        assert_module_verified(&m);
+        String::from_utf8(m.print()).unwrap()
+    };
+
+    let rw_tex_cs = run(false);
+    assert!(
+        rw_tex_cs.contains("!invariant.load"),
+        "CS writing only RWTexture/TYPED_BUFFER must mark SRV loads !invariant.load:\n{rw_tex_cs}"
+    );
+    let rw_buf_cs = run(true);
+    assert!(
+        !rw_buf_cs.contains("!invariant.load"),
+        "CS with writes_buffer_uav must NOT mark SRV loads !invariant.load:\n{rw_buf_cs}"
+    );
+}
+
+#[test]
+fn typed_buffer_same_base_shares_single_bounds_check_and_hoists_first_elem() {
+    use crate::air::builder::MemoryAccess;
+
+    struct TypedSrvBindings<'cx> {
+        handle: Val<'cx>,
+        meta: Val<'cx>,
+    }
+
+    impl<'cx> BindingMap<'cx> for TypedSrvBindings<'cx> {
+        fn constant_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<ConstantBufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn sampler(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<SamplerDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn srv_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(Some(TextureDescriptor {
+                handle: self.handle,
+                metadata: self.meta,
+                global_coherent: false,
+                kind: Kind::TextureBuffer,
+                kind_logical: Kind::TextureBuffer,
+                memory_access: MemoryAccess::Read,
+                sample_type: SampleType::Float,
+                buffer_address: None,
+            }))
+        }
+        fn uav_texture(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<TextureDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn srv_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn uav_buffer(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<BufferDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+        fn uav_counter(
+            &self,
+            _air: &AirBuilder<'_, 'cx>,
+            _function: Func<'cx>,
+            _range: u32,
+            _index: Val<'cx>,
+        ) -> Result<Option<CounterDescriptor<'cx>>, Error> {
+            Ok(None)
+        }
+    }
+
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"tbuf_group.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let (bool_ty, byte_ty, int_ty, long_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.int(64));
+    let float_ty = tcx.float();
+    let handle_ty = tcx.ptr(byte_ty, 0);
+    let tex_ty = tcx.ptr(tcx.named_struct(c"struct._texture_buffer_1d_t"), 1);
+    let resret = tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+
+    let fn_ty = tcx.function(
+        tcx.void(),
+        &[tex_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+        false,
+    );
+    let function = ok(m.add_function(b"main", fn_ty));
+    let bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let bindings = TypedSrvBindings {
+        handle: function.param(tcx, 0).unwrap(),
+        meta: function.param(tcx, 1).unwrap(),
+    };
+    let i = function.param(tcx, 2).unwrap();
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let ch_fn = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let bl_fn = declare_dx_op(
+        &m,
+        b"dx.op.bufferLoad.f32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty],
+    );
+    let bar_fn = declare_dx_op(&m, b"dx.op.barrier", tcx.void(), &[int_ty, int_ty]);
+    let srv_h = b.call(
+        ch_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let base = b.shl(i, cx.const_int(int_ty, 2, false));
+    let off1 = b.or(base, cx.const_int(int_ty, 1, false));
+    let off2 = b.or(base, cx.const_int(int_ty, 2, false));
+    let undef = cx.undef(int_ty);
+
+    let c0 = b.call(
+        bl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+            srv_h,
+            base,
+            undef,
+        ],
+    );
+    let c1 = b.call(
+        bl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+            srv_h,
+            off1,
+            undef,
+        ],
+    );
+    let c2 = b.call(
+        bl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+            srv_h,
+            off2,
+            undef,
+        ],
+    );
+    let cbar = b.call(
+        bar_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BARRIER), false),
+            cx.const_int(int_ty, 1, false),
+        ],
+    );
+    let c3 = b.call(
+        bl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BUFFER_LOAD), false),
+            srv_h,
+            base,
+            undef,
+        ],
+    );
+
+    let s01 = b.fadd(b.extract_value(c0, 0), b.extract_value(c1, 0));
+    let s23 = b.fadd(b.extract_value(c2, 0), b.extract_value(c3, 0));
+    b.aligned_store(b.fadd(s01, s23), out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources = vec![Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::TYPED_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: component_type::F32,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    }];
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for c in [c0, c1, c2, cbar, c3] {
+        // SAFETY: live call in `function`.
+        ok(unsafe { lowering.lower(c) });
+    }
+    // SAFETY: `function` is live.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    assert_module_verified(&m);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(ir.contains("llvm.usub.sat.i32"), "{ir}");
+    assert_eq!(
+        ir.matches("icmp ult i32 ").count(),
+        1,
+        "group uses 1 icmp ult:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("icmp uge i32 ").count(),
+        1,
+        "post-barrier uses 1 standalone icmp:\n{ir}"
+    );
+    assert!(
+        ir.contains(", i32 -3"),
+        "sentinel for k_max=2 must be -3:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("select i1 ").count(),
+        2,
+        "1 shared select for group + 1 standalone post-barrier select:\n{ir}"
+    );
+    assert_eq!(
+        ir.matches("call { <4 x float>, i8 } @air.read_texture_buffer_1d.v4f32")
+            .count(),
+        4,
+        "{ir}"
+    );
+    assert_eq!(
+        ir.matches("add i32 %4, %7").count(),
+        1,
+        "first_elem add must be hoisted/cached once across all loads:\n{ir}"
+    );
+}
+
+#[test]
+fn raw_buffer_shared_bounds_respects_barrier_and_disjoint_or() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"raw_or_barrier.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let (bool_ty, byte_ty, int_ty, long_ty) = (tcx.int(1), tcx.int(8), tcx.int(32), tcx.int(64));
+    let float_ty = tcx.float();
+    let handle_ty = tcx.ptr(byte_ty, 0);
+    let buf_ptr_ty = tcx.ptr(byte_ty, 1);
+    let resret = tcx.literal_struct(&[float_ty, float_ty, float_ty, float_ty, int_ty], false);
+
+    let fn_ty = tcx.function(
+        tcx.void(),
+        &[buf_ptr_ty, long_ty, int_ty, tcx.ptr(float_ty, 1)],
+        false,
+    );
+    let function = ok(m.add_function(b"main", fn_ty));
+    let bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+    let bindings = StubBindings {
+        buf: Some(function.param(tcx, 0).unwrap()),
+        buf_meta: Some(function.param(tcx, 1).unwrap()),
+        ..StubBindings::default()
+    };
+    let idx = function.param(tcx, 2).unwrap();
+    let out_ptr = function.param(tcx, 3).unwrap();
+
+    let ch_fn = declare_dx_op(
+        &m,
+        b"dx.op.createHandle",
+        handle_ty,
+        &[int_ty, byte_ty, int_ty, int_ty, bool_ty],
+    );
+    let rl_fn = declare_dx_op(
+        &m,
+        b"dx.op.rawBufferLoad.f32",
+        resret,
+        &[int_ty, handle_ty, int_ty, int_ty, byte_ty, int_ty],
+    );
+    let bar_fn = declare_dx_op(&m, b"dx.op.barrier", tcx.void(), &[int_ty, int_ty]);
+    let srv_h = b.call(
+        ch_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::CREATE_HANDLE), false),
+            cx.const_int(byte_ty, u64::from(resource_class::SRV), false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(int_ty, 0, false),
+            cx.const_int(bool_ty, 0, false),
+        ],
+    );
+    let base = b.shl(idx, cx.const_int(int_ty, 6, false));
+    let off16 = b.or(base, cx.const_int(int_ty, 16, false));
+    let off32 = b.or(base, cx.const_int(int_ty, 32, false));
+    let undef = cx.undef(int_ty);
+
+    let c0 = b.call(
+        rl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            base,
+            undef,
+            cx.const_int(byte_ty, 0xf, false),
+            cx.const_int(int_ty, 16, false),
+        ],
+    );
+    let c1 = b.call(
+        rl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            off16,
+            undef,
+            cx.const_int(byte_ty, 0xf, false),
+            cx.const_int(int_ty, 16, false),
+        ],
+    );
+    let cbar = b.call(
+        bar_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::BARRIER), false),
+            cx.const_int(int_ty, 1, false),
+        ],
+    );
+    let c2 = b.call(
+        rl_fn,
+        &[
+            cx.const_int(int_ty, u64::from(op::RAW_BUFFER_LOAD), false),
+            srv_h,
+            off32,
+            undef,
+            cx.const_int(byte_ty, 0xf, false),
+            cx.const_int(int_ty, 16, false),
+        ],
+    );
+    let sum = b.fadd(
+        b.fadd(b.extract_value(c0, 0), b.extract_value(c1, 0)),
+        b.extract_value(c2, 0),
+    );
+    b.aligned_store(sum, out_ptr, 4);
+    b.ret_void();
+
+    let mut entry = make_entry();
+    entry.resources = vec![Resource {
+        id: 0,
+        cls: resource_class::SRV,
+        kind: resource_kind::RAW_BUFFER,
+        space: 0,
+        lower_bound: 0,
+        size: 1,
+        element_type: 0,
+        stride: 0,
+        cbuffer_size: 0,
+        flags: ResourceFlags::NONE,
+        heap_props: [0; 2],
+    }];
+    let shader = make_shader(entry);
+    let res = Resources::default();
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: 5,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for c in [c0, c1, cbar, c2] {
+        // SAFETY: live call in `function`.
+        ok(unsafe { lowering.lower(c) });
+    }
+    // SAFETY: `function` is live.
+    unsafe { Lowering::cleanup(function.val().raw()) };
+    assert_module_verified(&m);
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert_eq!(
+        ir.matches("icmp uge i32 ").count(),
+        2,
+        "expected 1 shared check before barrier + 1 standalone check after barrier:\n{ir}"
+    );
+    assert!(
+        !ir.contains("getelementptr i8, ptr addrspace(1) null"),
+        "{ir}"
+    );
 }

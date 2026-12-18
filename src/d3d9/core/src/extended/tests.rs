@@ -108,7 +108,7 @@ fn buffers_outside_the_default_pool_take_no_user_memory() {
 }
 
 #[test]
-fn a_shared_default_pool_resource_is_not_available() {
+fn a_shared_default_pool_resource_falls_back_unshared_on_null_slot_and_refuses_non_null_handle() {
     for kind in [
         CreateKind::Texture { levels: 1 },
         CreateKind::CubeTexture,
@@ -119,15 +119,19 @@ fn a_shared_default_pool_resource_is_not_available() {
         CreateKind::DepthStencil,
         CreateKind::OffscreenPlain,
     ] {
-        let verdict = shared_handle_verdict(&kind, D3DPOOL_DEFAULT, true, true);
         assert_eq!(
-            refusal(&verdict),
-            &SharedRefusal::SharedResource,
+            shared_handle_verdict(&kind, D3DPOOL_DEFAULT, true, true),
+            SharedHandleVerdict::Shared,
             "{kind:?}"
         );
-        assert_eq!(refusal(&verdict).hresult(), D3DERR_NOTAVAILABLE);
-        assert_ne!(refusal(&verdict).reason(), "");
     }
+    assert_eq!(default_pool_share(0), DefaultPoolShare::Unshared);
+    let DefaultPoolShare::Refuse(refusal) = default_pool_share(0x4000_0042) else {
+        panic!("a non-null shared handle open is refused");
+    };
+    assert_eq!(refusal, SharedRefusal::SharedResource);
+    assert_eq!(refusal.hresult(), D3DERR_NOTAVAILABLE);
+    assert_ne!(refusal.reason(), "");
 }
 
 #[test]

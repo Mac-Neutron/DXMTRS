@@ -431,8 +431,8 @@ pub unsafe fn copy_buffer_region(
 
 /// Checks whether a full-surface copy to a flip-discard backbuffer can be deferred.
 ///
-/// Requires a committed (`placed_heap.is_null()`) `GPU_PRIVATE` 2D single-mip/slice source and
-/// an empty active `BlitEncoderData`.
+/// Allows committed or placed (`!src.placed_heap.is_null()`) `GPU_PRIVATE` 2D single-mip/slice
+/// sources copying into a committed swapchain backbuffer in an empty active `BlitEncoderData`.
 fn can_defer_present_copy(
     alloc: &Allocator,
     (dst, src): (&Resource, &Resource),
@@ -443,7 +443,6 @@ fn can_defer_present_copy(
     let queue_pool_id = dst.swapchain_flip_discard_queue?;
     if !(src.swapchain_flip_discard_queue.is_none()
         && dst.placed_heap.is_null()
-        && src.placed_heap.is_null()
         && src_private
         && dst.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
         && src.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D
@@ -808,6 +807,9 @@ pub unsafe fn copy_texture_region(
                 },
             );
             if let Some(queue_pool_id) = defer_queue {
+                // SAFETY: `src_res.placed_heap` is null or a live `HeapObject` retained by `src_res`.
+                let src_heap =
+                    unsafe { crate::device::PlacedHeapHold::retain(src_res.placed_heap) };
                 // SAFETY: `can_defer_present_copy` verified `alloc.encoder_current` is `BlitEncoderData`.
                 unsafe {
                     (*alloc.encoder_current.cast::<BlitEncoderData>()).deferred_present_copy =
@@ -817,6 +819,7 @@ pub unsafe fn copy_texture_region(
                             dst_tex: Arc::clone(dst_tex),
                             src_handle,
                             dst_handle,
+                            src_heap,
                         });
                 }
             }
@@ -1047,6 +1050,8 @@ pub unsafe fn copy_resource(
         },
     );
     if let Some(queue_pool_id) = defer_queue {
+        // SAFETY: `src.placed_heap` is null or a live `HeapObject` retained by `src_res`.
+        let src_heap = unsafe { crate::device::PlacedHeapHold::retain(src.placed_heap) };
         // SAFETY: `can_defer_present_copy` verified `alloc.encoder_current` is `BlitEncoderData`.
         unsafe {
             (*alloc.encoder_current.cast::<BlitEncoderData>()).deferred_present_copy =
@@ -1056,6 +1061,7 @@ pub unsafe fn copy_resource(
                     dst_tex: Arc::clone(dst_tex),
                     src_handle,
                     dst_handle,
+                    src_heap,
                 });
         }
     }

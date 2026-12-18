@@ -7,6 +7,7 @@ use dxmt_core::fence::Fence;
 use dxmt_util::{
     com::ComObject,
     private_data::{self, HasPrivateData, PrivateData},
+    sync::lock,
 };
 
 use crate::{
@@ -20,7 +21,7 @@ use crate::{
         S_FALSE, S_OK,
     },
     device::Device,
-    queue::InflightPool,
+    queue::{InflightPool, QueueFlushHandle},
 };
 
 const INFINITE: u32 = 0xFFFF_FFFF;
@@ -121,39 +122,107 @@ pub struct FenceObject {
     pub fence: Arc<Fence>,
     pub flags: u32,
     pub queue_signals: Arc<Mutex<Vec<CrossQueueSignal>>>,
+    pub pending_present_flushes: Mutex<Vec<Weak<QueueFlushHandle>>>,
+}
+
+/// Records the submission sequence on `pool` that precedes a queue signal of `value`.
+pub fn record_cross_queue_signal(
+    queue_signals: &Mutex<Vec<CrossQueueSignal>>,
+    value: u64,
+    pool: &Arc<InflightPool>,
+    target_seq: u64,
+) {
+    if target_seq == 0 {
+        return;
+    }
+    let pool_id = pool.pool_id();
+    let mut signals = lock(queue_signals);
+    signals.retain(|s| {
+        s.pool
+            .upgrade()
+            .is_some_and(|p| p.retired_seq() < s.target_seq)
+    });
+    if let Some(existing) = signals
+        .iter_mut()
+        .find(|s| s.pool_id == pool_id && s.value == value)
+    {
+        existing.target_seq = existing.target_seq.max(target_seq);
+        existing.pool = Arc::downgrade(pool);
+        return;
+    }
+    if signals.len() >= 128 {
+        let drain = signals.len() - 127;
+        signals.drain(..drain);
+    }
+    signals.push(CrossQueueSignal {
+        value,
+        pool_id,
+        target_seq,
+        pool: Arc::downgrade(pool),
+    });
 }
 
 impl FenceObject {
     /// Records the submission sequence on `pool` that precedes `Queue::signal(self, value)`.
     pub fn record_queue_signal(&self, value: u64, pool: &Arc<InflightPool>, target_seq: u64) {
-        if target_seq == 0 {
+        record_cross_queue_signal(&self.queue_signals, value, pool, target_seq);
+    }
+
+    /// Registers a queue holding pending deferred present signals for this fence.
+    pub fn register_present_flush(&self, queue: Weak<QueueFlushHandle>) {
+        let ptr = queue.as_ptr();
+        let mut flushes = lock(&self.pending_present_flushes);
+        flushes.retain(|w| w.strong_count() > 0);
+        if let Some(existing) = flushes.iter_mut().find(|w| core::ptr::eq(w.as_ptr(), ptr)) {
+            *existing = queue;
             return;
         }
-        let pool_id = pool.pool_id();
-        let mut signals = dxmt_util::sync::lock(&self.queue_signals);
-        signals.retain(|s| {
-            s.pool
-                .upgrade()
-                .is_some_and(|p| p.retired_seq() < s.target_seq)
-        });
-        if let Some(existing) = signals
-            .iter_mut()
-            .find(|s| s.pool_id == pool_id && s.value == value)
-        {
-            existing.target_seq = existing.target_seq.max(target_seq);
-            existing.pool = Arc::downgrade(pool);
-            return;
+        flushes.push(queue);
+    }
+
+    fn snapshot_present_flushes(&self) -> Vec<Arc<QueueFlushHandle>> {
+        let mut flushes = lock(&self.pending_present_flushes);
+        if flushes.is_empty() {
+            return Vec::new();
         }
-        if signals.len() >= 128 {
-            let drain = signals.len() - 127;
-            signals.drain(..drain);
+        flushes.retain(|w| w.strong_count() > 0);
+        let handles = flushes.iter().filter_map(Weak::upgrade).collect();
+        drop(flushes);
+        handles
+    }
+
+    /// Flushes any queues holding deferred present signals for this fence before reading state.
+    pub fn flush_pending_present(&self) {
+        for handle in self.snapshot_present_flushes() {
+            handle.flush();
         }
-        signals.push(CrossQueueSignal {
-            value,
-            pool_id,
-            target_seq,
-            pool: Arc::downgrade(pool),
-        });
+    }
+
+    /// Flushes queues holding live deferred present signals at or below `target_value`.
+    pub fn flush_pending_present_for(&self, target_value: u64) {
+        for handle in self.snapshot_present_flushes() {
+            let (has_any, min_val, _) = handle.deferred_state_for_fence(&self.fence);
+            if has_any && min_val.is_some_and(|m| m <= target_value) {
+                handle.flush();
+            }
+        }
+    }
+
+    /// Flushes queues whose prior GPU submissions have retired so deferred signals are ready.
+    pub fn flush_ready_pending_present(&self) {
+        for handle in self.snapshot_present_flushes() {
+            let (has_any, _, ready_on_gpu) = handle.deferred_state_for_fence(&self.fence);
+            if has_any && ready_on_gpu {
+                handle.flush();
+            }
+        }
+    }
+
+    /// Flushes ready deferred present signals and returns the fence's completed value.
+    #[must_use]
+    pub fn get_completed_value(&self) -> u64 {
+        self.flush_ready_pending_present();
+        self.fence.completed_value()
     }
 }
 
@@ -272,7 +341,7 @@ unsafe extern "system-unwind" fn fence_get_completed_value(this: *mut c_void) ->
     }
     // SAFETY: `this` is a live `FenceObject`.
     let obj = unsafe { &*this.cast::<FenceObject>() };
-    obj.fence.completed_value()
+    obj.get_completed_value()
 }
 
 unsafe extern "system-unwind" fn fence_set_event_on_completion(
@@ -286,8 +355,11 @@ unsafe extern "system-unwind" fn fence_set_event_on_completion(
     }
     // SAFETY: `this` is a live `FenceObject`.
     let obj = unsafe { &*this.cast::<FenceObject>() };
-    // SAFETY: `this` is a live `FenceObject`.
-    let completed = unsafe { fence_get_completed_value(this) };
+    let mut completed = obj.fence.completed_value();
+    if completed < value {
+        obj.flush_pending_present_for(value);
+        completed = obj.fence.completed_value();
+    }
     complete_or_wait(
         completed,
         value,
@@ -314,6 +386,7 @@ unsafe extern "system-unwind" fn fence_signal(this: *mut c_void, value: u64) -> 
     }
     // SAFETY: `this` is a live `FenceObject`.
     let obj = unsafe { &*this.cast::<FenceObject>() };
+    obj.flush_pending_present();
     obj.fence.signal(value);
     if value != 0
         && !dxmt_core::settings::settings().enabled(dxmt_core::settings::Flags::SIGNAL_TIMELINE)
@@ -383,6 +456,7 @@ pub unsafe fn create_with_fence(
         fence,
         flags,
         queue_signals: Arc::new(Mutex::new(Vec::new())),
+        pending_present_flushes: Mutex::new(Vec::new()),
     }));
     // SAFETY: `obj` was just allocated with refcount 1; `fence_query_interface` adds a ref on success.
     let hr = unsafe { fence_query_interface(obj.cast(), riid, out) };
@@ -454,6 +528,7 @@ pub unsafe fn set_event_on_multiple_fence_completion(
         let Some(fence_obj) = (unsafe { cast_fence(raw) }) else {
             return E_INVALIDARG;
         };
+        fence_obj.flush_pending_present();
         core_fences.push(&fence_obj.fence);
     }
     let dev = this.cast::<Device>();

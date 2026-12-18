@@ -254,6 +254,7 @@ fn i64_wave_ops_split_or_error_cleanly() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -497,6 +498,7 @@ fn eval_ops_lower_for_modes_widths_sub_rows_and_half() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -727,6 +729,7 @@ fn eval_ops_reject_invalid_inputs() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -953,6 +956,7 @@ fn hull_and_domain_opcodes_lower() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1022,6 +1026,7 @@ fn hull_and_domain_opcodes_lower() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1174,6 +1179,7 @@ fn clip_distance_relinks_by_semantic_index_and_domain_loc_validates() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1304,6 +1310,7 @@ fn ps_wave_active_all_equal_emits_single_participates_ballot() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1434,6 +1441,7 @@ fn unary_fp_and_dot2add_respect_dx_precise_and_emit_safe_fmf() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1645,6 +1653,7 @@ fn wave3_dot_lowering_scalarizes_non_precise_and_uses_fma_for_sv_position() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1804,6 +1813,7 @@ fn wave3_pre_raster_dot2_add_half_emits_fma() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1924,6 +1934,7 @@ fn wave3_pixel_and_compute_dot2_add_half_emit_fma_unless_precise() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -2072,6 +2083,7 @@ fn wave3_fp_classify_and_legacy_f16_keep_fcmp_unflagged() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2217,6 +2229,7 @@ fn wave_read_lane_first_cse_and_post_discard_requery() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2338,6 +2351,7 @@ fn i_mul_and_u_mul_emit_native_32bit_mul_hi() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2379,4 +2393,99 @@ fn i_mul_and_u_mul_emit_native_32bit_mul_hi() {
     assert!(ir.contains("call i32 @air.mul_hi.u.i32("), "{ir}");
     assert!(!ir.contains("sext i32"), "{ir}");
     assert!(!ir.contains("zext i32"), "{ir}");
+}
+
+#[test]
+fn constant_ubfe_ibfe_fold_without_selects() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"bfe_const.air");
+    let tcx = cx.tcx();
+    let types = AirTypes::new(tcx);
+    let i32_ty = tcx.int(32);
+
+    let fn_ty = tcx.function(i32_ty, &[i32_ty], false);
+    let function = ok(m.add_function(b"main", fn_ty));
+    let bb = function.append_block(&cx, c"entry").unwrap();
+    let b = Builder::new(&cx);
+    b.position_at_end(bb);
+    let air = AirBuilder::new(&b, &m, &types, 0);
+
+    let bfe_ty = tcx.function(i32_ty, &[i32_ty, i32_ty, i32_ty, i32_ty], false);
+    let ubfe_fn = ok(m.get_or_insert_function(b"dx.op.ubfe.i32", bfe_ty, &[]));
+    let ibfe_fn = ok(m.get_or_insert_function(b"dx.op.ibfe.i32", bfe_ty, &[]));
+    let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+    let x = function.param(tcx, 0).unwrap();
+
+    let u20_0 = b.call(ubfe_fn, &[c32(op::UBFE), c32(20), c32(0), x]);
+    let u8_4 = b.call(ubfe_fn, &[c32(op::UBFE), c32(8), c32(4), x]);
+    let u12_20 = b.call(ubfe_fn, &[c32(op::UBFE), c32(12), c32(20), x]);
+    let u0_4 = b.call(ubfe_fn, &[c32(op::UBFE), c32(0), c32(4), x]);
+    let i8_4 = b.call(ibfe_fn, &[c32(op::IBFE), c32(8), c32(4), x]);
+    let sum = b.add(b.add(b.add(u20_0, u8_4), b.add(u12_20, u0_4)), i8_4);
+    b.ret(sum);
+
+    let entry = EntryInfo {
+        kind: shader_kind::COMPUTE,
+        name: b"main".to_vec(),
+        ..EntryInfo::default()
+    };
+    let shader = DxilShader {
+        program_type: shader_kind::COMPUTE,
+        info: ShaderInfo::default(),
+        decls: Declarations::default(),
+        io: Io::default(),
+        bitcode: Vec::new(),
+        entry,
+        lane_index_arg: u32::MAX,
+        lane_count_arg: u32::MAX,
+        include_helper_lanes: false,
+        quads_2d: false,
+        gs_locks: 0,
+        capture_hash: 0,
+        writes_uav: false,
+        writes_buffer_uav: false,
+        vs_reads_texture_bit: 0,
+        ps_non_target_effect_bit: 0,
+        ps_row_effect_deps: 0,
+    };
+    let res = Resources::default();
+    let bindings = NoBindings;
+    let conv = Converter {
+        air: &air,
+        ir: &b,
+        function,
+        binding: &bindings,
+        res: &res,
+        types: &types,
+        pso_sample_mask: u32::MAX,
+        shader_type: shader_kind::COMPUTE,
+        metal_version: SM50_SHADER_METAL_320,
+        geometry: None,
+    };
+    let lowering = Lowering {
+        conv: &conv,
+        dxil: &shader,
+        io: &shader.io,
+        lane_index_arg: shader.lane_index_arg,
+        lane_count_arg: shader.lane_count_arg,
+        entry: &shader.entry,
+        vertex_outputs: None,
+        uav_fences: None,
+        position_slice: None,
+        live_vertex_outputs: [u32::MAX; 4],
+        dead_ps_targets: 0,
+        caches: LowerCaches::default(),
+    };
+    for call in [u20_0, u8_4, u12_20, u0_4, i8_4] {
+        // SAFETY: each call is live in `function` and is not reused after `lower`.
+        ok(unsafe { lowering.lower(call) });
+    }
+    let ir = String::from_utf8(m.print()).unwrap();
+    assert!(!ir.contains("select "), "expected zero selects:\n{ir}");
+    assert!(ir.contains("and i32 %0, 1048575"), "{ir}");
+    assert!(ir.contains("lshr i32 %0, 4"), "{ir}");
+    assert!(ir.contains("and i32 "), "{ir}");
+    assert!(ir.contains("lshr i32 %0, 20"), "{ir}");
+    assert!(ir.contains("shl i32 %0, 20"), "{ir}");
+    assert!(ir.contains("ashr i32 "), "{ir}");
 }

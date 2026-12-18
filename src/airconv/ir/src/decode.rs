@@ -860,14 +860,18 @@ pub fn read_condition(
     })
 }
 
-/// `readSrcOperandSwizzle`: the operand's swizzle.
+/// `readSrcOperandSwizzle`: the operand's swizzle, or identity outside swizzle/select-1 modes.
 ///
-/// Swizzle and select-1 modes both leave the four source components in the word the C++'s
-/// union shares with the write mask. In mask mode, and on a one-component operand, the C++ fell
-/// off the function's end with an undefined value; the same word's bytes are read here. The
-/// consumers ignore the swizzle of a scalar.
+/// Only four-component operands in swizzle or select-1 mode carry a source swizzle; mask mode
+/// and non-four-component operands unconditionally return [`SWIZZLE_IDENTITY`].
 const fn swizzle(o: &Operand) -> Swizzle {
-    Swizzle(o.swizzle())
+    if o.num_components == operand::FOUR_COMPONENT
+        && matches!(o.selection, operand::SWIZZLE_MODE | operand::SELECT_1_MODE)
+    {
+        Swizzle(o.swizzle())
+    } else {
+        SWIZZLE_IDENTITY
+    }
 }
 
 const fn identity(read_type: OperandDataType) -> SrcOperandCommon {

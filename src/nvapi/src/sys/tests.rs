@@ -3,14 +3,14 @@ use super::*;
 #[test]
 fn a_short_string_is_nul_terminated_and_leaves_the_rest() {
     let mut buf = [0xaa_u8; SHORT_STRING_MAX];
-    short_string(&mut buf, "r57218_000");
-    assert_eq!(&buf[..11], b"r57218_000\0");
+    short_string(&mut buf, "r62115_000");
+    assert_eq!(&buf[..11], b"r62115_000\0");
     assert!(buf[11..].iter().all(|&b| b == 0xaa));
 }
 
 #[test]
 fn the_build_branch_names_the_sdk() {
-    assert_eq!(build_branch(), "r57218_000");
+    assert_eq!(build_branch(), "r62115_000");
 }
 
 #[test]

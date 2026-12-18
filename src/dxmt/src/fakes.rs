@@ -28,6 +28,9 @@ pub type DescriptionHook = fn(u64) -> Option<&'static str>;
 /// Thread-local hook for `MTLSharedEvent_waitUntilSignaledValue`.
 pub type WaitUntilSignaledHook = fn(u64, u64, u64);
 
+/// Thread-local hook for `MTLBuffer_newTexture`.
+pub type BufferNewTextureHook = fn(u64, *mut winemetal_sys::wire::WMTTextureInfo, u64, u64) -> u64;
+
 static NEXT_CMDBUF: AtomicU64 = AtomicU64::new(0x8000_0001);
 static QUEUE_CMDBUF_HANDLER: Mutex<Option<QueueCommandBufferHandler>> = Mutex::new(None);
 
@@ -40,6 +43,7 @@ thread_local! {
     static COMMAND_BUFFER_HOOK: Cell<Option<CommandBufferHook>> = const { Cell::new(None) };
     static DESCRIPTION_HOOK: Cell<Option<DescriptionHook>> = const { Cell::new(None) };
     static WAIT_UNTIL_SIGNALED_HOOK: Cell<Option<WaitUntilSignaledHook>> = const { Cell::new(None) };
+    static BUFFER_NEW_TEXTURE_HOOK: Cell<Option<BufferNewTextureHook>> = const { Cell::new(None) };
 }
 
 /// Sends this thread's `NSObject_retain` and `NSObject_release` calls to `hook`.
@@ -77,6 +81,11 @@ pub fn on_description(hook: Option<DescriptionHook>) {
 /// Routes this thread's `MTLSharedEvent_waitUntilSignaledValue` calls through `hook`.
 pub fn on_wait_until_signaled(hook: Option<WaitUntilSignaledHook>) {
     WAIT_UNTIL_SIGNALED_HOOK.set(hook);
+}
+
+/// Routes this thread's `MTLBuffer_newTexture` calls through `hook`.
+pub fn on_buffer_new_texture(hook: Option<BufferNewTextureHook>) {
+    BUFFER_NEW_TEXTURE_HOOK.set(hook);
 }
 
 /// Notifies the thread-local hook installed via [`on_wait_until_signaled`].
@@ -211,11 +220,14 @@ extern "C-unwind" fn fake_new_shared_tex(
 
 #[unsafe(export_name = "MTLBuffer_newTexture")]
 extern "C-unwind" fn fake_buf_new_tex(
-    _buf: u64,
-    _info: *mut winemetal_sys::wire::WMTTextureInfo,
-    _off: u64,
-    _bpr: u64,
+    buf: u64,
+    info: *mut winemetal_sys::wire::WMTTextureInfo,
+    off: u64,
+    bpr: u64,
 ) -> u64 {
+    if let Some(hook) = BUFFER_NEW_TEXTURE_HOOK.get() {
+        return hook(buf, info, off, bpr);
+    }
     0x7308
 }
 

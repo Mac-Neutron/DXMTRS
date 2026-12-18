@@ -234,6 +234,7 @@ fn hull_fitting_and_hull_domain_reflection() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -841,8 +842,226 @@ fn dxil_reflection_sets_uses_uav_bit_on_readonly_uav_shader() {
     });
 
     assert!(!shader.writes_uav);
+    assert!(!shader.writes_buffer_uav);
     assert!(!shader.info.uav_map.is_empty());
     let refl = shader.reflection();
     assert_eq!(refl.writes_uav & 1, 0);
     assert_eq!(refl.writes_uav & 8, 8);
+}
+
+#[test]
+fn writes_buffer_uav_distinguishes_texture_and_typed_buffer_from_buffer_uavs() {
+    use core::ptr;
+
+    use crate::llvm::Builder;
+
+    enum UavWriteCase {
+        Texture2dStore,
+        TypedBufferStore,
+        RawBufferStore,
+        StructuredAtomic,
+        StructuredCounter,
+    }
+
+    let run = |case: UavWriteCase| {
+        initialize_synthetic_dxil(b"cs", |cx, m| {
+            let tcx = cx.tcx();
+            let (i1_ty, i8_ty, i32_ty) = (tcx.int(1), tcx.int(8), tcx.int(32));
+            let f32_ty = tcx.float();
+            let handle_ty = tcx.ptr(i8_ty, 0);
+
+            let c1 = |v: bool| cx.const_int(i1_ty, u64::from(v), false);
+            let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+            let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+            let f32_const = |v: f32| cx.const_real(f32_ty, f64::from(v));
+            let int_md = |v: u64| cx.const_int(i32_ty, v, false).as_metadata();
+
+            let main_fn = m
+                .add_function(b"main", tcx.function(tcx.void(), &[], false))
+                .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())));
+            let bb = main_fn.append_block(cx, c"entry").unwrap();
+            let b = Builder::new(cx);
+            b.position_at_end(bb);
+
+            let decl = |name: &[u8], ret, params: &[_]| {
+                m.get_or_insert_function(name, tcx.function(ret, params, false), &[])
+                    .unwrap_or_else(|e| panic!("{}", String::from_utf8_lossy(e.text())))
+            };
+            let create_handle = decl(
+                b"dx.op.createHandle",
+                handle_ty,
+                &[i32_ty, i8_ty, i32_ty, i32_ty, i1_ty],
+            );
+            let uav = b.call(
+                create_handle,
+                &[
+                    c32(op::CREATE_HANDLE),
+                    c8(u8::try_from(resource_class::UAV).unwrap()),
+                    c32(0),
+                    c32(0),
+                    c1(false),
+                ],
+            );
+
+            let (kind, extra) = match case {
+                UavWriteCase::Texture2dStore => {
+                    let store = decl(
+                        b"dx.op.textureStore.f32",
+                        tcx.void(),
+                        &[
+                            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, f32_ty, f32_ty, f32_ty,
+                            f32_ty, i8_ty,
+                        ],
+                    );
+                    let _ = b.call(
+                        store,
+                        &[
+                            c32(op::TEXTURE_STORE),
+                            uav,
+                            c32(0),
+                            c32(0),
+                            cx.undef(i32_ty),
+                            f32_const(1.0),
+                            f32_const(0.0),
+                            f32_const(0.0),
+                            f32_const(1.0),
+                            c8(15),
+                        ],
+                    );
+                    (
+                        resource_kind::TEXTURE_2D,
+                        cx.md_node(&[int_md(0), int_md(u64::from(component_type::F32))]),
+                    )
+                }
+                UavWriteCase::TypedBufferStore => {
+                    let store = decl(
+                        b"dx.op.bufferStore.f32",
+                        tcx.void(),
+                        &[
+                            i32_ty, handle_ty, i32_ty, i32_ty, f32_ty, f32_ty, f32_ty, f32_ty,
+                            i8_ty,
+                        ],
+                    );
+                    let _ = b.call(
+                        store,
+                        &[
+                            c32(op::BUFFER_STORE),
+                            uav,
+                            c32(0),
+                            cx.undef(i32_ty),
+                            f32_const(1.0),
+                            f32_const(0.0),
+                            f32_const(0.0),
+                            f32_const(1.0),
+                            c8(15),
+                        ],
+                    );
+                    (
+                        resource_kind::TYPED_BUFFER,
+                        cx.md_node(&[int_md(0), int_md(u64::from(component_type::F32))]),
+                    )
+                }
+                UavWriteCase::RawBufferStore => {
+                    let store = decl(
+                        b"dx.op.rawBufferStore.i32",
+                        tcx.void(),
+                        &[
+                            i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty,
+                            i8_ty, i32_ty,
+                        ],
+                    );
+                    let _ = b.call(
+                        store,
+                        &[
+                            c32(op::RAW_BUFFER_STORE),
+                            uav,
+                            c32(0),
+                            cx.undef(i32_ty),
+                            c32(42),
+                            c32(0),
+                            c32(0),
+                            c32(0),
+                            c8(1),
+                            c32(4),
+                        ],
+                    );
+                    (resource_kind::RAW_BUFFER, ptr::null_mut())
+                }
+                UavWriteCase::StructuredAtomic => {
+                    let abin = decl(
+                        b"dx.op.atomicBinOp.i32",
+                        i32_ty,
+                        &[i32_ty, handle_ty, i32_ty, i32_ty, i32_ty, i32_ty, i32_ty],
+                    );
+                    let _ = b.call(
+                        abin,
+                        &[
+                            c32(op::ATOMIC_BIN_OP),
+                            uav,
+                            c32(0),
+                            c32(0),
+                            c32(0),
+                            cx.undef(i32_ty),
+                            c32(1),
+                        ],
+                    );
+                    (
+                        resource_kind::STRUCTURED_BUFFER,
+                        cx.md_node(&[int_md(1), int_md(16)]),
+                    )
+                }
+                UavWriteCase::StructuredCounter => {
+                    let ctr = decl(
+                        b"dx.op.bufferUpdateCounter",
+                        i32_ty,
+                        &[i32_ty, handle_ty, i8_ty],
+                    );
+                    let _ = b.call(ctr, &[c32(op::BUFFER_UPDATE_COUNTER), uav, c8(1)]);
+                    (
+                        resource_kind::STRUCTURED_BUFFER,
+                        cx.md_node(&[int_md(1), int_md(16)]),
+                    )
+                }
+            };
+            b.ret_void();
+
+            let uav_md = cx.md_node(&[
+                int_md(0),
+                ptr::null_mut(),
+                cx.md_string(b"uav"),
+                int_md(0),
+                int_md(0),
+                int_md(1),
+                int_md(u64::from(kind)),
+                int_md(0),
+                int_md(0),
+                int_md(0),
+                extra,
+            ]);
+            let res = cx.md_node(&[
+                ptr::null_mut(),
+                cx.md_node(&[uav_md]),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            ]);
+            cx.md_node(&[
+                main_fn.val().as_metadata(),
+                cx.md_string(b"main"),
+                ptr::null_mut(),
+                res,
+                ptr::null_mut(),
+            ])
+        })
+    };
+
+    let tex = run(UavWriteCase::Texture2dStore);
+    assert!(tex.writes_uav && !tex.writes_buffer_uav);
+    let typed = run(UavWriteCase::TypedBufferStore);
+    assert!(typed.writes_uav && !typed.writes_buffer_uav);
+    let raw = run(UavWriteCase::RawBufferStore);
+    assert!(raw.writes_uav && raw.writes_buffer_uav);
+    let atom = run(UavWriteCase::StructuredAtomic);
+    assert!(atom.writes_uav && atom.writes_buffer_uav);
+    let ctr = run(UavWriteCase::StructuredCounter);
+    assert!(ctr.writes_uav && ctr.writes_buffer_uav);
 }

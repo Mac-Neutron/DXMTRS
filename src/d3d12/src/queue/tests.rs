@@ -1560,6 +1560,7 @@ fn gpu_fence_signal_encodes_shared_event_directly_with_ring_timestamps() {
         fence: Fence::new(&mtl_dev, &helper_q),
         flags: 0,
         queue_signals: Arc::new(std::sync::Mutex::new(Vec::new())),
+        pending_present_flushes: std::sync::Mutex::new(Vec::new()),
     };
     NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
 
@@ -1660,6 +1661,7 @@ fn gpu_fence_signal_still_defers_when_resolve_query_data_pending() {
         fence: Fence::new(&mtl_dev, &helper_q),
         flags: 0,
         queue_signals: Arc::new(std::sync::Mutex::new(Vec::new())),
+        pending_present_flushes: std::sync::Mutex::new(Vec::new()),
     };
     NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
 
@@ -2724,6 +2726,7 @@ fn make_test_fence_object() -> crate::fence::FenceObject {
         fence: Fence::new(&mtl_dev, &helper_q),
         flags: 0,
         queue_signals: std::sync::Arc::new(std::sync::Mutex::new(Vec::new())),
+        pending_present_flushes: std::sync::Mutex::new(Vec::new()),
     }
 }
 
@@ -5030,12 +5033,17 @@ fn order_precise_execute_boundary_arms_pending_full_join_while_preserving_intra_
     RECORD_FENCES.with(|c| c.set(false));
 
     assert!(
-        queue.commit.lock().expect("commit").order.pending_full_join,
-        "non-empty execute under order_precise must arm pending_full_join for implicit COMMON decay"
+        !queue.commit.lock().expect("commit").order.pending_full_join,
+        "execute under order_precise must advance execute boundary without forcing pending_full_join"
     );
 
     let ops1 = RENDER_FENCE_OPS.with(|v| v.borrow().clone());
     assert_eq!(ops1.len(), 3);
+    let f_l1_0 = ops1[0]
+        .iter()
+        .find(|&&(t, _)| t == WMT_RENDER_COMMAND_UPDATE_FENCE)
+        .map(|&(_, f)| f)
+        .expect("l1_0 update fence");
     let f_a = ops1[1]
         .iter()
         .find(|&&(t, _)| t == WMT_RENDER_COMMAND_UPDATE_FENCE)
@@ -5048,8 +5056,9 @@ fn order_precise_execute_boundary_arms_pending_full_join_while_preserving_intra_
         .expect("l1_b update fence");
     assert_ne!(f_a, f_b);
 
-    // Execute #2: `l2_0` (first encoder) must perform a full join waiting on BOTH `f_a` and `f_b`,
-    // while subsequent independent `l2_1` and `l2_2` wait only on `l2_0`'s join fence and overlap.
+    // Execute #2: `l2_0` (pure Render on distinct RTV) overlaps with Execute #1's pure Render
+    // frontier (`f_a`, `f_b`) and only waits on `last_join_fence` (`f_l1_0`), while subsequent
+    // independent `l2_1` and `l2_2` also overlap.
     let mut l2_0 = make_render_encoder(0, false);
     init_test_render_rt(&mut l2_0, &rt_c);
     let mut l2_1 = make_render_encoder(1, false);
@@ -5085,17 +5094,16 @@ fn order_precise_execute_boundary_arms_pending_full_join_while_preserving_intra_
 
     let l2_0_waits = waits_of(&ops2[0]);
     assert!(
-        l2_0_waits.contains(&f_a) && l2_0_waits.contains(&f_b),
-        "first encoder of Execute #2 must full-join Execute #1 frontier [{f_a:#x}, {f_b:#x}]; waits={l2_0_waits:?}"
+        l2_0_waits.contains(&f_l1_0) && !l2_0_waits.contains(&f_a) && !l2_0_waits.contains(&f_b),
+        "pure Render l2_0 in Execute #2 must overlap with Execute #1 pure Render frontier [{f_a:#x}, {f_b:#x}]; waits={l2_0_waits:?}"
     );
-    let f_l2_0 = update_of(&ops2[0]);
     let f_l2_1 = update_of(&ops2[1]);
     let l2_1_waits = waits_of(&ops2[1]);
     let l2_2_waits = waits_of(&ops2[2]);
-    assert_eq!(l2_1_waits, vec![f_l2_0]);
+    assert_eq!(l2_1_waits, vec![f_l1_0]);
     assert_eq!(
         l2_2_waits,
-        vec![f_l2_0],
+        vec![f_l1_0],
         "independent l2_2 inside Execute #2 must overlap with l2_1 ({f_l2_1:#x}); waits={l2_2_waits:?}"
     );
     assert!(!l2_2_waits.contains(&f_l2_1));
@@ -6260,6 +6268,7 @@ fn cross_queue_qv_resolve_waits_for_gpu_fence_signal_queue_retirement() {
         fence: Fence::new(&mtl_dev, &helper_q),
         flags: 0,
         queue_signals: Arc::new(std::sync::Mutex::new(Vec::new())),
+        pending_present_flushes: std::sync::Mutex::new(Vec::new()),
     };
     assert_eq!(queue_a.signal(&fence_obj, 5), crate::com::S_OK);
     // Reset `retired_seq` to `0` after `signal` (since `new_for_test` has no wait_thread) so
@@ -7410,6 +7419,7 @@ fn open_cb_signal_target_seq_and_zero_csb_query_heap() {
             dst_tex: std::sync::Arc::clone(&dst_tex),
             src_handle: 0xABCD,
             dst_handle: 0xDCBA,
+            src_heap: None,
         }),
         retained_objs: Vec::new(),
     };
@@ -7715,6 +7725,7 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
             dst_tex: Arc::clone(&dst_tex),
             src_handle: 0xABCD,
             dst_handle: 0xDCBA,
+            src_heap: None,
         }),
         retained_objs: Vec::new(),
     };
@@ -7780,6 +7791,7 @@ fn deferred_present_copy_with_trailing_timestamp_only_resolves_samples_and_defer
             dst_tex,
             src_handle: 0xABCD,
             dst_handle: 0xDCBA,
+            src_heap: None,
         }),
         retained_objs: Vec::new(),
     };
@@ -7913,25 +7925,53 @@ fn signal_and_wait_flush_deferred_present_copy_before_fence_ordering() {
         dst_tex: Arc::clone(&dst_tex),
         src_handle: 0xABCD,
         dst_handle: 0xDCBA,
+        src_heap: None,
     };
 
-    // 1. `Queue::signal` must flush pending `deferred_present_copy` before fence ordering.
+    // 1. `Queue::signal` keeps `deferred_present_copy` deferred (0 CBs committed),
+    //    sets `asked_value() == 5`, and increments `cpu_pending` until flushed.
     q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
     let fence = make_test_fence_object();
+    let shared_handle = fence.fence.current().shared.handle();
+    SIGNAL_EVENT_CALLS.with(|v| v.borrow_mut().clear());
+    BLIT_ENCODER_COUNT.with(|c| c.set(0));
     assert_eq!(q.signal(&fence, 5), crate::com::S_OK);
     assert!(
         q.commit
             .lock()
             .expect("commit")
             .deferred_present_copy
+            .is_some(),
+        "Queue::signal must keep deferred_present_copy deferred"
+    );
+    assert_eq!(q.commit.lock().expect("commit").timeline_value, 0);
+    assert_eq!(fence.fence.asked_value(), 5);
+    assert_eq!(fence.fence.cpu_pending(), 1);
+    assert!(SIGNAL_EVENT_CALLS.with(|v| v.borrow().is_empty()));
+
+    // External observation via `FenceObject::get_completed_value` flushes both
+    // `deferred_present_copy` and the deferred fence signal cleanly.
+    let _ = fence.get_completed_value();
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
             .is_none(),
-        "Queue::signal must flush deferred_present_copy"
+        "FenceObject::get_completed_value must flush deferred_present_copy"
     );
     assert_eq!(q.commit.lock().expect("commit").timeline_value, 1);
-    assert_eq!(fence.fence.asked_value(), 5);
+    assert_eq!(fence.fence.cpu_pending(), 0);
+    assert_eq!(BLIT_ENCODER_COUNT.with(Cell::get), 1);
+    assert!(
+        SIGNAL_EVENT_CALLS.with(|v| v.borrow().contains(&(0x7000, shared_handle, 5))),
+        "flushing deferred_present_copy must encode deferred signal 5"
+    );
 
-    // 2. `Queue::wait` must also flush pending `deferred_present_copy`.
+    // 2. `Queue::wait` must also flush pending `deferred_present_copy` (and any signal deferred behind it).
     q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+    assert_eq!(q.signal(&fence, 6), crate::com::S_OK);
+    assert_eq!(fence.fence.cpu_pending(), 1);
     assert_eq!(q.wait(&fence, 6), crate::com::S_OK);
     assert!(
         q.commit
@@ -7942,6 +7982,7 @@ fn signal_and_wait_flush_deferred_present_copy_before_fence_ordering() {
         "Queue::wait must flush deferred_present_copy"
     );
     assert_eq!(q.commit.lock().expect("commit").timeline_value, 2);
+    assert_eq!(fence.fence.cpu_pending(), 0);
 
     drop(q);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
@@ -7951,6 +7992,15 @@ fn signal_and_wait_flush_deferred_present_copy_before_fence_ordering() {
 #[test]
 fn deferred_present_copy_defers_when_signal_timeline_disabled() {
     use std::sync::Arc;
+
+    use dxmt_core::presenter::{Presenter, PresenterDesc};
+    use dxmt_util::{com::ComObject, private_data::PrivateData};
+
+    use crate::abi::{
+        pipeline::SampleDesc,
+        resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
+        vtbl::ID3D12Resource2Vtbl,
+    };
 
     let mut dev_box = Device::new_dummy();
     // SAFETY: fake live `MTLDevice` handle for test queue creation.
@@ -8011,6 +8061,7 @@ fn deferred_present_copy_defers_when_signal_timeline_disabled() {
             dst_tex: Arc::clone(&dst_tex),
             src_handle: 0xABCD,
             dst_handle: 0xDCBA,
+            src_heap: None,
         }),
         retained_objs: Vec::new(),
     };
@@ -8043,23 +8094,365 @@ fn deferred_present_copy_defers_when_signal_timeline_disabled() {
     );
 
     let fence = make_test_fence_object();
+    let shared_handle = fence.fence.current().shared.handle();
+    SIGNAL_EVENT_CALLS.with(|v| v.borrow_mut().clear());
+    BLIT_ENCODER_COUNT.with(|c| c.set(0));
     assert_eq!(q_def.signal(&fence, 1), crate::com::S_OK);
-    let (after_sig_seq, after_sig_dpc_none) = {
+    let (after_sig_seq, after_sig_dpc_some) = {
         let c = q_def.commit.lock().expect("commit");
-        (c.last_committed_seq, c.deferred_present_copy.is_none())
+        (c.last_committed_seq, c.deferred_present_copy.is_some())
     };
     assert_eq!(
-        after_sig_seq, 1,
-        "subsequent signal must flush deferred_present_copy and commit 1 command buffer"
+        after_sig_seq, 0,
+        "Queue::signal must keep deferred_present_copy deferred with 0 CBs committed"
     );
     assert!(
-        after_sig_dpc_none,
-        "subsequent signal must clear deferred_present_copy"
+        after_sig_dpc_some,
+        "Queue::signal must leave deferred_present_copy deferred until Present or fence observation"
+    );
+    assert_eq!(fence.fence.asked_value(), 1);
+    assert_eq!(fence.fence.cpu_pending(), 1);
+
+    // Calling `Queue::present` with matching `backbuffer` elides the deferred copy AND drains
+    // the deferred signal onto Present's command buffer with balanced `cpu_pending == 0`.
+    // SAFETY: dummy non-zero `MTLDevice` handle.
+    let pres = Arc::new(unsafe {
+        Presenter::new(&PresenterDesc {
+            device: 0x1001,
+            layer: 0,
+            library: 0,
+            scale_factor: 1.0,
+            sample_count: 1,
+        })
+    });
+    // SAFETY: `crate::list::LIST_VTBL` is static and unused here.
+    let res_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    let backbuffer = crate::resource::Resource {
+        vtbl: res_vtbl,
+        com: ComObject::new(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        texture: Some(Arc::clone(&dst_tex)),
+        buffer: None,
+        placed_heap: ptr::null_mut(),
+        placed_offset: 0,
+        placed_size: 0,
+        swapchain_flip_discard_queue: None,
+        desc: ResourceDesc {
+            dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+            alignment: 0,
+            width: 64,
+            height: 64,
+            depth_or_array_size: 1,
+            mip_levels: 1,
+            format: 80,
+            sample_desc: SampleDesc {
+                count: 1,
+                quality: 0,
+            },
+            layout: 0,
+            flags: 0,
+        },
+        heap_props: HeapProperties {
+            r#type: 1,
+            cpu_page_property: 0,
+            memory_pool_preference: 0,
+            creation_node_mask: 1,
+            visible_node_mask: 1,
+        },
+    };
+    assert_eq!(
+        q_def.present(&pres, &backbuffer, ptr::null_mut(), 0.0, 0.0),
+        crate::com::S_OK
+    );
+    let (after_pres_seq, after_pres_dpc_none, after_pres_sigs_empty) = {
+        let c = q_def.commit.lock().expect("commit");
+        (
+            c.last_committed_seq,
+            c.deferred_present_copy.is_none(),
+            c.deferred_present_signals.is_empty(),
+        )
+    };
+    assert_eq!(after_pres_seq, 1);
+    assert!(after_pres_dpc_none);
+    assert!(after_pres_sigs_empty);
+    assert_eq!(fence.fence.cpu_pending(), 0);
+    assert_eq!(
+        BLIT_ENCODER_COUNT.with(Cell::get),
+        0,
+        "Queue::present must elide deferred_present_copy instead of emitting a copy blit"
+    );
+    assert!(
+        SIGNAL_EVENT_CALLS.with(|v| v.borrow().contains(&(0x7000, shared_handle, 1))),
+        "Queue::present must encode deferred signal 1 onto Present's command buffer"
     );
 
+    drop(backbuffer);
+    drop(pres);
     drop(copy_list);
     drop(q_def);
 
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn fence_polling_and_older_set_event_do_not_flush_deferred_present_copy_while_gpu_inflight() {
+    use core::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    SHARED_EVENT_TRACKING.with(|c| c.set(true));
+    SHARED_SIGNALED_VALUES.with(|m| m.borrow_mut().clear());
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0xEA10));
+
+    let mut dev_box = Device::new_dummy();
+    // SAFETY: fake live `MTLDevice` handle for test queue creation.
+    dev_box.mtl = unsafe { Obj::adopt(0xE107) };
+    let dev = Box::into_raw(dev_box);
+    // SAFETY: fake `MTLCommandQueue` handle.
+    let q_mtl = unsafe { Obj::adopt(0xE207) }.expect("non-zero");
+    let q = Queue::new_with_timeline_for_test(dev, q_mtl, false);
+
+    // SAFETY: fake `MTLDevice` handle for `Texture::new`.
+    let tex_dev = unsafe { Obj::adopt(1) }.expect("non-zero");
+    let tex_info = winemetal_wire::WMTTextureInfo {
+        pixel_format: 80,
+        width: 16,
+        height: 16,
+        depth: 1,
+        array_length: 1,
+        bits: (winemetal_wire::WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    let src_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let dst_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let seed_dpc = || crate::device::DeferredPresentCopy {
+        queue_pool_id: q.pool.pool_id(),
+        src_tex: Arc::clone(&src_tex),
+        dst_tex: Arc::clone(&dst_tex),
+        src_handle: 0xABCD,
+        dst_handle: 0xDCBA,
+        src_heap: None,
+    };
+
+    // Simulate earlier in-flight GPU work (`last_committed_seq == 5`, `retired_seq == 3`).
+    q.commit.lock().expect("commit").last_committed_seq = 5;
+    q.pool.retired_seq.store(3, Ordering::Release);
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+
+    // SAFETY: fake `MTLCommandQueue` handle for `Fence::new`.
+    let helper_q = unsafe { Obj::adopt(0xE208) }.expect("non-zero");
+    let mut fence_raw: *mut c_void = ptr::null_mut();
+    let core_fence = dxmt_core::fence::Fence::new(&tex_dev, &helper_q);
+    core_fence.signal(8);
+    let iid_fence = crate::com::IID_ID3D12_FENCE;
+    // SAFETY: `dev`, `iid_fence`, and `&raw mut fence_raw` are valid test arguments.
+    let hr_fence = unsafe {
+        crate::fence::create_with_fence(
+            dev,
+            core_fence,
+            0,
+            (&raw const iid_fence).cast(),
+            &raw mut fence_raw,
+        )
+    };
+    assert_eq!(hr_fence, crate::com::S_OK);
+    // SAFETY: `fence_raw` is a live `FenceObject` created by `create_with_fence`.
+    let fence = unsafe { &*fence_raw.cast::<crate::fence::FenceObject>() };
+    // Defer signals 10 and 12 (registering min_val = 10 for this queue).
+    assert_eq!(q.signal(fence, 10), crate::com::S_OK);
+    assert_eq!(q.signal(fence, 12), crate::com::S_OK);
+
+    // 1. Polling `GetCompletedValue()` while `retired_seq (3) < last_committed_seq (5)` must NOT
+    //    flush `deferred_present_copy`!
+    assert_eq!(fence.get_completed_value(), 8);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some(),
+        "get_completed_value must NOT flush deferred_present_copy while GPU work is in flight"
+    );
+
+    // 2. Waiting on an already-completed or lower value (`value == 8`, `< min_val == 10`) via
+    //    `SetEventOnCompletion(8, null)` must NOT flush `deferred_present_copy`!
+    // SAFETY: `fence_raw` is a live `FenceObject` with `FENCE_VTBL`.
+    let hr_old = unsafe { (fence.vtbl.set_event_on_completion)(fence_raw, 8, ptr::null_mut()) };
+    assert_eq!(hr_old, crate::com::S_OK);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some(),
+        "SetEventOnCompletion(8) must NOT flush deferred_present_copy for deferred signal 10"
+    );
+
+    // 3. Waiting on `value == 9` (`> completed 8`, `< min_val 10`) with a non-null event also
+    //    must NOT flush `deferred_present_copy`!
+    let fake_event: *mut c_void = ptr::with_exposed_provenance_mut(0x1234_usize);
+    // SAFETY: `fence_raw` is a live `FenceObject` with `FENCE_VTBL`.
+    let hr_mid = unsafe { (fence.vtbl.set_event_on_completion)(fence_raw, 9, fake_event) };
+    assert_eq!(hr_mid, crate::com::S_OK);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some(),
+        "SetEventOnCompletion(9 < 10) must NOT flush deferred_present_copy"
+    );
+
+    // 4. Once `retired_seq` advances to `last_committed_seq` (5), `get_completed_value()` flushes!
+    q.pool.retired_seq.store(5, Ordering::Release);
+    let _ = fence.get_completed_value();
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_none(),
+        "get_completed_value must flush deferred_present_copy once retired_seq >= last_committed_seq"
+    );
+    assert_eq!(fence.fence.cpu_pending(), 0);
+
+    // 5. Even when `retired_seq < last_committed_seq`, `SetEventOnCompletion(13)` (>= min_val 13)
+    //    must flush `deferred_present_copy` before waiting so it never deadlocks.
+    q.commit.lock().expect("commit").last_committed_seq = 8;
+    q.pool.retired_seq.store(6, Ordering::Release);
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+    assert_eq!(q.signal(fence, 13), crate::com::S_OK);
+    // SAFETY: `fence_raw` is a live `FenceObject` with `FENCE_VTBL`.
+    let hr_cur = unsafe { (fence.vtbl.set_event_on_completion)(fence_raw, 13, fake_event) };
+    assert_eq!(hr_cur, crate::com::S_OK);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_none(),
+        "SetEventOnCompletion(13) must flush deferred_present_copy for deferred signal 13"
+    );
+    assert_eq!(fence.fence.cpu_pending(), 0);
+
+    // SAFETY: release the test `FenceObject` before freeing `dev`.
+    unsafe { (fence.vtbl.release)(fence_raw) };
+    SHARED_EVENT_TRACKING.with(|c| c.set(false));
+    SHARED_SIGNALED_VALUES.with(|m| m.borrow_mut().clear());
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
+
+    drop(q);
+    // SAFETY: `dev` was allocated via `Box::into_raw`.
+    drop(unsafe { Box::from_raw(dev) });
+}
+
+#[test]
+fn multi_frame_present_resets_fence_minimum_deferred_value() {
+    use core::sync::atomic::Ordering;
+    use std::sync::Arc;
+
+    SHARED_EVENT_TRACKING.with(|c| c.set(true));
+    SHARED_SIGNALED_VALUES.with(|m| m.borrow_mut().clear());
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0xEB10));
+
+    let mut dev_box = Device::new_dummy();
+    // SAFETY: fake live `MTLDevice` handle for test queue creation.
+    dev_box.mtl = unsafe { Obj::adopt(0xE108) };
+    let dev = Box::into_raw(dev_box);
+    // SAFETY: fake `MTLCommandQueue` handle.
+    let q_mtl = unsafe { Obj::adopt(0xE209) }.expect("non-zero");
+    let q = Queue::new_with_timeline_for_test(dev, q_mtl, false);
+
+    // SAFETY: fake `MTLDevice` handle for `Texture::new`.
+    let tex_dev = unsafe { Obj::adopt(1) }.expect("non-zero");
+    let tex_info = winemetal_wire::WMTTextureInfo {
+        pixel_format: 80,
+        width: 16,
+        height: 16,
+        depth: 1,
+        array_length: 1,
+        bits: (winemetal_wire::WMT_TEXTURE_TYPE2D & 0xff) | (1 << 8) | (1 << 16),
+        options: 0,
+        flags: 0,
+        mach_port: 0,
+        gpu_resource_id: 0,
+    };
+    let src_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let dst_tex = Arc::new(dxmt_core::resource::Texture::new(tex_info, &tex_dev));
+    let seed_dpc = || crate::device::DeferredPresentCopy {
+        queue_pool_id: q.pool.pool_id(),
+        src_tex: Arc::clone(&src_tex),
+        dst_tex: Arc::clone(&dst_tex),
+        src_handle: 0xABCD,
+        dst_handle: 0xDCBA,
+        src_heap: None,
+    };
+
+    // SAFETY: fake `MTLCommandQueue` handle for `Fence::new`.
+    let helper_q = unsafe { Obj::adopt(0xE20A) }.expect("non-zero");
+    let mut fence_raw: *mut c_void = ptr::null_mut();
+    let core_fence = dxmt_core::fence::Fence::new(&tex_dev, &helper_q);
+    let iid_fence = crate::com::IID_ID3D12_FENCE;
+    // SAFETY: `dev`, `iid_fence`, and `&raw mut fence_raw` are valid test arguments.
+    let hr_fence = unsafe {
+        crate::fence::create_with_fence(
+            dev,
+            core_fence,
+            0,
+            (&raw const iid_fence).cast(),
+            &raw mut fence_raw,
+        )
+    };
+    assert_eq!(hr_fence, crate::com::S_OK);
+    // SAFETY: `fence_raw` is a live `FenceObject` with `FENCE_VTBL`.
+    let fence = unsafe { &*fence_raw.cast::<crate::fence::FenceObject>() };
+
+    // Frame 1: defer copy + signal(1), then drain deferred signals on Present (via flush).
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+    assert_eq!(q.signal(fence, 1), crate::com::S_OK);
+    q.flush_deferred_present_copy();
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_signals
+            .is_empty()
+    );
+
+    // Frame 2: advance GPU submissions (`last_committed_seq > retired_seq`), defer copy + signal(3).
+    q.commit.lock().expect("commit").last_committed_seq = 10;
+    q.pool.retired_seq.store(8, Ordering::Release);
+    q.commit.lock().expect("commit").deferred_present_copy = Some(seed_dpc());
+    assert_eq!(q.signal(fence, 3), crate::com::S_OK);
+
+    // Frame 2 waits on Frame 1's fence value (`1`) via `SetEventOnCompletion(1, fake_event)` while
+    // `fence.completed_value() == 0`. Frame 2's only live deferred signal on `fence` is `3 > 1`,
+    // so Frame 2's `deferred_present_copy` MUST NOT be flushed!
+    let fake_event: *mut c_void = ptr::with_exposed_provenance_mut(0x1235_usize);
+    // SAFETY: `fence_raw` is a live `FenceObject` with `FENCE_VTBL`.
+    let hr_wait1 = unsafe { (fence.vtbl.set_event_on_completion)(fence_raw, 1, fake_event) };
+    assert_eq!(hr_wait1, crate::com::S_OK);
+    assert!(
+        q.commit
+            .lock()
+            .expect("commit")
+            .deferred_present_copy
+            .is_some(),
+        "SetEventOnCompletion(1) on Frame 2 must NOT flush deferred_present_copy whose only live deferred signal is 3"
+    );
+
+    // Cleanup.
+    q.flush_deferred_present_copy();
+    // SAFETY: release the test `FenceObject` before freeing `dev`.
+    unsafe { (fence.vtbl.release)(fence_raw) };
+    SHARED_EVENT_TRACKING.with(|c| c.set(false));
+    SHARED_SIGNALED_VALUES.with(|m| m.borrow_mut().clear());
+    NEXT_SHARED_EVENT_HANDLE.with(|c| c.set(0));
+    drop(q);
     // SAFETY: `dev` was allocated via `Box::into_raw`.
     drop(unsafe { Box::from_raw(dev) });
 }
@@ -9142,13 +9535,54 @@ fn order_precise_upscale_passthrough_reuses_single_frontier_and_rejects_multi_fr
         "reader of upscale output must wait on reused fence f0"
     );
 
-    // 2. Two independent frontiers (`frontier_dag.len() == 2`): passthrough returns `None`.
+    // 2. Two independent frontiers (`frontier_dag.len() == 2`):
+    //    (a) when `up` depends on only `f_read` (not `f_indep`), passthrough reuses `f_read`,
+    //        advances `slot_seq[f_read]` / `frontier_dag` to a fresh `fence_seq`, and preserves
+    //        `f_indep` on `frontier_dag`.
     let mut independent = make_blit_encoder(3);
     independent.base.writes[0] = other.descriptor_ptr();
     independent.base.write_count = 1;
     let f_indep = order.order_precise(&independent.base, &[], false, false, false);
     assert_ne!(f_indep, f_read);
     assert_eq!(order.frontier_dag.len(), 2);
+    let seq_multi_before = order.slot_seq[usize::from(f_read)];
+    assert_eq!(
+        order.try_order_precise_upscale_passthrough(&up.base),
+        Some(f_read)
+    );
+    let expected_seq = order.fence_seq;
+    assert!(expected_seq > seq_multi_before);
+    assert_eq!(order.slot_seq[usize::from(f_read)], expected_seq);
+    assert_eq!(order.frontier_dag.len(), 2);
+    assert!(order.frontier_dag.iter().any(|fe| {
+        fe.fence == f_read
+            && fe.seq == expected_seq
+            && fe.cov[super::order::EncoderClass::Compute as usize] == expected_seq
+    }));
+    assert!(order.frontier_dag.iter().any(|fe| fe.fence == f_indep));
+    let multi_writer = order
+        .last_writer
+        .get(&output.descriptor_ptr())
+        .copied()
+        .expect("up.output must be recorded in last_writer");
+    assert_eq!(
+        multi_writer,
+        super::order::FenceRef {
+            fence: f_read,
+            seq: expected_seq,
+        }
+    );
+    assert_eq!(order.prev_encoder_ref, Some(multi_writer));
+
+    //    (b) if another live frontier entry (`f_indep`) reaches `f_read`, concurrent `MTLFence`
+    //        reuse is unsafe and passthrough returns `None`.
+    let rf = usize::from(f_read);
+    order.slot_reach[usize::from(f_indep)][rf / 64] |= 1u64 << (rf % 64);
+    assert_eq!(order.try_order_precise_upscale_passthrough(&up.base), None);
+    order.slot_reach[usize::from(f_indep)][rf / 64] &= !(1u64 << (rf % 64));
+
+    // 3. When `up` depends on BOTH `f_read` and `f_indep` (`waits.len() == 2`), passthrough returns `None`.
+    up.exposure = Some(other);
     assert_eq!(order.try_order_precise_upscale_passthrough(&up.base), None);
 }
 
@@ -10790,4 +11224,252 @@ fn stage_precise_common_to_copy_dest_avoids_full_join_and_fences_blit_writer() {
             "Blit writer of key_a must wait on prior frontier reader/writer {f}; ops={writer_ops:?}"
         );
     }
+}
+
+#[test]
+fn execute_boundary_stage_precise_overlaps_pure_render_vertex_with_prior_fragment() {
+    use crate::{
+        abi::barrier::{
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
+        },
+        encoder::{BarrierEvent, BarrierEventKind},
+    };
+
+    let mut order = OrderState::new(false);
+    order.order_precise = true;
+    order.stage_precise = true;
+    seed_order_handles(&mut order);
+
+    let f_join = order.order(None, true, false);
+    let key_rt_a = core::ptr::without_provenance::<c_void>(0x2010_0001);
+    let key_rt_b = core::ptr::without_provenance::<c_void>(0x2010_0002);
+
+    // Batch A: pure Render pass writing `key_rt_a` (FRAGMENT).
+    let mut e_a = make_render_encoder(1, false);
+    e_a.base.writes[0] = key_rt_a;
+    e_a.base.write_count = 1;
+    let f_a = order.order_precise(&e_a.base, &[], false, false, false);
+    order.advance_execute_boundary();
+
+    // Batch B: distinct-RTV Render pass has no wait on `f_a` at all (only `f_join`).
+    let mut e_b_distinct = make_render_encoder(2, false);
+    e_b_distinct.base.writes[0] = key_rt_b;
+    e_b_distinct.base.write_count = 1;
+    let f_b_distinct = order.order_precise(&e_b_distinct.base, &[], false, false, false);
+    let stages_distinct =
+        capture_render_fence_stages(&mut order, f_b_distinct, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages_distinct.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_join)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "distinct RTV must wait only on last_join_fence at VERTEX; stages={stages_distinct:?}"
+    );
+    assert!(
+        !stages_distinct
+            .iter()
+            .any(|&(t, h, _)| t == WMT_RENDER_COMMAND_WAIT_FOR_FENCE
+                && h == order.fence_handles[usize::from(f_a)]),
+        "distinct RTV must NOT wait on Batch A pure Render {f_a}; stages={stages_distinct:?}"
+    );
+
+    // Batch B: Render pass after `ResourceBarrier(RTV -> PS_SRV)` on `key_rt_a` waits on `f_a`
+    // ONLY at FRAGMENT stage (`use_stage_split`), overlapping Batch B VERTEX with Batch A FRAGMENT.
+    order.advance_barriers(&BarrierEvent {
+        barrier_id: 1,
+        kind: BarrierEventKind::Transition {
+            key: key_rt_a,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        },
+        compute_scope: 0,
+    });
+    let mut e_b_srv = make_render_encoder(3, false);
+    e_b_srv.base.writes[0] = key_rt_b;
+    e_b_srv.base.write_count = 1;
+    let f_b_srv = order.order_precise(&e_b_srv.base, &[], false, false, false);
+    let stages_srv = capture_render_fence_stages(&mut order, f_b_srv, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        stages_srv.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_a)],
+            WMT_RENDER_STAGE_FRAGMENT
+        )),
+        "RTV -> PS_SRV across ExecuteCommandLists must wait on f_a at FRAGMENT; stages={stages_srv:?}"
+    );
+    assert!(
+        !stages_srv.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order.fence_handles[usize::from(f_a)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "RTV -> PS_SRV across ExecuteCommandLists must NOT block VERTEX on f_a; stages={stages_srv:?}"
+    );
+}
+
+#[test]
+fn execute_boundary_fences_decayed_compute_and_blit_writes_before_next_batch_readers() {
+    let key_buf_src = core::ptr::without_provenance::<c_void>(0x2020_0001);
+    let key_buf_dst = core::ptr::without_provenance::<c_void>(0x2020_0002);
+
+    // 1. Batch A Compute UAV write -> Batch B Render & Blit COPY_SOURCE without explicit barrier.
+    let mut order_comp = OrderState::new(false);
+    order_comp.order_precise = true;
+    order_comp.stage_precise = true;
+    seed_order_handles(&mut order_comp);
+    let _ = order_comp.order(None, true, false);
+
+    let mut e_comp = EncoderData::new(EncoderType::Compute, 1);
+    e_comp.writes_unknown = false;
+    let f_comp = order_comp.order_precise(&e_comp, &[], false, false, false);
+    order_comp.advance_execute_boundary();
+
+    let e_render = make_render_encoder(2, false);
+    let f_render = order_comp.order_precise(&e_render.base, &[], false, false, false);
+    let render_stages =
+        capture_render_fence_stages(&mut order_comp, f_render, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        render_stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order_comp.fence_handles[usize::from(f_comp)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "next-batch Render must wait on Batch A Compute fence at VERTEX; stages={render_stages:?}"
+    );
+
+    let mut e_blit_read = make_blit_encoder(3);
+    e_blit_read.reads[0] = key_buf_src;
+    e_blit_read.read_count = 1;
+    let f_blit_read = order_comp.order_precise(&e_blit_read.base, &[], false, false, false);
+    let blit_ops = capture_blit_fence_ops(&mut order_comp, f_blit_read);
+    assert!(
+        blit_ops.contains(&(
+            0x8400,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+            order_comp.fence_handles[usize::from(f_comp)]
+        )),
+        "next-batch Blit COPY_SOURCE must wait on Batch A Compute fence; ops={blit_ops:?}"
+    );
+
+    // 2. Batch A Blit write -> Batch B Render & Blit COPY_SOURCE without explicit barrier.
+    let mut order_blit = OrderState::new(false);
+    order_blit.order_precise = true;
+    order_blit.stage_precise = true;
+    seed_order_handles(&mut order_blit);
+    let _ = order_blit.order(None, true, false);
+
+    let mut e_b_write = make_blit_encoder(1);
+    e_b_write.base.writes[0] = key_buf_dst;
+    e_b_write.base.write_count = 1;
+    let f_b_write = order_blit.order_precise(&e_b_write.base, &[], false, false, false);
+    order_blit.advance_execute_boundary();
+
+    let e_render2 = make_render_encoder(2, false);
+    let f_render2 = order_blit.order_precise(&e_render2.base, &[], false, false, false);
+    let second_render_stages =
+        capture_render_fence_stages(&mut order_blit, f_render2, WMT_RENDER_STAGE_VERTEX);
+    assert!(
+        second_render_stages.contains(&(
+            WMT_RENDER_COMMAND_WAIT_FOR_FENCE,
+            order_blit.fence_handles[usize::from(f_b_write)],
+            WMT_RENDER_STAGE_VERTEX
+        )),
+        "next-batch Render must wait on Batch A Blit writer fence at VERTEX; stages={second_render_stages:?}"
+    );
+
+    let mut e_b_copy = make_blit_encoder(3);
+    e_b_copy.reads[0] = key_buf_dst;
+    e_b_copy.read_count = 1;
+    let f_b_copy = order_blit.order_precise(&e_b_copy.base, &[], false, false, false);
+    let copy_ops = capture_blit_fence_ops(&mut order_blit, f_b_copy);
+    assert!(
+        copy_ops.contains(&(
+            0x8400,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+            order_blit.fence_handles[usize::from(f_b_write)]
+        )),
+        "next-batch Blit COPY_SOURCE must wait on Batch A Blit writer fence; ops={copy_ops:?}"
+    );
+
+    // 3. Batch A Render writing occlusion visibility_buffer -> Batch B Blit COPY_SOURCE without barrier.
+    let mut order_vis = OrderState::new(false);
+    order_vis.order_precise = true;
+    order_vis.stage_precise = true;
+    seed_order_handles(&mut order_vis);
+    let _ = order_vis.order(None, true, false);
+
+    let mut e_vis = make_render_encoder(1, false);
+    e_vis.visibility_buffer = 0x9000;
+    let f_vis = order_vis.order_precise(&e_vis.base, &[], false, false, false);
+    order_vis.advance_execute_boundary();
+
+    let mut e_vis_copy = make_blit_encoder(2);
+    e_vis_copy.reads[0] = key_buf_src;
+    e_vis_copy.read_count = 1;
+    let f_vis_copy = order_vis.order_precise(&e_vis_copy.base, &[], false, false, false);
+    let vis_copy_ops = capture_blit_fence_ops(&mut order_vis, f_vis_copy);
+    assert!(
+        vis_copy_ops.contains(&(
+            0x8400,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+            order_vis.fence_handles[usize::from(f_vis)]
+        )),
+        "next-batch Blit COPY_SOURCE must wait on Batch A visibility_buffer Render fence; ops={vis_copy_ops:?}"
+    );
+}
+
+#[test]
+fn execute_boundary_fences_decayed_render_reads_before_compute_and_blit_writes() {
+    let key_buf_dst = core::ptr::without_provenance::<c_void>(0x2030_0001);
+
+    // 1. Batch A Render -> advance_execute_boundary -> Batch B Compute UAV write without barrier.
+    let mut order_comp = OrderState::new(false);
+    order_comp.order_precise = true;
+    order_comp.stage_precise = true;
+    seed_order_handles(&mut order_comp);
+    let _ = order_comp.order(None, true, false);
+
+    let e_render = make_render_encoder(1, false);
+    let f_render = order_comp.order_precise(&e_render.base, &[], false, false, false);
+    order_comp.advance_execute_boundary();
+
+    let mut e_comp = EncoderData::new(EncoderType::Compute, 2);
+    e_comp.writes_unknown = false;
+    let f_comp = order_comp.order_precise(&e_comp, &[], false, false, false);
+    let comp_ops = capture_compute_fence_ops(&mut order_comp, f_comp);
+    assert!(
+        comp_ops.contains(&(
+            WMT_COMPUTE_COMMAND_WAIT_FOR_FENCE,
+            order_comp.fence_handles[usize::from(f_render)]
+        )),
+        "next-batch Compute UAV write must wait on Batch A Render fence; ops={comp_ops:?}"
+    );
+
+    // 2. Batch A Render -> advance_execute_boundary -> Batch B Blit COPY_DEST write without barrier.
+    let mut order_blit = OrderState::new(false);
+    order_blit.order_precise = true;
+    order_blit.stage_precise = true;
+    seed_order_handles(&mut order_blit);
+    let _ = order_blit.order(None, true, false);
+
+    let e_render2 = make_render_encoder(1, false);
+    let f_render2 = order_blit.order_precise(&e_render2.base, &[], false, false, false);
+    order_blit.advance_execute_boundary();
+
+    let mut e_blit_write = make_blit_encoder(2);
+    e_blit_write.base.writes[0] = key_buf_dst;
+    e_blit_write.base.write_count = 1;
+    let f_blit_write = order_blit.order_precise(&e_blit_write.base, &[], false, false, false);
+    let blit_ops = capture_blit_fence_ops(&mut order_blit, f_blit_write);
+    assert!(
+        blit_ops.contains(&(
+            0x8400,
+            WMT_BLIT_COMMAND_WAIT_FOR_FENCE,
+            order_blit.fence_handles[usize::from(f_render2)]
+        )),
+        "next-batch Blit COPY_DEST write must wait on Batch A Render fence; ops={blit_ops:?}"
+    );
 }

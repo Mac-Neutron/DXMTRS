@@ -104,7 +104,7 @@ src/d3d9/src/state_block.rs
 src/d3d9/src/vertex_decl.rs
 src/d3d9/src/vertex_shader.rs
 src/d3d9/src/pixel_shader.rs'
-API_LOCK_EXEMPT='cursor_wnd_proc'
+API_LOCK_EXEMPT='cursor_wnd_proc cursor_wnd_proc_a'
 
 # A pointer the application hands a PE entry point promises no alignment, so
 # the entry point reaches it only through the alignment-free helpers of
@@ -235,7 +235,7 @@ api_lock_first() {
             sub(/^.*extern "system" fn /, "", name)
             sub(/\(.*/, "", name)
             hdr = FNR
-            state = (name == exempt) ? 0 : 1
+            state = index(" " exempt " ", " " name " ") ? 0 : 1
         }
         state == 1 {
             if ($0 ~ /\{[ \t]*$/) state = 2

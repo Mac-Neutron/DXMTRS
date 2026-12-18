@@ -124,7 +124,7 @@ fn buffer_sizes_are_bits_and_a_vector_of_one_is_its_scalar() {
     metadata::add_entry(&m, c"air.vertex", entry);
     let text = String::from_utf8_lossy(&m.print()).into_owned();
     assert!(
-        text.contains("declare void @main(ptr addrspace(1), ptr addrspace(1))"),
+        text.contains("declare void @main(ptr addrspace(1) readonly, ptr addrspace(1) readonly)"),
         "{text}"
     );
     // `<3 x float>` takes 96 bits and aligns to 16 bytes (the layout's `v96:128:128`).
@@ -293,6 +293,46 @@ fn top_level_texture_sampler_buffer_metadata() {
                   !\"air.arg_name\", !\"b\"}";
     assert!(md.contains(sampler), "{md}");
     assert!(md.contains(buffer), "{md}");
+}
+
+#[test]
+fn device_read_buffers_carry_readonly_and_uav_buffers_do_not() {
+    let cx = Context::new();
+    let m = module::initialize(&cx, c"root_srv_vs_uav");
+    let mut desc = FunctionSignatureDesc::default();
+    desc.define_input(FunctionInput::Buffer(BufferBinding {
+        buffer_size: None,
+        location_index: 0,
+        array_size: 1,
+        memory_access: MemoryAccess::Read,
+        address_space: AddressSpace::Device,
+        ty: MslType::Value(MslValue::UINT),
+        arg_name: "t0".into(),
+        raster_order_group: None,
+    }));
+    desc.define_input(FunctionInput::Buffer(BufferBinding {
+        buffer_size: None,
+        location_index: 1,
+        array_size: 1,
+        memory_access: MemoryAccess::ReadWrite,
+        address_space: AddressSpace::Device,
+        ty: MslType::Value(MslValue::UINT),
+        arg_name: "u0".into(),
+        raster_order_group: None,
+    }));
+    let (_, entry) = ok(create_function(
+        &m,
+        &desc,
+        b"main",
+        false,
+        &Handles::default(),
+    ));
+    metadata::add_entry(&m, c"air.compute", entry);
+    let text = String::from_utf8_lossy(&m.print()).into_owned();
+    assert!(
+        text.contains("declare void @main(ptr addrspace(1) readonly, ptr addrspace(1))"),
+        "{text}"
+    );
 }
 
 /// The value, or a panic with the error's text.

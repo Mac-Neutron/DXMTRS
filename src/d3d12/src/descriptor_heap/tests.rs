@@ -454,3 +454,254 @@ fn copy_descriptors_as_cpp() {
         assert_eq!(unsafe { (src_vtbl.release)(src_raw) }, 0);
     }
 }
+
+#[cfg(target_pointer_width = "64")]
+thread_local! {
+    static NEXT_RES_ID: core::cell::Cell<u64> = const { core::cell::Cell::new(0x100) };
+    static NEW_BUF_TEX_CALLS: core::cell::Cell<u32> = const { core::cell::Cell::new(0) };
+}
+
+#[cfg(target_pointer_width = "64")]
+#[unsafe(export_name = "MTLBuffer_newTexture")]
+extern "C-unwind" fn fake_buf_new_tex(
+    _buf: u64,
+    info: *mut winemetal_wire::WMTTextureInfo,
+    offset: u64,
+    _bytes: u64,
+) -> u64 {
+    NEW_BUF_TEX_CALLS.with(|c| c.set(c.get() + 1));
+    let id = NEXT_RES_ID.with(|c| {
+        let v = c.get();
+        c.set(v + 1);
+        v
+    });
+    if !info.is_null() {
+        // SAFETY: `info` is valid during `MTLBuffer_newTexture`.
+        let width = u64::from(unsafe { (*info).width });
+        // SAFETY: `info` is valid during `MTLBuffer_newTexture`; pack `(width, offset)` so
+        // the test can verify the descriptor parameters directly.
+        unsafe {
+            (*info).gpu_resource_id = (width << 32) | offset | id;
+        }
+    }
+    0x7308
+}
+
+#[test]
+fn texel_buffer_descriptors_pack_view_metadata() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        use std::sync::Arc;
+
+        use dxmt_core::resource::{Buffer, BufferAllocationFlags, BufferViewDescriptor};
+        use winemetal_sys::Obj;
+        use winemetal_wire::{WMT_PIXEL_FORMAT_R32_FLOAT, WMT_PIXEL_FORMAT_R32_UINT};
+
+        let desc = DescriptorHeapDesc {
+            r#type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 8,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: Creating a non-shader-visible CBV/SRV/UAV heap.
+        let hr = unsafe {
+            descriptor_heap::create_descriptor_heap(
+                ptr::null_mut(),
+                (&raw const desc).cast(),
+                ptr::from_ref(&IID_ID3D12_DESCRIPTOR_HEAP).cast(),
+                &raw mut raw,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let heap = raw.cast::<Heap>();
+
+        // SAFETY: fake non-zero `MTLDevice` handle.
+        let mtl_dev = unsafe { Obj::adopt(0x4242) }.expect("non-zero");
+        let buf = Arc::new(Buffer::new(256, &mtl_dev));
+        let view_key = BufferViewDescriptor {
+            format: WMT_PIXEL_FORMAT_R32_FLOAT,
+            texel_size: 4,
+        }
+        .key();
+        let atomic_key = BufferViewDescriptor {
+            format: WMT_PIXEL_FORMAT_R32_UINT,
+            texel_size: 4,
+        }
+        .key();
+
+        // Case 1: `buf.current()` is `None`, `element_count == 0` -> packs `first_element & 0xffff_ffff`.
+        let h0 = EmbeddedDescriptorHandle::pack(heap, 0);
+        // SAFETY: `h0` is valid in `heap`.
+        let hr0 = unsafe {
+            descriptor_heap::write_srv_texel_buffer(
+                h0,
+                Some(&buf),
+                view_key,
+                BufferSlice {
+                    first_element: 3,
+                    element_count: 0,
+                    ..BufferSlice::default()
+                },
+            )
+        };
+        assert_eq!(hr0, S_OK);
+
+        // Case 2: `buf.current()` is `None`, `element_count > 0` -> `(element_count << 32) | first_element`.
+        let h1 = EmbeddedDescriptorHandle::pack(heap, 1);
+        // SAFETY: `h1` is valid in `heap`.
+        let hr1 = unsafe {
+            descriptor_heap::write_uav_texel_buffer(
+                h1,
+                Some(Arc::clone(&buf)),
+                view_key,
+                BufferSlice {
+                    first_element: 5,
+                    element_count: 16,
+                    ..BufferSlice::default()
+                },
+                None,
+            )
+        };
+        assert_eq!(hr1, S_OK);
+
+        // Case 3: `buf.current()` is `Some(alloc)` -> full-buffer view cached (width=64, offset=0)
+        // for all sub-ranges and atomic view.
+        let alloc = buf.allocate(BufferAllocationFlags::GPU_PRIVATE);
+        let gpu_addr = alloc.gpu_address();
+        let _ = buf.rename(alloc);
+        let h2 = EmbeddedDescriptorHandle::pack(heap, 2);
+        // SAFETY: `h2` is valid in `heap`.
+        let hr2 = unsafe {
+            descriptor_heap::write_srv_texel_buffer(
+                h2,
+                Some(&buf),
+                view_key,
+                BufferSlice {
+                    first_element: 0,
+                    element_count: 64,
+                    ..BufferSlice::default()
+                },
+            )
+        };
+        assert_eq!(hr2, S_OK);
+        let h3 = EmbeddedDescriptorHandle::pack(heap, 3);
+        // SAFETY: `h3` is valid in `heap`.
+        let hr3 = unsafe {
+            descriptor_heap::write_uav_texel_buffer(
+                h3,
+                Some(Arc::clone(&buf)),
+                view_key,
+                BufferSlice {
+                    first_element: 5,
+                    element_count: 10,
+                    ..BufferSlice::default()
+                },
+                Some(atomic_key),
+            )
+        };
+        assert_eq!(hr3, S_OK);
+        let h4 = EmbeddedDescriptorHandle::pack(heap, 4);
+        // SAFETY: `h4` is valid in `heap`.
+        let hr4 = unsafe {
+            descriptor_heap::write_srv_texel_buffer(
+                h4,
+                Some(&buf),
+                view_key,
+                BufferSlice {
+                    first_element: 2,
+                    element_count: 0,
+                    ..BufferSlice::default()
+                },
+            )
+        };
+        assert_eq!(hr4, S_OK);
+
+        // SAFETY: `heap` is live.
+        let gpu_words = unsafe { (*heap).samplers.lock().unwrap().clone() };
+        assert_eq!(gpu_words[0], [0, 3, 0, 0]);
+        assert_eq!(gpu_words[1], [0, (16_u64 << 32) | 5, 0, 0]);
+        assert_eq!(gpu_words[2][1], 64_u64 << 32);
+        assert_ne!(gpu_words[2][0], 0);
+        // Sub-slice reuses full view (`offset == 0`, `width == 64`), metadata = `(10 << 32) | 5`.
+        assert_eq!(gpu_words[3][0], gpu_words[2][0]);
+        assert_eq!(gpu_words[3][1], (10_u64 << 32) | 5);
+        assert_eq!(gpu_words[3][2] >> 32, 64);
+        assert_eq!(gpu_words[3][3], gpu_addr);
+        // 0-element descriptor reuses full view with `metadata = 2`.
+        assert_eq!(gpu_words[4][0], gpu_words[2][0]);
+        assert_eq!(gpu_words[4][1], 2);
+
+        // SAFETY: `heap` is live.
+        let vtbl = unsafe { (*heap).vtbl };
+        // SAFETY: Release `heap`.
+        assert_eq!(unsafe { (vtbl.release)(raw) }, 0);
+    }
+}
+
+#[test]
+fn ring_buffer_transient_typed_srvs_reuse_single_mtl_texture_buffer() {
+    #[cfg(target_pointer_width = "64")]
+    {
+        use std::sync::Arc;
+
+        use dxmt_core::resource::{Buffer, BufferAllocationFlags, BufferViewDescriptor};
+        use winemetal_sys::Obj;
+        use winemetal_wire::WMT_PIXEL_FORMAT_RGBA32_FLOAT;
+
+        let desc = DescriptorHeapDesc {
+            r#type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+            num_descriptors: 256,
+            flags: D3D12_DESCRIPTOR_HEAP_FLAG_NONE,
+            node_mask: 0,
+        };
+        let mut raw: *mut c_void = ptr::null_mut();
+        // SAFETY: Creating a non-shader-visible CBV/SRV/UAV heap.
+        let hr = unsafe {
+            descriptor_heap::create_descriptor_heap(
+                ptr::null_mut(),
+                (&raw const desc).cast(),
+                ptr::from_ref(&IID_ID3D12_DESCRIPTOR_HEAP).cast(),
+                &raw mut raw,
+            )
+        };
+        assert_eq!(hr, S_OK);
+        let heap = raw.cast::<Heap>();
+
+        // SAFETY: fake non-zero `MTLDevice` handle.
+        let mtl_dev = unsafe { Obj::adopt(0x4243) }.expect("non-zero");
+        let buf = Arc::new(Buffer::new(65536, &mtl_dev));
+        let alloc = buf.allocate(BufferAllocationFlags::GPU_PRIVATE);
+        let _ = buf.rename(alloc);
+        let view_key = BufferViewDescriptor {
+            format: WMT_PIXEL_FORMAT_RGBA32_FLOAT,
+            texel_size: 16,
+        }
+        .key();
+
+        NEW_BUF_TEX_CALLS.with(|c| c.set(0));
+        for i in 0_u64..256 {
+            let handle = EmbeddedDescriptorHandle::pack(heap, u32::try_from(i).unwrap());
+            let slice = BufferSlice {
+                first_element: (i * 7) % 3000,
+                element_count: 16 + u32::try_from(i).unwrap(),
+                ..BufferSlice::default()
+            };
+            // SAFETY: `handle` is within `heap`'s 256-descriptor capacity.
+            let hr_srv = unsafe {
+                descriptor_heap::write_srv_texel_buffer(handle, Some(&buf), view_key, slice)
+            };
+            assert_eq!(hr_srv, S_OK);
+        }
+        assert_eq!(
+            NEW_BUF_TEX_CALLS.with(core::cell::Cell::get),
+            1,
+            "256 transient sub-range typed SRVs on one persistent BufferAllocation must reuse 1 MTLTextureBuffer"
+        );
+
+        // SAFETY: `heap` is live.
+        let vtbl = unsafe { (*heap).vtbl };
+        // SAFETY: Release `heap`.
+        assert_eq!(unsafe { (vtbl.release)(raw) }, 0);
+    }
+}

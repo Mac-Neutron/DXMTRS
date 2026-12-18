@@ -3,7 +3,7 @@
 # against it. The caller defines die, UNIX_CPU and UNIX_LTO. Messages go to stderr.
 
 LLVM_AIR_REPO=https://github.com/Mac-Neutron/llvm-project.git
-LLVM_AIR_COMMIT=9df6993f28043ccc381aa0b43e2b9acf2a6223fc
+LLVM_AIR_COMMIT=14b50420e9e05089cd1e31eaddb2a6d8bfdae9ae
 
 # LLVM 23: static, Release (-O3), no targets or tools, assertions and zstd off, for the caller's UNIX_CPU, as ThinLTO
 # bitcode when UNIX_LTO asks for it (winemetal.so's link optimizes the translator and LLVM together). Built once per

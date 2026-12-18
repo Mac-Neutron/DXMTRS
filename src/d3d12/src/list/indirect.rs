@@ -118,26 +118,33 @@ fn build_root_arg_staging(list: &List, root_sig: &RootSignature, args: &[u64; 64
     staging
 }
 
-fn encode_root_argument(
+fn encode_root_argument_template(
     alloc: &mut Allocator,
     root_sig: &RootSignature,
     staging: &[u64; 67],
-    count: u32,
 ) -> u64 {
     let qwords = (root_sig.upload_qwords() as usize).min(staging.len());
-    let stride_bytes = qwords * size_of::<u64>();
-    let total_bytes = stride_bytes.saturating_mul(count as usize);
-    let (ptr, offset) = alloc.allocate_gpu_heap(total_bytes, 64);
-    if !ptr.is_null() && stride_bytes > 0 {
-        for i in 0..(count as usize) {
-            // SAFETY: `ptr` has `total_bytes` writable bytes in the GPU heap.
-            let dst = unsafe { ptr.add(i * stride_bytes) };
-            // SAFETY: `staging` has at least `stride_bytes` readable bytes.
-            unsafe {
-                ptr::copy_nonoverlapping(staging.as_ptr().cast::<u8>(), dst, stride_bytes);
-            }
+    let byte_len = qwords * size_of::<u64>();
+    let (ptr, offset) = alloc.allocate_gpu_heap(byte_len, 64);
+    if !ptr.is_null() && byte_len > 0 {
+        // SAFETY: `ptr` has `byte_len` writable bytes and `staging` has at least `byte_len` readable bytes.
+        unsafe {
+            ptr::copy_nonoverlapping(staging.as_ptr().cast::<u8>(), ptr, byte_len);
         }
     }
+    offset as u64
+}
+
+fn allocate_root_argument_output(
+    alloc: &mut Allocator,
+    root_sig: &RootSignature,
+    count: u32,
+) -> u64 {
+    let qwords = root_sig.upload_qwords() as usize;
+    let total_bytes = qwords
+        .saturating_mul(size_of::<u64>())
+        .saturating_mul(count as usize);
+    let (_, offset) = alloc.allocate_gpu_heap(total_bytes, 64);
     offset as u64
 }
 
@@ -393,8 +400,10 @@ pub unsafe fn execute_indirect(
             // SAFETY: `list.root_sig_compute` is a valid `RootSignature` pointer when non-null.
             let root_sig = unsafe { &*list.root_sig_compute };
             let staging = build_root_arg_staging(list, root_sig, &list.root_args_compute);
-            let qwords_off = encode_root_argument(alloc, root_sig, &staging, max_command_count);
-            cmd.rootsig_qwords = alloc.gpu_heap_buffer_address.wrapping_add(qwords_off);
+            let tmpl_off = encode_root_argument_template(alloc, root_sig, &staging);
+            let out_off = allocate_root_argument_output(alloc, root_sig, max_command_count);
+            cmd.rootsig_template = alloc.gpu_heap_buffer_address.wrapping_add(tmpl_off);
+            cmd.rootsig_qwords = alloc.gpu_heap_buffer_address.wrapping_add(out_off);
             cmd.rootsig_qwords_stride = root_sig.upload_qwords();
             let samplers_off = encode_static_samplers(list, alloc, root_sig);
             cmd.static_samplers = alloc.gpu_heap_buffer_address.wrapping_add(samplers_off);
@@ -492,9 +501,17 @@ pub unsafe fn execute_indirect(
         // SAFETY: `list.root_sig_graphics` is a valid `RootSignature` pointer when non-null.
         let root_sig = unsafe { &*list.root_sig_graphics };
         let staging = build_root_arg_staging(list, root_sig, &list.root_args_graphics);
-        let qwords_off = encode_root_argument(alloc, root_sig, &staging, max_command_count);
-        cmd.rootsig_qwords = alloc.gpu_heap_buffer_address.wrapping_add(qwords_off);
-        cmd.rootsig_qwords_stride = root_sig.upload_qwords();
+        let tmpl_off = encode_root_argument_template(alloc, root_sig, &staging);
+        let tmpl_addr = alloc.gpu_heap_buffer_address.wrapping_add(tmpl_off);
+        cmd.rootsig_template = tmpl_addr;
+        if sig.update_root_arguments {
+            let out_off = allocate_root_argument_output(alloc, root_sig, max_command_count);
+            cmd.rootsig_qwords = alloc.gpu_heap_buffer_address.wrapping_add(out_off);
+            cmd.rootsig_qwords_stride = root_sig.upload_qwords();
+        } else {
+            cmd.rootsig_qwords = tmpl_addr;
+            cmd.rootsig_qwords_stride = 0;
+        }
         let samplers_off = encode_static_samplers(list, alloc, root_sig);
         cmd.static_samplers = alloc.gpu_heap_buffer_address.wrapping_add(samplers_off);
     }

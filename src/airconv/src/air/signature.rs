@@ -282,10 +282,7 @@ fn add_entry_pointer_attrs(
                 add(param_idx, b"nonnull", 0)?;
                 add(param_idx, b"align", align)?;
             }
-            FunctionInput::Buffer(b)
-                if matches!(b.address_space, airconv_ir::binding::AddressSpace::Constant)
-                    && matches!(b.memory_access, MemoryAccess::Read) =>
-            {
+            FunctionInput::Buffer(b) if matches!(b.memory_access, MemoryAccess::Read) => {
                 add(param_idx, b"readonly", 0)?;
             }
             _ => {}

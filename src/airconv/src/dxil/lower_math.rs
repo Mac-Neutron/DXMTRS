@@ -175,12 +175,48 @@ impl<'cx> Lowering<'_, 'cx> {
             op::I_MAD | op::U_MAD => done(b.add(b.mul(arg(1)?, arg(2)?), arg(3)?)),
             // (width, offset, value), as D3D's ibfe/ubfe
             op::IBFE | op::UBFE => {
-                let width = b.and(arg(1)?, int(31));
-                let offset = b.and(arg(2)?, int(31));
+                let raw_width = arg(1)?;
+                let raw_offset = arg(2)?;
                 let value = arg(3)?;
+                let signed = opcode == op::IBFE;
+                let bits = tcx.int_bits(ty).unwrap_or(32);
+                let mask = u64::from(bits.saturating_sub(1));
+                if let (Some(w_u64), Some(o_u64)) = (raw_width.const_u64(), raw_offset.const_u64())
+                {
+                    let w = u32::try_from(w_u64 & mask).unwrap_or(0);
+                    let o = u32::try_from(o_u64 & mask).unwrap_or(0);
+                    if w == 0 {
+                        return done(cx.const_int(ty, 0, false));
+                    }
+                    if o.saturating_add(w) < bits {
+                        if signed {
+                            let shifted =
+                                b.shl(value, cx.const_int(ty, u64::from(bits - (w + o)), false));
+                            return done(
+                                b.ashr(shifted, cx.const_int(ty, u64::from(bits - w), false)),
+                            );
+                        }
+                        let shifted = if o == 0 {
+                            value
+                        } else {
+                            b.lshr(value, cx.const_int(ty, u64::from(o), false))
+                        };
+                        let field_mask = (1_u64 << w) - 1;
+                        return done(b.and(shifted, cx.const_int(ty, field_mask, false)));
+                    }
+                    let field = if o == 0 {
+                        value
+                    } else if signed {
+                        b.ashr(value, cx.const_int(ty, u64::from(o), false))
+                    } else {
+                        b.lshr(value, cx.const_int(ty, u64::from(o), false))
+                    };
+                    return done(field);
+                }
+                let width = b.and(raw_width, int(31));
+                let offset = b.and(raw_offset, int(31));
                 let fits = b.icmp(sys::INT_ULT, b.add(width, offset), int(32));
                 let shifted = b.shl(value, b.sub(int(32), b.add(width, offset)));
-                let signed = opcode == op::IBFE;
                 let shift = |x, by| if signed { b.ashr(x, by) } else { b.lshr(x, by) };
                 let extracted = shift(shifted, b.sub(int(32), width));
                 let tail = shift(value, offset);

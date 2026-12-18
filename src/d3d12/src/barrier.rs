@@ -30,7 +30,10 @@ use crate::abi::barrier::{
     D3D12_BARRIER_LAYOUT_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RESOLVE_DEST,
     D3D12_BARRIER_LAYOUT_RESOLVE_SOURCE, D3D12_BARRIER_LAYOUT_SHADER_RESOURCE,
     D3D12_BARRIER_LAYOUT_SHADING_RATE_SOURCE, D3D12_BARRIER_LAYOUT_UNORDERED_ACCESS,
-    D3D12_BARRIER_SYNC_NONE, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
+    D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+    D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING, D3D12_BARRIER_SYNC_NONE,
+    D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RAYTRACING,
+    D3D12_BARRIER_SYNC_VERTEX_SHADING, D3D12_BARRIER_TYPE_BUFFER, D3D12_BARRIER_TYPE_GLOBAL,
     D3D12_BARRIER_TYPE_TEXTURE, D3D12_HEAP_TYPE_READBACK, D3D12_HEAP_TYPE_UPLOAD,
     D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES, D3D12_RESOURCE_BARRIER_FLAG_NONE,
     D3D12_RESOURCE_BARRIER_TYPE_ALIASING, D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
@@ -237,6 +240,174 @@ fn legacy_global_barrier(barrier: &GlobalBarrier, out: &mut Vec<ResourceBarrier>
     } else {
         any_resource_barrier()
     });
+}
+
+const PS_SYNCS: u32 = D3D12_BARRIER_SYNC_ALL
+    | D3D12_BARRIER_SYNC_DRAW
+    | D3D12_BARRIER_SYNC_ALL_SHADING
+    | D3D12_BARRIER_SYNC_PIXEL_SHADING;
+
+const NON_PS_SYNCS: u32 = D3D12_BARRIER_SYNC_ALL
+    | D3D12_BARRIER_SYNC_DRAW
+    | D3D12_BARRIER_SYNC_ALL_SHADING
+    | D3D12_BARRIER_SYNC_VERTEX_SHADING
+    | D3D12_BARRIER_SYNC_NON_PIXEL_SHADING
+    | D3D12_BARRIER_SYNC_COMPUTE_SHADING
+    | D3D12_BARRIER_SYNC_RAYTRACING;
+
+/// Stage-precise legacy state of an enhanced barrier access and sync pair.
+#[must_use]
+pub const fn precise_legacy_state(sync: u32, access: u32) -> (u32, bool) {
+    let (mut state, known) = legacy_state(access);
+    if (access & D3D12_BARRIER_ACCESS_SHADER_RESOURCE) != 0 && sync != 0 {
+        let ps = (sync & PS_SYNCS) != 0;
+        let non_ps = (sync & NON_PS_SYNCS) != 0;
+        if ps && !non_ps {
+            state &= !D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE;
+        } else if non_ps && !ps {
+            state &= !D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+        }
+    }
+    (state, known)
+}
+
+/// One texture or buffer barrier's stage-precise legacy barrier.
+fn precise_legacy_resource_barrier(
+    sync_before: u32,
+    sync_after: u32,
+    before: u32,
+    after: u32,
+    resource: *mut c_void,
+    out: &mut Vec<ResourceBarrier>,
+) {
+    if sync_before == D3D12_BARRIER_SYNC_NONE {
+        return;
+    }
+    if before == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        if !resource.is_null()
+            && after != D3D12_BARRIER_ACCESS_NO_ACCESS
+            && !read_only_access(after)
+        {
+            let (state_after, known_after) = precise_legacy_state(sync_after, after);
+            if known_after && state_after != D3D12_RESOURCE_STATE_COMMON {
+                out.push(ResourceBarrier {
+                    r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+                    flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+                    barrier: ResourceBarrierBody {
+                        transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                            resource,
+                            subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                            state_before: D3D12_RESOURCE_STATE_COMMON,
+                            state_after,
+                        }),
+                    },
+                });
+                return;
+            }
+        }
+        out.push(any_resource_barrier());
+        return;
+    }
+    let (state_before, known_before) = precise_legacy_state(sync_before, before);
+    let (state_after, known_after) = if after == D3D12_BARRIER_ACCESS_NO_ACCESS {
+        (D3D12_RESOURCE_STATE_COMMON, true)
+    } else {
+        precise_legacy_state(sync_after, after)
+    };
+    if !known_before || !known_after {
+        out.push(any_resource_barrier());
+    } else if before == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+        && after == D3D12_BARRIER_ACCESS_UNORDERED_ACCESS
+    {
+        out.push(uav_barrier(resource));
+    } else {
+        out.push(ResourceBarrier {
+            r#type: D3D12_RESOURCE_BARRIER_TYPE_TRANSITION,
+            flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
+            barrier: ResourceBarrierBody {
+                transition: ManuallyDrop::new(ResourceTransitionBarrier {
+                    resource,
+                    subresource: D3D12_RESOURCE_BARRIER_ALL_SUBRESOURCES,
+                    state_before,
+                    state_after,
+                }),
+            },
+        });
+    }
+}
+
+/// Stage-precise `Barrier` translation into legacy `ResourceBarrier` entries.
+///
+/// Splits `SHADER_RESOURCE` into pixel vs non-pixel states using `sync_before` / `sync_after`, and
+/// scopes `NO_ACCESS -> write` on non-null resources to `COMMON -> state_after`.
+///
+/// # Safety
+///
+/// Same pointer validity requirements as [`legacy_barriers`].
+pub unsafe fn precise_legacy_barriers(
+    group_count: u32,
+    groups: *const BarrierGroup,
+    out: &mut Vec<ResourceBarrier>,
+) {
+    out.clear();
+    if groups.is_null() {
+        return;
+    }
+    for g in 0..group_count as usize {
+        // SAFETY: `groups` holds `group_count` readable groups.
+        let group = unsafe { element(groups, g) };
+        let count = group.num_barriers as usize;
+        match group.r#type {
+            D3D12_BARRIER_TYPE_GLOBAL => {
+                // SAFETY: the group's type names its array; every arm of the union is a pointer.
+                let array = unsafe { group.barriers.global_barriers };
+                if !array.is_null() {
+                    for i in 0..count {
+                        // SAFETY: a global group's array holds `num_barriers` readable barriers.
+                        let b: GlobalBarrier = unsafe { element(array, i) };
+                        legacy_global_barrier(&b, out);
+                    }
+                }
+            }
+            D3D12_BARRIER_TYPE_TEXTURE => {
+                // SAFETY: the group's type names its array; every arm of the union is a pointer.
+                let array = unsafe { group.barriers.texture_barriers };
+                if !array.is_null() {
+                    for i in 0..count {
+                        // SAFETY: a texture group's array holds `num_barriers` readable barriers.
+                        let b: TextureBarrier = unsafe { element(array, i) };
+                        precise_legacy_resource_barrier(
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                            b.resource,
+                            out,
+                        );
+                    }
+                }
+            }
+            D3D12_BARRIER_TYPE_BUFFER => {
+                // SAFETY: the group's type names its array; every arm of the union is a pointer.
+                let array = unsafe { group.barriers.buffer_barriers };
+                if !array.is_null() {
+                    for i in 0..count {
+                        // SAFETY: a buffer group's array holds `num_barriers` readable barriers.
+                        let b: BufferBarrier = unsafe { element(array, i) };
+                        precise_legacy_resource_barrier(
+                            b.sync_before,
+                            b.sync_after,
+                            b.access_before,
+                            b.access_after,
+                            b.resource,
+                            out,
+                        );
+                    }
+                }
+            }
+            _ => out.extend((0..count).map(|_| any_resource_barrier())),
+        }
+    }
 }
 
 /// The `index`th element of the application's array of `T`, copied out.

@@ -486,3 +486,189 @@ fn gpu_upload_initial_state_follows_layout() {
         D3D12_RESOURCE_STATE_COPY_DEST
     );
 }
+
+#[test]
+fn precise_legacy_state_splits_shader_resource_by_sync_stage() {
+    use crate::abi::barrier::{
+        D3D12_BARRIER_ACCESS_COPY_SOURCE, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        D3D12_BARRIER_SYNC_ALL_SHADING, D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_DRAW, D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        D3D12_BARRIER_SYNC_RAYTRACING, D3D12_BARRIER_SYNC_VERTEX_SHADING,
+    };
+
+    assert_eq!(
+        precise_legacy_state(
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE
+        ),
+        (D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, true)
+    );
+    for non_ps in [
+        D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        D3D12_BARRIER_SYNC_NON_PIXEL_SHADING,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+        D3D12_BARRIER_SYNC_RAYTRACING,
+    ] {
+        assert_eq!(
+            precise_legacy_state(non_ps, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            (D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE, true),
+            "sync={non_ps:#x}"
+        );
+    }
+    for both in [
+        D3D12_BARRIER_SYNC_ALL,
+        D3D12_BARRIER_SYNC_DRAW,
+        D3D12_BARRIER_SYNC_ALL_SHADING,
+        D3D12_BARRIER_SYNC_PIXEL_SHADING | D3D12_BARRIER_SYNC_VERTEX_SHADING,
+        D3D12_BARRIER_SYNC_NONE,
+    ] {
+        assert_eq!(
+            precise_legacy_state(both, D3D12_BARRIER_ACCESS_SHADER_RESOURCE),
+            (
+                D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE
+                    | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE,
+                true
+            ),
+            "sync={both:#x}"
+        );
+    }
+    assert_eq!(
+        precise_legacy_state(
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE | D3D12_BARRIER_ACCESS_COPY_SOURCE
+        ),
+        (
+            D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE | D3D12_RESOURCE_STATE_COPY_SOURCE,
+            true
+        )
+    );
+}
+
+#[test]
+fn precise_legacy_barriers_scopes_no_access_to_write_and_preserves_safe_fallbacks() {
+    use crate::abi::barrier::{
+        D3D12_BARRIER_ACCESS_COPY_DEST, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+        D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        D3D12_BARRIER_ACCESS_SHADER_RESOURCE, D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+        D3D12_BARRIER_SYNC_COMPUTE_SHADING, D3D12_BARRIER_SYNC_NONE,
+    };
+
+    let run = |sync_before, sync_after, access_before, access_after, resource| -> String {
+        let tb = TextureBarrier {
+            sync_before,
+            sync_after,
+            access_before,
+            access_after,
+            layout_before: D3D12_BARRIER_LAYOUT_UNDEFINED,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            resource,
+            subresources: range([0; 6]),
+            flags: 0,
+        };
+        let grp = group(
+            D3D12_BARRIER_TYPE_TEXTURE,
+            1,
+            BarrierGroupBarriers {
+                texture_barriers: &raw const tb,
+            },
+        );
+        let mut out = Vec::new();
+        // SAFETY: `grp` holds one valid `TextureBarrier`.
+        unsafe { precise_legacy_barriers(1, &raw const grp, &mut out) };
+        show(&out)
+    };
+
+    // NO_ACCESS -> write emits resource-scoped COMMON -> write transition.
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            R
+        ),
+        format!("n=1 T(R,sub=4294967295,0x0->{D3D12_RESOURCE_STATE_RENDER_TARGET:#x},flags=0)")
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_COMPUTE_SHADING,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_UNORDERED_ACCESS,
+            R
+        ),
+        format!("n=1 T(R,sub=4294967295,0x0->{D3D12_RESOURCE_STATE_UNORDERED_ACCESS:#x},flags=0)")
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_COPY,
+            D3D12_BARRIER_SYNC_NONE | D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_COPY_DEST,
+            R
+        ),
+        format!("n=1 T(R,sub=4294967295,0x0->{D3D12_RESOURCE_STATE_COPY_DEST:#x},flags=0)")
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE,
+            R
+        ),
+        format!("n=1 T(R,sub=4294967295,0x0->{D3D12_RESOURCE_STATE_DEPTH_WRITE:#x},flags=0)")
+    );
+
+    // Null resource, NO_ACCESS -> NO_ACCESS, NO_ACCESS -> read-only, or unknown bit stay AnyResource.
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            ptr::null_mut()
+        ),
+        "n=1 A(null,null,flags=0)"
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            R
+        ),
+        "n=1 A(null,null,flags=0)"
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            R
+        ),
+        "n=1 A(null,null,flags=0)"
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_SYNC_ALL,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_VIDEO_ENCODE_WRITE,
+            R
+        ),
+        "n=1 A(null,null,flags=0)"
+    );
+    assert_eq!(
+        run(
+            D3D12_BARRIER_SYNC_NONE,
+            D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_BARRIER_ACCESS_NO_ACCESS,
+            D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            R
+        ),
+        "n=0"
+    );
+}

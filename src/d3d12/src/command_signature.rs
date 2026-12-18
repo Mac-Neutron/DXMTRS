@@ -57,6 +57,7 @@ struct dxmt_compute_command_data {
   device char * argument_buffer;
   device ulong * static_samplers;
   device ulong * rootsig_qwords;
+  device ulong * rootsig_template;
   uint rootsig_qwords_stride;
   packed_uint3 tgsize;
 };
@@ -101,6 +102,7 @@ struct dxmt_render_command_data {
   device char * argument_buffer;
   device ulong * static_samplers;
   device ulong * rootsig_qwords;
+  device ulong * rootsig_template;
   uint rootsig_qwords_stride;
   uint primitive_type;
   device char * vertex_buffer;
@@ -384,6 +386,15 @@ fn build_msl_source(
     source.push_str(
         "device ulong * rootsig_qwords = command_data.rootsig_qwords + (i * command_data.rootsig_qwords_stride);\n",
     );
+    if update_root_arguments {
+        source.push_str(
+            "if (command_data.rootsig_template && command_data.rootsig_qwords != command_data.rootsig_template) {\n",
+        );
+        source.push_str("for (uint q = 0; q < command_data.rootsig_qwords_stride; ++q) {\n");
+        source.push_str("rootsig_qwords[q] = command_data.rootsig_template[q];\n");
+        source.push_str("}\n");
+        source.push_str("}\n");
+    }
     if !is_compute {
         source.push_str(
             "device dxmt_vertex_buffer * vertex_buffer = reinterpret_cast<device dxmt_vertex_buffer *>(command_data.vertex_buffer + (i * command_data.vertex_argbuf_stride));\n",

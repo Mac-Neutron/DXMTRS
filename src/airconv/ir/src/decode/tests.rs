@@ -75,9 +75,8 @@ fn sampling_records_the_view_and_its_operands() {
 }
 
 #[test]
-fn one_component_and_mask_mode_swizzles_read_the_shared_word() {
-    // vThreadIDInGroupFlattened has one component and no selection: the C++ fell off
-    // `readSrcOperandSwizzle` (an undefined value); the word under it is 0.
+fn one_component_and_mask_mode_swizzles_return_identity() {
+    // Non-four-component operands and mask-mode operands carry no source swizzle and return identity.
     let flat = Operand {
         ty: operand_type::INPUT_THREAD_ID_IN_GROUP_FLATTENED,
         num_components: operand::ONE_COMPONENT,
@@ -85,19 +84,31 @@ fn one_component_and_mask_mode_swizzles_read_the_shared_word() {
     };
     let src = read_src_operand(&flat, NO_PHASE, OperandDataType::Integer).unwrap();
     assert!(
-        matches!(src, SrcOperand::Attribute { common, .. } if common.swizzle == Swizzle([0; 4]))
+        matches!(src, SrcOperand::Attribute { common, .. } if common.swizzle == SWIZZLE_IDENTITY)
     );
-    // A four-component temp in mask mode reads its mask's bytes.
+    // A four-component temp in mask mode also returns identity instead of reading mask bits.
     let masked = Operand {
         ty: operand_type::TEMP,
         num_components: operand::FOUR_COMPONENT,
+        selection: operand::MASK_MODE,
         mask_or_swizzle: 0xf0,
         index_dimension: operand::INDEX_1D,
         ..Operand::default()
     };
     let src = read_src_operand(&masked, NO_PHASE, OperandDataType::Float).unwrap();
+    assert!(matches!(src, SrcOperand::Temp { common, .. } if common.swizzle == SWIZZLE_IDENTITY));
+    // Swizzle and select-1 modes on four-component operands preserve their swizzle.
+    let swizzled = Operand {
+        ty: operand_type::TEMP,
+        num_components: operand::FOUR_COMPONENT,
+        selection: operand::SWIZZLE_MODE,
+        mask_or_swizzle: u32::from_le_bytes([3, 2, 1, 0]),
+        index_dimension: operand::INDEX_1D,
+        ..Operand::default()
+    };
+    let src = read_src_operand(&swizzled, NO_PHASE, OperandDataType::Float).unwrap();
     assert!(
-        matches!(src, SrcOperand::Temp { common, .. } if common.swizzle == Swizzle([0xf0, 0, 0, 0]))
+        matches!(src, SrcOperand::Temp { common, .. } if common.swizzle == Swizzle([3, 2, 1, 0]))
     );
 }
 

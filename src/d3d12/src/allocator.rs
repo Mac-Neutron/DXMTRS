@@ -40,14 +40,14 @@ use winemetal_wire::{
     WMT_RENDER_COMMAND_SET_STENCIL_REF, WMT_RENDER_COMMAND_SET_VIEWPORT,
     WMT_RENDER_COMMAND_USE_RESOURCE, WMT_RENDER_STAGE_VERTEX,
     WMT_RESOURCE_HAZARD_TRACKING_MODE_UNTRACKED, WMT_RESOURCE_STORAGE_MODE_PRIVATE,
-    WMT_RESOURCE_STORAGE_MODE_SHARED, WMT_RESOURCE_USAGE_READ, WMT_RESOURCE_USAGE_WRITE,
-    WMT_STORE_ACTION_STORE, WMT_TEXTURE_TYPE3D, WMTBufferInfo, WMTComputePipelineInfo,
-    WMTIndirectCommandBufferInfo, WMTScissorRect, WMTSize, WMTViewport, WmtcmdBase,
-    WmtcmdComputeDispatch, WmtcmdComputeExecutecommands, WmtcmdComputeMemoryBarrier,
-    WmtcmdComputeSetbuffer, WmtcmdComputeSetbytes, WmtcmdComputeSetpso, WmtcmdComputeSettexture,
-    WmtcmdComputeUseresource, WmtcmdRenderDraw, WmtcmdRenderExecutecommands, WmtcmdRenderSetbytes,
-    WmtcmdRenderSetdepthstencilstate, WmtcmdRenderSetpso, WmtcmdRenderSetscissorrect,
-    WmtcmdRenderSetstencilref, WmtcmdRenderSetviewport, WmtcmdRenderUseresource,
+    WMT_RESOURCE_USAGE_READ, WMT_RESOURCE_USAGE_WRITE, WMT_STORE_ACTION_STORE, WMT_TEXTURE_TYPE3D,
+    WMTBufferInfo, WMTComputePipelineInfo, WMTIndirectCommandBufferInfo, WMTScissorRect, WMTSize,
+    WMTViewport, WmtcmdBase, WmtcmdComputeDispatch, WmtcmdComputeExecutecommands,
+    WmtcmdComputeMemoryBarrier, WmtcmdComputeSetbuffer, WmtcmdComputeSetbytes, WmtcmdComputeSetpso,
+    WmtcmdComputeSettexture, WmtcmdComputeUseresource, WmtcmdRenderDraw,
+    WmtcmdRenderExecutecommands, WmtcmdRenderSetbytes, WmtcmdRenderSetdepthstencilstate,
+    WmtcmdRenderSetpso, WmtcmdRenderSetscissorrect, WmtcmdRenderSetstencilref,
+    WmtcmdRenderSetviewport, WmtcmdRenderUseresource,
 };
 
 use crate::{
@@ -96,13 +96,14 @@ pub struct IndirectComputeCommandData {
     pub argument_buffer: u64,
     pub static_samplers: u64,
     pub rootsig_qwords: u64,
+    pub rootsig_template: u64,
     pub rootsig_qwords_stride: u32,
     pub tgsize_x: u32,
     pub tgsize_y: u32,
     pub tgsize_z: u32,
 }
 
-const _: () = assert!(size_of::<IndirectComputeCommandData>() == 64);
+const _: () = assert!(size_of::<IndirectComputeCommandData>() == 72);
 
 /// Render `ExecuteIndirect` resolver argument struct (`IndirectRenderCommandData`,
 ///
@@ -115,6 +116,7 @@ pub struct IndirectRenderCommandData {
     pub argument_buffer: u64,
     pub static_samplers: u64,
     pub rootsig_qwords: u64,
+    pub rootsig_template: u64,
     pub rootsig_qwords_stride: u32,
     pub primitive_type: u32,
     pub vertex_buffer: u64,
@@ -125,7 +127,7 @@ pub struct IndirectRenderCommandData {
     pub null_vertex_buffer: u64,
 }
 
-const _: () = assert!(size_of::<IndirectRenderCommandData>() == 96);
+const _: () = assert!(size_of::<IndirectRenderCommandData>() == 104);
 
 /// Pooled `MTLIndirectCommandBuffer` entry (`PooledICB`, `d3d12_command_allocator.hpp:110-114`).
 pub struct PooledIcb {
@@ -1034,15 +1036,15 @@ impl Allocator {
         if max_count == 0 {
             return ptr::null_mut();
         }
-        let bits = (u32::from(!cmd_sig.update_root_arguments)
-            << WMTIndirectCommandBufferInfo::INHERIT_BUFFERS_SHIFT)
+        let inherit_bufs = !cmd_sig.update_root_arguments;
+        let bits = (u32::from(inherit_bufs) << WMTIndirectCommandBufferInfo::INHERIT_BUFFERS_SHIFT)
             | (1 << WMTIndirectCommandBufferInfo::INHERIT_PSO_SHIFT);
         let mut info = WMTIndirectCommandBufferInfo {
             r#type: WMT_INDIRECT_COMMAND_TYPE_CONCURRENT_DISPATCH,
             bits,
             max_vertex_buffer_binding: 0,
             max_fragment_buffer_binding: 0,
-            max_kernel_buffer_binding: 31,
+            max_kernel_buffer_binding: if inherit_bufs { 0 } else { 2 },
             max_mesh_buffer_binding: 0,
             max_object_buffer_binding: 0,
             max_object_threadgroup_memory_binding: 0,
@@ -1052,7 +1054,7 @@ impl Allocator {
         };
 
         let (icb_handle, icb_res_id) =
-            self.acquire_icb(&mut info, max_count, WMT_RESOURCE_STORAGE_MODE_SHARED);
+            self.acquire_icb(&mut info, max_count, WMT_RESOURCE_STORAGE_MODE_PRIVATE);
 
         let (ptr, offset) = self.allocate_gpu_heap(size_of::<IndirectComputeCommandData>(), 16);
         let data_ptr = ptr.cast::<c_void>().cast::<IndirectComputeCommandData>();
@@ -1064,6 +1066,7 @@ impl Allocator {
                 argument_buffer: 0,
                 static_samplers: 0,
                 rootsig_qwords: 0,
+                rootsig_template: 0,
                 rootsig_qwords_stride: 0,
                 tgsize_x: u32::try_from(pso.threadgroup_size.width).unwrap_or(1),
                 tgsize_y: u32::try_from(pso.threadgroup_size.height).unwrap_or(1),
@@ -1175,8 +1178,8 @@ impl Allocator {
         let mut info = WMTIndirectCommandBufferInfo {
             r#type: cmd_type,
             bits,
-            max_vertex_buffer_binding: 31,
-            max_fragment_buffer_binding: 31,
+            max_vertex_buffer_binding: if inherit_bufs { 0 } else { 3 },
+            max_fragment_buffer_binding: if inherit_bufs { 0 } else { 2 },
             max_kernel_buffer_binding: 0,
             max_mesh_buffer_binding: 0,
             max_object_buffer_binding: 0,
@@ -1199,6 +1202,7 @@ impl Allocator {
                 argument_buffer: 0,
                 static_samplers: 0,
                 rootsig_qwords: 0,
+                rootsig_template: 0,
                 rootsig_qwords_stride: 0,
                 primitive_type: 0,
                 vertex_buffer: 0,
@@ -1261,9 +1265,11 @@ impl Allocator {
         });
         let icb_pso = pso.icb_pso_handle();
         let normal_pso = pso.pso.as_ref().map_or(0, Obj::handle);
+        let mut icb_cmd_ptr = ptr::null_mut();
+        let mut restore_cmd_ptr = ptr::null_mut();
         if icb_pso != 0 && icb_pso != normal_pso {
             self.keep_pso(icb_pso);
-            self.encode_render_cmd(WmtcmdRenderSetpso {
+            icb_cmd_ptr = self.encode_render_cmd(WmtcmdRenderSetpso {
                 r#type: WMT_RENDER_COMMAND_SET_PSO,
                 reserved: [0; 3],
                 next: MemPtr::NULL,
@@ -1280,15 +1286,39 @@ impl Allocator {
         });
         if normal_pso != 0 && icb_pso != normal_pso {
             self.keep_pso(normal_pso);
-            self.encode_render_cmd(WmtcmdRenderSetpso {
+            restore_cmd_ptr = self.encode_render_cmd(WmtcmdRenderSetpso {
                 r#type: WMT_RENDER_COMMAND_SET_PSO,
                 reserved: [0; 3],
                 next: MemPtr::NULL,
                 pso: normal_pso,
             });
         }
-        // SAFETY: `self.encoder_current` is the live `RenderEncoderData` for this indirect draw.
-        unsafe { (*self.encoder_current.cast::<RenderEncoderData>()).has_non_adaptable_pso = true };
+        if settings().enabled(Flags::MERGE_SUPERSET) {
+            // SAFETY: `self.encoder_current` is the live `RenderEncoderData` for this indirect draw.
+            let render = unsafe { &mut *self.encoder_current.cast::<RenderEncoderData>() };
+            if render.use_geometry
+                || render.use_tessellation
+                || icb_pso == 0
+                || icb_pso == normal_pso
+                || pso
+                    .icb_recipe
+                    .as_ref()
+                    .is_none_or(|r| r.dual_source_blending)
+            {
+                render.has_non_adaptable_pso = true;
+            } else if let Some(recipe) = pso.icb_recipe.as_ref() {
+                if !icb_cmd_ptr.is_null() {
+                    render
+                        .pso_sets
+                        .push((icb_cmd_ptr, Arc::clone(recipe), true));
+                }
+                if !restore_cmd_ptr.is_null() {
+                    render
+                        .pso_sets
+                        .push((restore_cmd_ptr, Arc::clone(recipe), false));
+                }
+            }
+        }
 
         data_ptr
     }

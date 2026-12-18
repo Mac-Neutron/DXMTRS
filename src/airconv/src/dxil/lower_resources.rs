@@ -43,6 +43,10 @@ const MD_STRUCT_ELEM: &[u8] = b"dxmt.struct_elem";
 const MD_STRUCT_VEC4: &[u8] = b"dxmt.struct_vec4";
 /// Same-block 8-byte coalesced `StructuredBuffer` `<2 x i32>` value metadata attachment.
 const MD_STRUCT_VEC2: &[u8] = b"dxmt.struct_vec2";
+/// Shared `TYPED_BUFFER` group base coordinate metadata attachment.
+const MD_TYPED_COORD0: &[u8] = b"dxmt.typed_coord0";
+/// Shared `RAW_BUFFER` group bounds-check predicate metadata attachment.
+const MD_RAW_OK: &[u8] = b"dxmt.raw_ok";
 
 impl<'cx> Lowering<'_, 'cx> {
     /// The resource operations (`LowerResource`).
@@ -173,6 +177,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 {
                     return Ok(Some(shared));
                 }
+                if let Some(shared) = self.try_shared_raw_buffer_load(call, &view, mask, align)? {
+                    return Ok(Some(shared));
+                }
                 let offset = byte_offset(2)?;
                 self.buffer_load(call, &view, offset, mask, align)
             }
@@ -195,6 +202,9 @@ impl<'cx> Lowering<'_, 'cx> {
                 }
                 let mask = extracted_components(call);
                 if let Some(shared) = self.try_shared_struct_buffer_load(call, &view, mask, None)? {
+                    return Ok(Some(shared));
+                }
+                if let Some(shared) = self.try_shared_raw_buffer_load(call, &view, mask, None)? {
                     return Ok(Some(shared));
                 }
                 let offset = byte_offset(2)?;
@@ -446,30 +456,10 @@ impl<'cx> Lowering<'_, 'cx> {
         {
             let i8_ty = tcx.int(8);
             let i64_ty = tcx.int(64);
-            let get_or_build_base = |base_val: Val<'cx>| -> Val<'cx> {
-                let key = (cur_bb.raw(), buffer.pointer.raw(), base_val.raw());
-                if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
-                    self.caches
-                        .raw_base_ptrs
-                        .borrow()
-                        .get(&(bb, buffer.pointer.raw(), base_val.raw()))
-                        .copied()
-                }) {
-                    return cached;
-                }
-                let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
-                let off64 = b.zext(base_val, i64_ty);
-                let base_ptr_i8 = b.gep(i8_ty, bytes, &[off64]);
-                self.caches
-                    .raw_base_ptrs
-                    .borrow_mut()
-                    .insert(key, base_ptr_i8);
-                base_ptr_i8
-            };
             if let Some((base_val, c_off)) = split_add_nuw_const(self.cx(), byte_offset)
                 && let Some(end_size) = c_off.checked_add(size)
             {
-                let base_ptr_i8 = get_or_build_base(base_val);
+                let base_ptr_i8 = self.cached_raw_base_ptr(cur_bb, buffer, base_val);
                 let off_ptr = b.gep(
                     i8_ty,
                     base_ptr_i8,
@@ -485,7 +475,7 @@ impl<'cx> Lowering<'_, 'cx> {
                 let in_bounds = self.in_bounds(metadata, base_val, end_size);
                 return b.select(in_bounds, ptr, self.cx().null(ptr.ty()));
             }
-            let base_ptr_i8 = get_or_build_base(byte_offset);
+            let base_ptr_i8 = self.cached_raw_base_ptr(cur_bb, buffer, byte_offset);
             let ptr = b.bitcast(base_ptr_i8, tcx.ptr(ty, space));
             let Some(metadata) = buffer.metadata else {
                 return ptr;
@@ -595,20 +585,19 @@ impl<'cx> Lowering<'_, 'cx> {
         Ok(())
     }
 
-    /// Whether a bounded SRV `addrspace(1)` buffer load is provably invariant across the shader.
+    /// Whether an SRV `addrspace(1)` buffer load is provably invariant across the shader.
     fn srv_buffer_load_is_invariant(
         &self,
         view: &Handle<'_, 'cx>,
         buffer: &BufferDescriptor<'cx>,
     ) -> bool {
         crate::module::wave3_opt_enabled()
-            && !bounds::off()
             && view.cls == resource_class::SRV
             && !buffer.global_coherent
-            && !self.dxil.writes_uav
+            && !self.dxil.writes_buffer_uav
             && buffer
                 .metadata
-                .is_some_and(|m| m.const_u64() != Some(0xffff_ffff))
+                .is_some_and(|m| m.const_u64() == Some(0xffff_ffff) || !bounds::off())
     }
 
     /// `%dx.types.ResRet.T = {T, T, T, T, i32 status}`; components outside `mask` stay undef.
@@ -697,7 +686,7 @@ impl<'cx> Lowering<'_, 'cx> {
                 .resource
                 .flags
                 .contains(ResourceFlags::GLOBALLY_COHERENT)
-            && !self.dxil.writes_uav
+            && !self.dxil.writes_buffer_uav
     }
 
     /// Unpacks a `ResRet` aggregate from a coalesced `<4 x i32>` or `<2 x i32>` vector load.
@@ -1014,6 +1003,189 @@ impl<'cx> Lowering<'_, 'cx> {
         Ok(None)
     }
 
+    /// Computes or reuses `%raw_base = (i8 addrspace(1)*)buffer.pointer + base_val` in `cur_bb`.
+    fn cached_raw_base_ptr(
+        &self,
+        cur_bb: crate::llvm::Block<'cx>,
+        buffer: &BufferDescriptor<'cx>,
+        base_val: Val<'cx>,
+    ) -> Val<'cx> {
+        let b = self.b();
+        let tcx = self.tcx();
+        let i8_ty = tcx.int(8);
+        let i64_ty = tcx.int(64);
+        let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(0);
+        let key = (cur_bb.raw(), buffer.pointer.raw(), base_val.raw());
+        if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+            self.caches
+                .raw_base_ptrs
+                .borrow()
+                .get(&(bb, buffer.pointer.raw(), base_val.raw()))
+                .copied()
+        }) {
+            return cached;
+        }
+        let bytes = b.bitcast(buffer.pointer, tcx.ptr(i8_ty, space));
+        let off64 = b.zext(base_val, i64_ty);
+        let base_ptr_i8 = b.gep(i8_ty, bytes, &[off64]);
+        self.caches
+            .raw_base_ptrs
+            .borrow_mut()
+            .insert(key, base_ptr_i8);
+        base_ptr_i8
+    }
+
+    /// Shares one `in_bounds` check across same-block `RAW_BUFFER` loads sharing `base_val`.
+    fn try_shared_raw_buffer_load(
+        &self,
+        call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        mask: u32,
+        alignment: Option<u32>,
+    ) -> Result<Option<Val<'cx>>, Error> {
+        if !crate::module::wave3_opt_enabled()
+            || bounds::off()
+            || bounds::per_component()
+            || view.resource.kind != resource_kind::RAW_BUFFER
+            || mask == 0
+        {
+            return Ok(None);
+        }
+        let cx = self.cx();
+        let b = self.b();
+        let tcx = self.tcx();
+        let Some(cur_bb) = b.insert_block() else {
+            return Ok(None);
+        };
+        let ty = call.ty();
+        let elem = tcx.field(ty, 0).ok_or_else(|| unsupported(call))?;
+        let size = primitive_bits(tcx, elem) / 8;
+        if size == 0 {
+            return Ok(None);
+        }
+        let align = effective_struct_load_alignment(view, call, alignment, size);
+        let count = 32 - mask.leading_zeros();
+        let Some(access_bytes) = count.checked_mul(size) else {
+            return Ok(None);
+        };
+        let raw_off = self.arg(call, 2)?;
+        let (base_val, c_off) = split_add_nuw_const(cx, raw_off).unwrap_or((raw_off, 0));
+        let Some(self_end) = c_off.checked_add(access_bytes) else {
+            return Ok(None);
+        };
+        if self_end > 4096 {
+            return Ok(None);
+        }
+
+        let Some(buffer) = self.buffer(view)? else {
+            return Ok(Some(cx.null(ty)));
+        };
+        let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
+
+        let load_with_ok = |shared_ok: Val<'cx>| -> Result<Val<'cx>, Error> {
+            let space = tcx.addrspace(buffer.pointer.ty()).unwrap_or(DEVICE);
+            let i8_ty = tcx.int(8);
+            let i64_ty = tcx.int(64);
+            let base_ptr_i8 = self.cached_raw_base_ptr(cur_bb, &buffer, base_val);
+            let off_ptr = if c_off == 0 {
+                base_ptr_i8
+            } else {
+                b.gep(
+                    i8_ty,
+                    base_ptr_i8,
+                    &[cx.const_int(i64_ty, u64::from(c_off), false)],
+                )
+            };
+            let typed_ptr = b.bitcast(off_ptr, tcx.ptr(elem, space));
+            let checked_ptr = b.select(shared_ok, typed_ptr, cx.null(typed_ptr.ty()));
+            self.load_from_base(
+                ty,
+                elem,
+                checked_ptr,
+                mask,
+                align,
+                &BufferLoadMode {
+                    global_coherent: buffer.global_coherent,
+                    invariant,
+                },
+            )
+        };
+
+        if let Some(shared_ok) = take_value_md(cx, call.raw(), MD_RAW_OK)? {
+            return Ok(Some(load_with_ok(shared_ok)?));
+        }
+
+        let Some(metadata) = buffer.metadata else {
+            return Ok(None);
+        };
+        if metadata.const_u64() == Some(0xffff_ffff) {
+            return Ok(None);
+        }
+
+        let mut max_end = self_end;
+        let mut peers = Vec::new();
+        let kind_raw_ok = md_kind(cx, MD_RAW_OK);
+        // SAFETY: `call` is a live instruction in a basic block.
+        let mut cur = unsafe { sys::get_next_instruction(call.raw()) };
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let next = unsafe { sys::get_next_instruction(cur) };
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
+            if is_call {
+                let op = op_code(cur);
+                if is_barrier_op(op) || (view.cls == resource_class::UAV && is_uav_write_op(op)) {
+                    break;
+                }
+                if (op == op::RAW_BUFFER_LOAD || op == op::BUFFER_LOAD)
+                    && !has_md(cur, kind_raw_ok)
+                    && let Ok(other_call) = super::lower::lift(cx, cur)
+                    && let Ok(other_view) = self.handle(other_call, 1)
+                    && other_view.cls == view.cls
+                    && other_view.range == view.range
+                    && other_view.index.raw() == view.index.raw()
+                    && other_view.resource.kind == resource_kind::RAW_BUFFER
+                {
+                    let peer_off = self.arg(other_call, 2)?;
+                    let (peer_base, peer_c_off) =
+                        split_add_nuw_const(cx, peer_off).unwrap_or((peer_off, 0));
+                    if peer_base.raw() == base_val.raw() {
+                        let peer_mask = if op == op::RAW_BUFFER_LOAD {
+                            const_arg(other_call, 4, 0xf)
+                        } else {
+                            extracted_components(other_call)
+                        };
+                        if peer_mask != 0
+                            && let Some(peer_elem) = tcx.field(other_call.ty(), 0)
+                        {
+                            let peer_size = primitive_bits(tcx, peer_elem) / 8;
+                            let peer_count = 32 - peer_mask.leading_zeros();
+                            if peer_size > 0
+                                && let Some(peer_bytes) = peer_count.checked_mul(peer_size)
+                                && let Some(peer_end) = peer_c_off.checked_add(peer_bytes)
+                                && peer_end <= 4096
+                            {
+                                max_end = max_end.max(peer_end);
+                                peers.push(other_call.raw());
+                            }
+                        }
+                    }
+                }
+            } else if view.cls == resource_class::UAV && is_addrspace1_write_inst(cur) {
+                break;
+            }
+            cur = next;
+        }
+        if peers.is_empty() {
+            return Ok(None);
+        }
+        let shared_ok = self.in_bounds(metadata, base_val, max_end);
+        for peer_raw in peers {
+            attach_value_md(cx, peer_raw, kind_raw_ok, shared_ok);
+        }
+        Ok(Some(load_with_ok(shared_ok)?))
+    }
+
     /// Loads `mask` elements at byte offset `c_eoff` off a checked `elem_ptr_i8`.
     #[expect(clippy::too_many_arguments, reason = "internal element load helper")]
     fn load_from_struct_elem_ptr(
@@ -1223,11 +1395,7 @@ impl<'cx> Lowering<'_, 'cx> {
         let cx = self.cx();
         let invariant = self.srv_buffer_load_is_invariant(view, &buffer);
         let elem_base = b.mul(spec.raw_index_arg, self.int(stride));
-        if buffer.global_coherent
-            || buffer
-                .metadata
-                .is_none_or(|m| m.const_u64() == Some(0xffff_ffff))
-        {
+        if buffer.global_coherent || buffer.metadata.is_none() {
             let offset = if spec.c_eoff == 0 {
                 elem_base
             } else {
@@ -1420,12 +1588,32 @@ impl<'cx> Lowering<'_, 'cx> {
     ) -> Result<Option<Val<'cx>>, Error> {
         let b = self.b();
         let air = self.air();
+        let cx = self.cx();
         let ty = call.ty();
         let Some(d) = self.texture(view)? else {
-            return Ok(Some(self.cx().null(ty)));
+            return Ok(Some(cx.null(ty)));
         };
         let (tex, handle, metadata, coherent, _) = parts(d);
-        let address = self.typed_buffer_address(index, metadata);
+        let address = if crate::module::wave3_opt_enabled()
+            && !bounds::off()
+            && !bounds::per_component()
+            && view.cls == resource_class::SRV
+        {
+            if let Some(coord0) = take_value_md(cx, call.raw(), MD_TYPED_COORD0)? {
+                let k = split_add_nuw_const(cx, index).map_or(0, |(_, c)| c);
+                if k == 0 {
+                    coord0
+                } else {
+                    b.add(coord0, self.int(k))
+                }
+            } else if let Some(shared) = self.try_shared_typed_coord(call, view, index, metadata)? {
+                shared
+            } else {
+                self.typed_buffer_address(index, metadata)
+            }
+        } else {
+            self.typed_buffer_address(index, metadata)
+        };
         if matches!(tex.memory_access, MemoryAccess::ReadWrite) && self.uav_load_needs_fence(call) {
             // As the DXBC typed UAV load: see earlier writes.
             air.create_texture_fence(&tex, handle)?;
@@ -1481,9 +1669,195 @@ impl<'cx> Lowering<'_, 'cx> {
         Ok(None)
     }
 
-    /// A typed buffer's shifted index, or `~0u` when `index` is out of bounds.
+    /// Caches `%addr0 = base + first_elem` per `(bb, metadata, base)`.
+    fn typed_addr0(&self, metadata: Val<'cx>, base: Val<'cx>) -> Val<'cx> {
+        if crate::module::wave3_opt_enabled()
+            && let Some(cur_bb) = self.b().insert_block()
+        {
+            let key = (cur_bb.raw(), metadata.raw(), base.raw());
+            if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+                self.caches
+                    .typed_addr0_cache
+                    .borrow()
+                    .get(&(bb, metadata.raw(), base.raw()))
+                    .copied()
+            }) {
+                return cached;
+            }
+            let first_elem = self.decode_low(metadata);
+            let addr0 = self.b().add(base, first_elem);
+            self.caches
+                .typed_addr0_cache
+                .borrow_mut()
+                .insert(key, addr0);
+            return addr0;
+        }
+        let first_elem = self.decode_low(metadata);
+        self.b().add(base, first_elem)
+    }
+
+    /// Caches `%limit_k = usub.sat(%count, k)` in `%count`'s block (or `cur_bb`).
+    fn typed_limit_k(&self, metadata: Val<'cx>, k: u32) -> Val<'cx> {
+        let count = self.decode_high(metadata);
+        if k == 0 {
+            return count;
+        }
+        let i32_ty = self.tcx().int(32);
+        if let Some(c) = count.const_u64() {
+            return self
+                .cx()
+                .const_int(i32_ty, c.saturating_sub(u64::from(k)), false);
+        }
+        let Some(cur_bb) = self.b().insert_block() else {
+            return self
+                .b()
+                .binary_intrinsic(b"llvm.usub.sat", count, self.int(k))
+                .unwrap_or_else(|| {
+                    let k_val = self.int(k);
+                    let ok = self.b().icmp(sys::INT_UGT, count, k_val);
+                    self.b().select(ok, self.b().sub(count, k_val), self.int(0))
+                });
+        };
+        if let Some(cached) = self.caches.lookup_dom(cur_bb.raw(), |bb| {
+            self.caches
+                .typed_limit_cache
+                .borrow()
+                .get(&(bb, metadata.raw(), k))
+                .copied()
+        }) {
+            return cached;
+        }
+        // SAFETY: `count` is a live LLVM value in this module.
+        let count_is_inst = !unsafe { sys::is_a_instruction(count.raw()) }.is_null();
+        let (target_bb, after_count) = if count_is_inst {
+            // SAFETY: `count` is a live instruction.
+            let bb = unsafe { sys::get_instruction_parent(count.raw()) };
+            // SAFETY: `count` is a non-terminator instruction in `bb`.
+            let next = unsafe { sys::get_next_instruction(count.raw()) };
+            if !bb.is_null() && bb != cur_bb.raw() && !next.is_null() {
+                (bb, super::lower::lift(self.cx(), next).ok())
+            } else {
+                (cur_bb.raw(), None)
+            }
+        } else {
+            (cur_bb.raw(), None)
+        };
+        let limit_k = after_count.map_or_else(
+            || {
+                self.b()
+                    .binary_intrinsic(b"llvm.usub.sat", count, self.int(k))
+                    .unwrap_or_else(|| {
+                        let k_val = self.int(k);
+                        let ok = self.b().icmp(sys::INT_UGT, count, k_val);
+                        self.b().select(ok, self.b().sub(count, k_val), self.int(0))
+                    })
+            },
+            |next_inst| {
+                let hoist_b = crate::llvm::Builder::new(self.cx());
+                hoist_b.position_before(next_inst);
+                hoist_b
+                    .binary_intrinsic(b"llvm.usub.sat", count, self.int(k))
+                    .unwrap_or_else(|| {
+                        let k_val = self.int(k);
+                        let ok = hoist_b.icmp(sys::INT_UGT, count, k_val);
+                        hoist_b.select(ok, hoist_b.sub(count, k_val), self.int(0))
+                    })
+            },
+        );
+        self.caches
+            .typed_limit_cache
+            .borrow_mut()
+            .insert((target_bb, metadata.raw(), k), limit_k);
+        limit_k
+    }
+
+    /// Scans same-block hazard-free `TYPED_BUFFER` SRV loads sharing `base` for `0..=k_max`.
+    fn try_shared_typed_coord(
+        &self,
+        first_call: Val<'cx>,
+        view: &Handle<'_, 'cx>,
+        index: Val<'cx>,
+        metadata: Val<'cx>,
+    ) -> Result<Option<Val<'cx>>, Error> {
+        let cx = self.cx();
+        let b = self.b();
+        let (base, k_first) = split_add_nuw_const(cx, index).unwrap_or((index, 0));
+        if k_first > 64 {
+            return Ok(None);
+        }
+        let kind_coord0 = md_kind(cx, MD_TYPED_COORD0);
+        let mut peers = Vec::new();
+        let mut k_max = k_first;
+        let mut has_zero = k_first == 0;
+        // SAFETY: `first_call` is a live instruction in a basic block.
+        let mut cur = unsafe { sys::get_next_instruction(first_call.raw()) };
+        while !cur.is_null() {
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let next = unsafe { sys::get_next_instruction(cur) };
+            // SAFETY: `cur` is a live instruction of the basic block.
+            let is_call = !unsafe { sys::is_a_call_inst(cur) }.is_null();
+            if is_call {
+                let op = op_code(cur);
+                if is_barrier_op(op) {
+                    break;
+                }
+                if op == op::BUFFER_LOAD
+                    && !has_md(cur, kind_coord0)
+                    && let Ok(other_call) = super::lower::lift(cx, cur)
+                    && let Ok(other_view) = self.handle(other_call, 1)
+                    && other_view.cls == view.cls
+                    && other_view.range == view.range
+                    && other_view.index.raw() == view.index.raw()
+                    && other_view.resource.kind == resource_kind::TYPED_BUFFER
+                {
+                    let peer_idx = self.arg(other_call, 2)?;
+                    let (peer_base, peer_k) =
+                        split_add_nuw_const(cx, peer_idx).unwrap_or((peer_idx, 0));
+                    if peer_base.raw() == base.raw() && peer_k <= 64 {
+                        has_zero |= peer_k == 0;
+                        k_max = k_max.max(peer_k);
+                        peers.push(other_call.raw());
+                    }
+                }
+            }
+            cur = next;
+        }
+        if peers.is_empty() || !has_zero || !(1..=64).contains(&k_max) {
+            return Ok(None);
+        }
+        let addr0 = self.typed_addr0(metadata, base);
+        let limit_kmax = self.typed_limit_k(metadata, k_max);
+        let ok = b.icmp(sys::INT_ULT, base, limit_kmax);
+        let sentinel_bits = i32::try_from(k_max).map_or(u32::MAX, |k| (-(k + 1)).cast_unsigned());
+        let sentinel = cx.const_int(addr0.ty(), u64::from(sentinel_bits), false);
+        let coord0 = b.select(ok, addr0, sentinel);
+        for peer_raw in peers {
+            attach_value_md(cx, peer_raw, kind_coord0, coord0);
+        }
+        Ok(Some(if k_first == 0 {
+            coord0
+        } else {
+            b.add(coord0, self.int(k_first))
+        }))
+    }
+
+    /// A typed buffer's shifted index, `-1` out of range, or unguarded when bounds are off.
     fn typed_buffer_address(&self, index: Val<'cx>, metadata: Val<'cx>) -> Val<'cx> {
         let b = self.b();
+        if crate::module::wave3_opt_enabled() && !bounds::off() {
+            if bounds::per_component()
+                && let Some((base, k)) = split_add_nuw_const(self.cx(), index)
+            {
+                let addr0 = self.typed_addr0(metadata, base);
+                let addr_k = b.add(addr0, self.int(k));
+                let limit_k = self.typed_limit_k(metadata, k);
+                let oob = b.icmp(sys::INT_UGE, base, limit_k);
+                return b.select(oob, self.cx().all_ones(addr_k.ty()), addr_k);
+            }
+            let oob = b.icmp(sys::INT_UGE, index, self.decode_high(metadata));
+            let address = self.typed_addr0(metadata, index);
+            return b.select(oob, self.cx().all_ones(address.ty()), address);
+        }
         let oob = (!bounds::off()).then(|| b.icmp(sys::INT_UGE, index, self.decode_high(metadata)));
         let address = b.add(index, self.decode_low(metadata));
         oob.map_or(address, |oob| {
@@ -1661,11 +2035,7 @@ impl<'cx> Lowering<'_, 'cx> {
                 let cas = opcode == op::ATOMIC_COMPARE_EXCHANGE;
                 let first = if cas { 2 } else { 3 };
                 let (pos, array) = if logical == Kind::TextureBuffer {
-                    // As the DXBC typed UAV atomic: out of range goes to ~0u.
-                    let index = arg(first)?;
-                    let oob = b.icmp(sys::INT_UGE, index, self.decode_high(metadata));
-                    let address = b.add(index, self.decode_low(metadata));
-                    (b.select(oob, self.int(u32::MAX), address), None)
+                    (self.typed_buffer_address(arg(first)?, metadata), None)
                 } else {
                     (vector(first, i32_ty)?, array_index(first)?)
                 };

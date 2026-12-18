@@ -16,11 +16,11 @@ fn an_unknown_id_has_none() {
 }
 
 #[test]
-fn the_table_holds_511_distinct_ids() {
+fn the_table_holds_524_distinct_ids() {
     let mut ids: Vec<u32> = table().map(|(_, id)| id).collect();
     ids.sort_unstable();
     ids.dedup();
-    assert_eq!(ids.len(), 511);
+    assert_eq!(ids.len(), 524);
 }
 
 #[test]

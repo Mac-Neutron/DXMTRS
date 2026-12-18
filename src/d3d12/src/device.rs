@@ -35,6 +35,57 @@ use crate::{
     com::ComRefCounted,
 };
 
+/// Retains a placed `ID3D12Heap` private COM reference.
+///
+/// Keeps its `MTLHeap` in device residency while a placed [`DeferredPresentCopy`] source texture
+/// is still deferred or in flight.
+pub struct PlacedHeapHold {
+    ptr: core::ptr::NonNull<crate::heap::HeapObject>,
+}
+
+// SAFETY: `HeapObject` uses atomic COM refcounting and lives on the thread-safe device.
+unsafe impl Send for PlacedHeapHold {}
+// SAFETY: `HeapObject` uses atomic COM refcounting and exposes immutable heap handles here.
+unsafe impl Sync for PlacedHeapHold {}
+
+impl PlacedHeapHold {
+    /// Retains a private COM reference to `heap` if non-null.
+    ///
+    /// # Safety
+    ///
+    /// `heap` must be null or a valid live `HeapObject` pointer.
+    #[must_use]
+    pub unsafe fn retain(heap: *mut crate::heap::HeapObject) -> Option<Self> {
+        let ptr = core::ptr::NonNull::new(heap)?;
+        // SAFETY: caller guarantees `heap` is a live `HeapObject`.
+        unsafe { crate::com::add_ref_private_com(ptr.as_ptr()) };
+        Some(Self { ptr })
+    }
+
+    /// Returns the underlying `MTLHeap` handle if backed by a Metal heap.
+    #[must_use]
+    pub fn mtl_heap_handle(&self) -> u64 {
+        // SAFETY: `self.ptr` stays live for the lifetime of `PlacedHeapHold` via private refcount.
+        let heap = unsafe { self.ptr.as_ref() };
+        heap.heap.as_ref().map_or(0, winemetal_sys::Obj::handle)
+    }
+}
+
+impl Clone for PlacedHeapHold {
+    fn clone(&self) -> Self {
+        // SAFETY: `self.ptr` stays live via this hold's existing private COM reference.
+        unsafe { crate::com::add_ref_private_com(self.ptr.as_ptr()) };
+        Self { ptr: self.ptr }
+    }
+}
+
+impl Drop for PlacedHeapHold {
+    fn drop(&mut self) {
+        // SAFETY: each `PlacedHeapHold` owns one private COM reference from `retain` or `clone`.
+        unsafe { crate::com::release_private_com(self.ptr.as_ptr()) };
+    }
+}
+
 /// Pending full-texture copy into a `FLIP_DISCARD` swapchain backbuffer deferred until `Present`.
 pub struct DeferredPresentCopy {
     pub queue_pool_id: usize,
@@ -42,6 +93,7 @@ pub struct DeferredPresentCopy {
     pub dst_tex: Arc<Texture>,
     pub src_handle: u64,
     pub dst_handle: u64,
+    pub src_heap: Option<PlacedHeapHold>,
 }
 
 /// `MTLD3D12Device` (`d3d12_device.cpp:341-370`).

@@ -910,7 +910,7 @@ pub fn pre_draw_with_options(
             {
                 render.has_non_adaptable_pso = true;
             } else if let Some(recipe) = pso_gfx.icb_recipe.as_ref() {
-                render.pso_sets.push((cmd_ptr, Arc::clone(recipe)));
+                render.pso_sets.push((cmd_ptr, Arc::clone(recipe), false));
             }
         }
         list.bound_pso = pso_handle;

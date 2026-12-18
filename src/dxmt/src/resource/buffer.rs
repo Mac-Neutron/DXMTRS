@@ -197,17 +197,7 @@ impl Buffer {
         }
         let total = sub.size * u64::from(sub.count);
         let format = key.format();
-        let mut usage = WMT_TEXTURE_USAGE_SHADER_READ;
-        let flags = allocation.flags;
-        if !flags.contains(BufferAllocationFlags::GPU_READONLY)
-            && flags
-                .intersects(BufferAllocationFlags::GPU_MANAGED | BufferAllocationFlags::GPU_PRIVATE)
-        {
-            usage |= WMT_TEXTURE_USAGE_SHADER_WRITE;
-            if super::texture_info::atomic_ok(format, || self.supports_apple8()) {
-                usage |= WMT_TEXTURE_USAGE_SHADER_ATOMIC;
-            }
-        }
+        let usage = self.texel_usage(allocation.flags, format);
         let mut info = WMTTextureInfo {
             pixel_format: format,
             width: u32::try_from(total.checked_div(texel).unwrap_or(0)).unwrap_or(u32::MAX),
@@ -238,6 +228,20 @@ impl Buffer {
             },
         ));
         view
+    }
+
+    fn texel_usage(&self, flags: BufferAllocationFlags, format: u32) -> u32 {
+        let mut usage = WMT_TEXTURE_USAGE_SHADER_READ;
+        if !flags.contains(BufferAllocationFlags::GPU_READONLY)
+            && flags
+                .intersects(BufferAllocationFlags::GPU_MANAGED | BufferAllocationFlags::GPU_PRIVATE)
+        {
+            usage |= WMT_TEXTURE_USAGE_SHADER_WRITE;
+            if super::texture_info::atomic_ok(format, || self.supports_apple8()) {
+                usage |= WMT_TEXTURE_USAGE_SHADER_ATOMIC;
+            }
+        }
+        usage
     }
 
     fn supports_apple8(&self) -> bool {

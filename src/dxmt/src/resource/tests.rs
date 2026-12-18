@@ -289,3 +289,62 @@ fn buffer_texel_view_marks_has_texel_views() {
         "Buffer::view must set has_texel_views == true"
     );
 }
+
+#[test]
+fn buffer_view_caches_single_mtl_texture_per_format() {
+    use core::cell::RefCell;
+
+    use winemetal_wire::{WMT_PIXEL_FORMAT_R32_FLOAT, WMTTextureInfo};
+
+    thread_local! {
+        static CALLS: RefCell<Vec<(u64, u32, u64, u64)>> = const { RefCell::new(Vec::new()) };
+    }
+    fn hook(buf: u64, info: *mut WMTTextureInfo, offset: u64, bytes_len: u64) -> u64 {
+        // SAFETY: `info` is valid during `MTLBuffer_newTexture`.
+        let width = unsafe { (*info).width };
+        let id = 0x9000 + CALLS.with(|c| c.borrow().len() as u64);
+        // SAFETY: `info` is valid during `MTLBuffer_newTexture`.
+        unsafe { (*info).gpu_resource_id = id + 0x1_0000 };
+        CALLS.with(|c| c.borrow_mut().push((buf, width, offset, bytes_len)));
+        id
+    }
+
+    CALLS.with(|c| c.borrow_mut().clear());
+    crate::fakes::on_buffer_new_texture(Some(hook));
+
+    // SAFETY: `crate::fakes` stubs `NSObject_retain` and `NSObject_release` for non-zero handles.
+    let device = unsafe { Obj::adopt(0x1234) }.expect("non-zero fake device handle");
+    let buffer = Buffer::new(256, &device);
+    let info = winemetal_wire::WMTBufferInfo {
+        length: 256,
+        options: 0,
+        memory: winemetal_wire::MemPtr::from_addr(0),
+        gpu_address: 0,
+    };
+    // SAFETY: `0x5555` is a non-zero fake `MTLBuffer` handle.
+    let mtl_buf = unsafe { Obj::adopt(0x5555) };
+    let allocation = buffer::BufferAllocation::finish(
+        mtl_buf,
+        &info,
+        BufferAllocationFlags::empty(),
+        Suballocation::whole(256),
+        None,
+    );
+    let r32f = BufferViewDescriptor {
+        format: WMT_PIXEL_FORMAT_R32_FLOAT,
+        texel_size: 4,
+    }
+    .key();
+
+    let v0 = buffer.view(&allocation, r32f);
+    let v1 = buffer.view(&allocation, r32f);
+    assert_eq!(v0.suballocation_texel, 64);
+    assert_eq!(v0.texture, v1.texture);
+    assert_eq!(v0.gpu_resource_id, v1.gpu_resource_id);
+    assert_eq!(
+        CALLS.with(|c| c.borrow().clone()),
+        vec![(0x5555, 64, 0, 256)]
+    );
+
+    crate::fakes::on_buffer_new_texture(None);
+}

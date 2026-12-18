@@ -79,3 +79,31 @@ fn read_and_write_ignore_poison() {
     *write(&rwlock) = 3;
     assert_eq!(*read(&rwlock), 3);
 }
+
+#[cfg(target_os = "macos")]
+#[test]
+fn set_time_critical_sets_user_interactive_qos() {
+    unsafe extern "C" {
+        fn pthread_self() -> *mut core::ffi::c_void;
+        fn pthread_get_qos_class_np(
+            thread: *mut core::ffi::c_void,
+            qos_class: *mut u32,
+            relative_priority: *mut core::ffi::c_int,
+        ) -> core::ffi::c_int;
+    }
+
+    thread::spawn(|| {
+        super::set_time_critical();
+        let mut qos = 0_u32;
+        let mut rel = 0_i32;
+        // SAFETY: `pthread_self()` returns the calling thread handle.
+        let thread = unsafe { pthread_self() };
+        // SAFETY: `thread` is the current thread; both out pointers are valid stack slots.
+        let rc = unsafe { pthread_get_qos_class_np(thread, &raw mut qos, &raw mut rel) };
+        assert_eq!(rc, 0);
+        assert_eq!(qos, super::QOS_CLASS_USER_INTERACTIVE);
+        assert_eq!(rel, 0);
+    })
+    .join()
+    .unwrap();
+}

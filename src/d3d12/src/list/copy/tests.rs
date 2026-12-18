@@ -761,7 +761,7 @@ fn end_timestamp_keeps_active_compute_and_blit_open_without_gpu_timestamps() {
 }
 
 #[test]
-fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timestamp_keeps_dpc() {
+fn copy_resource_defers_committed_and_placed_src_backbuffer_copy_and_end_timestamp_keeps_dpc() {
     use std::sync::Arc;
 
     use dxmt_core::resource::{Texture, TextureAllocationFlags};
@@ -774,7 +774,7 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
             list_ops::D3D12_QUERY_TYPE_TIMESTAMP,
             pipeline::SampleDesc,
             resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
-            vtbl::ID3D12Resource2Vtbl,
+            vtbl::{ID3D12HeapVtbl, ID3D12Resource2Vtbl},
         },
         allocator::Allocator,
         encoder::BlitEncoderData,
@@ -806,8 +806,20 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
     let dst_tex = Arc::new(Texture::new(info, dev));
     let _ = dst_tex.rename(dst_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
 
-    // SAFETY: placeholder vtable for test `Resource`s.
+    // SAFETY: placeholder vtable for test `Resource`s and `HeapObject`s.
     let res_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    // SAFETY: placeholder vtable for test `HeapObject`.
+    let heap_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12HeapVtbl>() };
+    let mut placed_heap_obj = HeapObject {
+        vtbl: heap_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        // SAFETY: fake `MTLHeap` handle.
+        heap: unsafe { Obj::adopt(0xBEEF_0001) },
+        cpu_buffer: None,
+        cpu_memory: ptr::null_mut(),
+    };
     let make_desc = || ResourceDesc {
         dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         alignment: 0,
@@ -844,6 +856,8 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
         desc: make_desc(),
         heap_props: make_heap(),
     });
+    // Retain one private ref for `src_placed` just as `create_placed_resource` does.
+    placed_heap_obj.com.add_ref_private();
     let mut src_placed = Box::new(Resource {
         vtbl: res_vtbl,
         com: ComObject::new(),
@@ -851,7 +865,7 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
         device: ptr::null_mut(),
         texture: Some(src_tex),
         buffer: None,
-        placed_heap: ptr::without_provenance_mut::<HeapObject>(0xDEAD_0000),
+        placed_heap: &raw mut placed_heap_obj,
         placed_offset: 0,
         placed_size: 4096,
         swapchain_flip_discard_queue: None,
@@ -928,7 +942,7 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
     // SAFETY: `next_enc` holds the single timestamp sample (`num_samples == 1`).
     assert_eq!(unsafe { (*next_enc).num_samples }, 1);
 
-    // 3. CopyResource(backbuffer, placed_src) with GPU_PRIVATE must NOT defer.
+    // 3. CopyResource(backbuffer, placed_src) with GPU_PRIVATE DOES defer and retains `placed_heap_obj`!
     // SAFETY: `raw_list`, `dst_res`, and `src_placed` are valid test objects.
     unsafe {
         copy_resource(
@@ -937,16 +951,16 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
             (&raw mut *src_placed).cast(),
         );
     }
-    src_placed.placed_heap = ptr::null_mut();
-    // SAFETY: `alloc_ptr` has active Blit encoder for the non-deferred placed-src copy.
+    // SAFETY: `alloc_ptr` has active Blit encoder for the deferred placed-src copy.
     let placed_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
     assert!(!placed_blit_ptr.is_null());
     // SAFETY: `placed_blit_ptr` points to active `BlitEncoderData`.
     let placed_has_dpc = unsafe { &*placed_blit_ptr }.deferred_present_copy.is_some();
     assert!(
-        !placed_has_dpc,
-        "placed-heap GPU_PRIVATE source must NOT be deferred past ExecuteCommandLists"
+        placed_has_dpc,
+        "placed-heap GPU_PRIVATE source must defer into deferred_present_copy"
     );
+    assert_eq!(placed_heap_obj.com.private_count(), 3);
 
     // 4. Placed backbuffer destination and non-PRIVATE source must NOT defer.
     // SAFETY: `alloc_ptr` is uniquely held during test recording.
@@ -996,20 +1010,24 @@ fn copy_resource_defers_committed_src_backbuffer_copy_not_placed_and_end_timesta
 
     // SAFETY: `raw_list` is open.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
+    drop(src_placed);
+    drop(harness);
+    assert_eq!(placed_heap_obj.com.private_count(), 1);
 }
 
 #[test]
-fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_placed() {
+fn copy_resource_defers_committed_and_placed_gpu_private_src_with_custom_heap_type() {
     use std::sync::Arc;
 
     use dxmt_core::resource::{Texture, TextureAllocationFlags};
+    use winemetal_sys::Obj;
     use winemetal_wire::{WMT_TEXTURE_TYPE2D, WMTTextureInfo};
 
     use crate::{
         abi::{
             pipeline::SampleDesc,
             resource::{D3D12_RESOURCE_DIMENSION_TEXTURE2D, HeapProperties, ResourceDesc},
-            vtbl::ID3D12Resource2Vtbl,
+            vtbl::{ID3D12HeapVtbl, ID3D12Resource2Vtbl},
         },
         allocator::Allocator,
         encoder::BlitEncoderData,
@@ -1040,8 +1058,20 @@ fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_plac
     let dst_tex = Arc::new(Texture::new(info, dev));
     let _ = dst_tex.rename(dst_tex.allocate(TextureAllocationFlags::GPU_PRIVATE));
 
-    // SAFETY: placeholder vtable for test `Resource`s.
+    // SAFETY: placeholder vtable for test `Resource`s and `HeapObject`.
     let res_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12Resource2Vtbl>() };
+    // SAFETY: placeholder vtable for test `HeapObject`.
+    let heap_vtbl = unsafe { &*(&raw const crate::list::LIST_VTBL).cast::<ID3D12HeapVtbl>() };
+    let mut placed_heap_obj = HeapObject {
+        vtbl: heap_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        // SAFETY: fake `MTLHeap` handle.
+        heap: unsafe { Obj::adopt(0xBEEF_0002) },
+        cpu_buffer: None,
+        cpu_memory: ptr::null_mut(),
+    };
     let make_desc = || ResourceDesc {
         dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
         alignment: 0,
@@ -1078,6 +1108,7 @@ fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_plac
         desc: make_desc(),
         heap_props: make_custom_heap(),
     });
+    placed_heap_obj.com.add_ref_private();
     let mut src_placed = Box::new(Resource {
         vtbl: res_vtbl,
         com: ComObject::new(),
@@ -1085,7 +1116,7 @@ fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_plac
         device: ptr::null_mut(),
         texture: Some(src_tex),
         buffer: None,
-        placed_heap: ptr::without_provenance_mut::<HeapObject>(0xDEAD_2000),
+        placed_heap: &raw mut placed_heap_obj,
         placed_offset: 0,
         placed_size: 4096,
         swapchain_flip_discard_queue: None,
@@ -1135,7 +1166,7 @@ fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_plac
     assert_ne!(dpc.src_handle, 0);
     assert_ne!(dpc.dst_handle, 0);
 
-    // 2. Placed GPU_PRIVATE source must NOT defer.
+    // 2. Placed GPU_PRIVATE source ALSO defers.
     // SAFETY: `alloc_ptr` is uniquely held during test recording.
     unsafe { (*alloc_ptr).invalidate_current_pass() };
     // SAFETY: `raw_list`, `dst_res`, and `src_placed` are valid test objects.
@@ -1146,20 +1177,22 @@ fn copy_resource_defers_committed_gpu_private_src_with_custom_heap_type_not_plac
             (&raw mut *src_placed).cast(),
         );
     }
-    src_placed.placed_heap = ptr::null_mut();
 
-    // SAFETY: `alloc_ptr` has an active `BlitEncoderData` for the non-deferred placed-src copy.
+    // SAFETY: `alloc_ptr` has an active `BlitEncoderData` for the deferred placed-src copy.
     let placed_blit_ptr = unsafe { (*alloc_ptr).encoder_current }.cast::<BlitEncoderData>();
     assert!(!placed_blit_ptr.is_null());
     // SAFETY: `placed_blit_ptr` points to the active `BlitEncoderData`.
     let placed_blit = unsafe { &*placed_blit_ptr };
     assert!(
-        placed_blit.deferred_present_copy.is_none(),
-        "placed GPU_PRIVATE source must NOT populate deferred_present_copy"
+        placed_blit.deferred_present_copy.is_some(),
+        "placed GPU_PRIVATE source must populate deferred_present_copy"
     );
 
     // SAFETY: `raw_list` is open.
     assert_eq!(unsafe { close(raw_list) }, S_OK);
+    drop(src_placed);
+    drop(harness);
+    assert_eq!(placed_heap_obj.com.private_count(), 1);
 }
 
 #[test]

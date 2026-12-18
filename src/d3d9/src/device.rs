@@ -2580,6 +2580,37 @@ fn shared_handle_gate(
             }
             Ok(memory)
         }
+        SharedHandleVerdict::Shared => {
+            // SAFETY: an extended device's shared-resource contract: `shared_handle`
+            // is non-null (the verdict says so) and points to the application's
+            // HANDLE slot.
+            let slot =
+                unsafe { ValueIn::<*mut c_void>::read_opt(shared_handle.cast_const().cast()) };
+            let slot_val = slot.map_or(0, |p| p as usize);
+            match mtld3d_core::extended::default_pool_share(slot_val) {
+                mtld3d_core::extended::DefaultPoolShare::Unshared => {
+                    mtld3d_shared::log_once_warn_by!(
+                        target: LOG_TARGET,
+                        key: (create_kind_key(kind) << 48) | (u64::from(pool) << 32),
+                        "{entry_point}(pool={pool}) with *pSharedHandle == NULL → OK unshared \
+                         (shared-handle export is not implemented; slot stays null)"
+                    );
+                    Ok(None)
+                }
+                mtld3d_core::extended::DefaultPoolShare::Refuse(refusal) => {
+                    mtld3d_shared::log_once_warn_by!(
+                        target: LOG_TARGET,
+                        key: (create_kind_key(kind) << 48)
+                            | (u64::from(pool) << 32)
+                            | u64::from(refusal.hresult().cast_unsigned()),
+                        "reject {entry_point}(pool={pool}) with a pSharedHandle → {:#010x}: {}",
+                        refusal.hresult(),
+                        refusal.reason()
+                    );
+                    Err(refusal.hresult())
+                }
+            }
+        }
         SharedHandleVerdict::Refuse(refusal) => {
             mtld3d_shared::log_once_warn_by!(
                 target: LOG_TARGET,

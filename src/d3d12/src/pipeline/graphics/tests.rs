@@ -424,8 +424,18 @@ fn superset_pso_handle_preserves_enabled_rtv_format_and_adapts_disabled_or_inval
         depth: 252,
         stencil: 0,
         disabled_color_mask: 1 << 2,
+        support_indirect_command_buffers: false,
     };
     let adapted = apply_superset_key_to_info(&base, key);
+    assert_eq!(adapted.support_indirect_command_buffers, 0);
+    let icb_adapted = apply_superset_key_to_info(
+        &base,
+        SupersetPipelineKey {
+            support_indirect_command_buffers: true,
+            ..key
+        },
+    );
+    assert_eq!(icb_adapted.support_indirect_command_buffers, 1);
     assert_eq!(
         adapted.colors[0].pixel_format, 70,
         "enabled RTV slot with compiled format must preserve its UNORM vs sRGB format"

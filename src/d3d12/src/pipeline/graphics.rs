@@ -124,6 +124,7 @@ pub struct SupersetPipelineKey {
     pub depth: u32,
     pub stencil: u32,
     pub disabled_color_mask: u8,
+    pub support_indirect_command_buffers: bool,
 }
 
 impl Copy for SupersetPipelineKey {}
@@ -165,6 +166,7 @@ pub fn apply_superset_key_to_info(
     if key.stencil != 0 {
         info.stencil_pixel_format = key.stencil;
     }
+    info.support_indirect_command_buffers = u8::from(key.support_indirect_command_buffers);
     info
 }
 

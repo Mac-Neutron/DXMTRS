@@ -447,7 +447,7 @@ pub struct RenderEncoderData {
     pub stencil_written: bool,
     pub suspending_or_resuming: bool,
     pub dsv_read: *const c_void,
-    pub pso_sets: Vec<(*mut WmtcmdRenderSetpso, Arc<GraphicsIcbRecipe>)>,
+    pub pso_sets: Vec<(*mut WmtcmdRenderSetpso, Arc<GraphicsIcbRecipe>, bool)>,
     pub pre_head: WmtcmdComputeNop,
     pub pre_tail: *mut WmtcmdBase,
 }
@@ -494,6 +494,7 @@ pub struct DeferredPresentCopyDesc {
     pub dst_tex: Arc<Texture>,
     pub src_handle: u64,
     pub dst_handle: u64,
+    pub src_heap: Option<crate::device::PlacedHeapHold>,
 }
 
 impl Clone for DeferredPresentCopyDesc {
@@ -504,6 +505,7 @@ impl Clone for DeferredPresentCopyDesc {
             dst_tex: Arc::clone(&self.dst_tex),
             src_handle: self.src_handle,
             dst_handle: self.dst_handle,
+            src_heap: self.src_heap.clone(),
         }
     }
 }

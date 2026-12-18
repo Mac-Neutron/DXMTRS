@@ -403,6 +403,7 @@ fn standalone_convert_rejects_hull_and_domain() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -532,6 +533,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -665,6 +667,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
                 gs_locks: 0,
                 capture_hash: 0,
                 writes_uav: false,
+                writes_buffer_uav: false,
                 vs_reads_texture_bit: 0,
                 ps_non_target_effect_bit: 0,
                 ps_row_effect_deps: 0,
@@ -767,6 +770,7 @@ fn tessellation_hull_and_domain_compile_end_to_end() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -962,6 +966,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1112,6 +1117,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1197,6 +1203,7 @@ fn tessellation_relinks_custom_patch_constant_passthrough_and_wave_inputs() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1450,6 +1457,7 @@ fn vs_fast_math_strips_position_slice_and_keeps_uv_fma() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1643,6 +1651,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -1694,6 +1703,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -1734,6 +1744,7 @@ fn vs_without_sv_position_and_non_standalone_vs_strip_all_pre_raster_fast_math()
             gs_locks: 0,
             capture_hash: 0,
             writes_uav: false,
+            writes_buffer_uav: false,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -2101,6 +2112,7 @@ fn convert_pixel_strips_dead_inputs_sets_early_depth_stencil_and_cse_loads() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: true,
+        writes_buffer_uav: true,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2334,6 +2346,7 @@ fn dxil_vs_prunes_dead_arbitrary_outputs_and_dead_branches() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2645,6 +2658,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2773,6 +2787,7 @@ fn wave3_dxil_fast_math_promotes_unflagged_fp_and_respects_guards() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -2978,6 +2993,7 @@ fn wave3_bounded_srv_buffer_load_emits_invariant_and_csees() {
             gs_locks: 0,
             capture_hash: 0,
             writes_uav,
+            writes_buffer_uav: writes_uav,
             vs_reads_texture_bit: 0,
             ps_non_target_effect_bit: 0,
             ps_row_effect_deps: 0,
@@ -3049,11 +3065,15 @@ fn wave3_bounded_srv_buffer_load_emits_invariant_and_csees() {
     assert_eq!(uav_loads, 2, "{uav_ir}");
     assert_eq!(uav_inv, 0, "{uav_ir}");
 
-    // Unchecked root SRV (`metadata: None`) contrast: does NOT get `!invariant.load`.
+    // Root SRV (`metadata == 0xffff_ffff`): gets `!invariant.load` and CSEs post-opt.
     let root_ir = run_case(&srv_readonly, &root_srv, false);
     let (root_loads, root_inv) = count_addr1_loads(&root_ir);
     assert_eq!(root_loads, 2, "{root_ir}");
-    assert_eq!(root_inv, 0, "{root_ir}");
+    assert_eq!(root_inv, 2, "{root_ir}");
+    let opt_root_ir = run_case(&srv_readonly, &root_srv, true);
+    let (opt_root_loads, opt_root_inv) = count_addr1_loads(&opt_root_ir);
+    assert_eq!(opt_root_loads, 1, "{opt_root_ir}");
+    assert_eq!(opt_root_inv, 1, "{opt_root_ir}");
 }
 
 #[test]
@@ -3237,6 +3257,7 @@ fn wave3_dynamic_bindless_ssa_descriptor_caching() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -3471,6 +3492,7 @@ fn wave3_loop_diamond_sinks_buffer_read_and_hoists_descriptor_to_preheader() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -3693,6 +3715,7 @@ fn wave3_dead_sv_target_and_discard_prune_dead_loads_and_loops() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 4,
         ps_row_effect_deps: 0,
@@ -3843,6 +3866,7 @@ fn wave3_per_component_varying_pruning_and_shifted_start_col_trimming() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -3928,6 +3952,7 @@ fn wave3_per_component_varying_pruning_and_shifted_start_col_trimming() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 0,
         ps_row_effect_deps: 0,
@@ -4140,6 +4165,7 @@ fn wave3_dominator_cache_reuses_descriptors_across_if_and_discard() {
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 4,
         ps_row_effect_deps: 0,
@@ -4306,6 +4332,7 @@ fn wave3_dead_ps_targets_prunes_fragment_stage_in_for_mrt_alpha_discard_and_wave
         gs_locks: 0,
         capture_hash: 0,
         writes_uav: false,
+        writes_buffer_uav: false,
         vs_reads_texture_bit: 0,
         ps_non_target_effect_bit: 4,
         ps_row_effect_deps,
@@ -4374,4 +4401,223 @@ fn wave3_dead_ps_targets_prunes_fragment_stage_in_for_mrt_alpha_discard_and_wave
     assert!(!alpha_only.contains("TEXCOORD2"), "{alpha_only}");
     assert!(!alpha_only.contains("air.render_target"), "{alpha_only}");
     assert!(alpha_only.contains("air.discard_fragment"), "{alpha_only}");
+}
+
+#[test]
+fn sv_position_fma_and_fdiv_lowering_is_invariant_between_depth_prepass_and_base_pass() {
+    use std::collections::BTreeSet;
+
+    use airconv_ir::shader_info::{Declarations, ShaderInfo};
+
+    use crate::{
+        dxil::{
+            initialize::DxilShader,
+            signature::Io,
+            types::{EntryInfo, SignatureElement, component_type, op, semantic_kind, shader_kind},
+        },
+        llvm::Module,
+    };
+
+    let build_vs = |with_varying: bool, disable_refactoring: bool| -> (String, String) {
+        let cx = Context::new();
+        let module = Module::new(&cx, c"pos_invariance_vs");
+        let tcx = cx.tcx();
+        let (i8_ty, i32_ty, f32_ty) = (tcx.int(8), tcx.int(32), tcx.float());
+        let c32 = |v: u32| cx.const_int(i32_ty, u64::from(v), false);
+        let c8 = |v: u8| cx.const_int(i8_ty, u64::from(v), false);
+        let load_in = ok(module.add_function(
+            b"dx.op.loadInput.f32",
+            tcx.function(f32_ty, &[i32_ty, i32_ty, i32_ty, i8_ty, i32_ty], false),
+        ));
+        let store_out = ok(module.add_function(
+            b"dx.op.storeOutput.f32",
+            tcx.function(tcx.void(), &[i32_ty, i32_ty, i32_ty, i8_ty, f32_ty], false),
+        ));
+        let vs_fn = ok(module.add_function(b"vsmain", tcx.function(tcx.void(), &[], false)));
+        let bb = vs_fn.append_block(&cx, c"entry").unwrap();
+        let builder = Builder::new(&cx);
+        builder.position_at_end(bb);
+
+        let in_x = builder.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(0), cx.undef(i32_ty)],
+        );
+        let in_y = builder.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(1), cx.undef(i32_ty)],
+        );
+        let in_z = builder.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(2), cx.undef(i32_ty)],
+        );
+        let in_w = builder.call(
+            load_in,
+            &[c32(op::LOAD_INPUT), c32(0), c32(0), c8(3), cx.undef(i32_ty)],
+        );
+
+        // Position chain:
+        // pos.x = fadd(fmul(in_x, in_y), in_z) (shared with varying in BasePass!)
+        // pos.y = fadd(fdiv(in_y, 65535.0), in_z)
+        // pos.z = fdiv(in_z, in_w)
+        // pos.w = !dx.precise fadd(fmul(in_x, in_w), in_y)
+        let shared_mul = builder.fmul(in_x, in_y);
+        let pos_x = builder.fadd(shared_mul, in_z);
+        let div_const = builder.fdiv(in_y, cx.const_real(f32_ty, 65535.0));
+        let pos_y = builder.fadd(div_const, in_z);
+        let pos_z = builder.fdiv(in_z, in_w);
+
+        let prec_mul = builder.fmul(in_x, in_w);
+        let pos_w = builder.fadd(prec_mul, in_y);
+        let precise_name = b"dx.precise";
+        // SAFETY: `cx` is live and `precise_name` has length 10.
+        let precise_kind =
+            unsafe { sys::get_md_kind_id_in_context(cx.raw(), precise_name.as_ptr().cast(), 10) };
+        let empty_md = cx.md_node(&[]);
+        // SAFETY: `cx` is live and `empty_md` belongs to it.
+        let precise_val = unsafe { sys::metadata_as_value(cx.raw(), empty_md) };
+        // SAFETY: `prec_mul` is a live instruction of `cx`.
+        unsafe { sys::set_metadata(prec_mul.raw(), precise_kind, precise_val) };
+        // SAFETY: `pos_w` is a live instruction of `cx`.
+        unsafe { sys::set_metadata(pos_w.raw(), precise_kind, precise_val) };
+
+        let _ = builder.call(
+            store_out,
+            &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(0), pos_x],
+        );
+        let _ = builder.call(
+            store_out,
+            &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(1), pos_y],
+        );
+        let _ = builder.call(
+            store_out,
+            &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(2), pos_z],
+        );
+        let _ = builder.call(
+            store_out,
+            &[c32(op::STORE_OUTPUT), c32(0), c32(0), c8(3), pos_w],
+        );
+
+        let mut outputs = vec![SignatureElement {
+            id: 0,
+            name: b"SV_Position".to_vec(),
+            semantic_indices: vec![0],
+            ty: component_type::F32,
+            kind: semantic_kind::POSITION,
+            interpolation: 1,
+            rows: 1,
+            cols: 4,
+            start_row: 0,
+            start_col: 0,
+        }];
+        if with_varying {
+            let vary = builder.fadd(shared_mul, in_w);
+            let _ = builder.call(
+                store_out,
+                &[c32(op::STORE_OUTPUT), c32(1), c32(0), c8(0), vary],
+            );
+            outputs.push(SignatureElement {
+                id: 1,
+                name: b"TEXCOORD".to_vec(),
+                semantic_indices: vec![0],
+                ty: component_type::F32,
+                kind: semantic_kind::ARBITRARY,
+                interpolation: 1,
+                rows: 1,
+                cols: 1,
+                start_row: 1,
+                start_col: 0,
+            });
+        }
+        builder.ret_void();
+
+        let ml = ok(writer::write(&module, &[]));
+        let bc = metallib::parse(&ml).unwrap().0;
+        let entry = EntryInfo {
+            kind: shader_kind::VERTEX,
+            sm_major: 6,
+            sm_minor: 0,
+            name: b"vsmain".to_vec(),
+            inputs: vec![SignatureElement {
+                id: 0,
+                name: b"POSITION".to_vec(),
+                semantic_indices: vec![0],
+                ty: component_type::F32,
+                kind: semantic_kind::ARBITRARY,
+                interpolation: 1,
+                rows: 1,
+                cols: 4,
+                start_row: 0,
+                start_col: 0,
+            }],
+            outputs,
+            shader_flags: if disable_refactoring { 0x2 } else { 0 },
+            ..EntryInfo::default()
+        };
+        let mut io = Io::default();
+        let io_ops = [op::LOAD_INPUT, op::STORE_OUTPUT].into_iter().collect();
+        ok(io.add_signature_handlers(&entry, &io_ops, &BTreeSet::new(), false, false));
+        let shader = DxilShader {
+            program_type: shader_kind::VERTEX,
+            info: ShaderInfo::default(),
+            decls: Declarations::default(),
+            io,
+            bitcode: bc,
+            entry,
+            lane_index_arg: u32::MAX,
+            lane_count_arg: u32::MAX,
+            include_helper_lanes: false,
+            quads_2d: false,
+            gs_locks: 0,
+            capture_hash: 0,
+            writes_uav: false,
+            writes_buffer_uav: false,
+            vs_reads_texture_bit: 0,
+            ps_non_target_effect_bit: 0,
+            ps_row_effect_deps: 0,
+        };
+        // SAFETY: empty chain.
+        let args = unsafe { ArgChain::walk(core::ptr::null()) };
+        let out_cx = Context::new();
+        let compiled = ok(convert(&shader, b"vsmain", &out_cx, &args));
+        let pre_ir = String::from_utf8(compiled.print()).unwrap();
+        ok(module::optimize(&compiled));
+        let _written = ok(writer::write(&compiled, &[]));
+        let opt_ir = String::from_utf8(compiled.print()).unwrap();
+        (pre_ir, opt_ir)
+    };
+
+    let (depth_pre, depth_opt) = build_vs(false, false);
+    let (base_pre, base_opt) = build_vs(true, false);
+
+    // `convert()` must still keep `reassoc`, `arcp`, `contract` OFF on position_slice.
+    assert!(depth_pre.contains("fmul nsz afn float"), "{depth_pre}");
+    assert!(base_pre.contains("fmul nsz afn float"), "{base_pre}");
+
+    // Post-`optimize()` Depth Prepass and BasePass both emit identical `@air.fma.f32` calls for
+    // `SV_Position` (even though `shared_mul` has 2 uses in BasePass) and fuse `fdiv(_, 65535.0)`.
+    for ir in [&depth_opt, &base_opt] {
+        assert_eq!(
+            ir.matches("call nsz afn float @air.fma.f32(").count(),
+            2,
+            "expected 2 deterministic nsz afn FMAs (shared_mul+z and fdiv(65535)+z):\n{ir}"
+        );
+        assert!(
+            ir.contains("fdiv nsz arcp afn float"),
+            "expected dynamic position fdiv to gain arcp without reassoc/contract:\n{ir}"
+        );
+        assert!(
+            !ir.contains("fdiv nsz arcp reassoc"),
+            "position fdiv must not gain reassoc:\n{ir}"
+        );
+    }
+
+    // `!dx.precise` ops and `SHADER_FLAG_DISABLE_MATH_REFACTORING` remain completely untouched.
+    let (_, disabled_opt) = build_vs(true, true);
+    assert!(!disabled_opt.contains("@air.fma"), "{disabled_opt}");
+    assert!(!disabled_opt.contains("arcp"), "{disabled_opt}");
+    assert_eq!(
+        disabled_opt.matches("fdiv float").count(),
+        2,
+        "{disabled_opt}"
+    );
 }

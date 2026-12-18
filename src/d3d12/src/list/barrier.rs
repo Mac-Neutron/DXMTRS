@@ -3,8 +3,13 @@
 use core::{ffi::c_void, ptr, slice};
 use std::sync::Arc;
 
-use dxmt_core::settings::{Flags, settings};
-use winemetal_wire::{WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES};
+use dxmt_core::{
+    format,
+    settings::{Flags, settings},
+};
+use winemetal_wire::{
+    WMT_BARRIER_SCOPE_BUFFERS, WMT_BARRIER_SCOPE_TEXTURES, WMT_TEXTURE_USAGE_SHADER_WRITE,
+};
 
 use crate::{
     abi::{
@@ -21,20 +26,23 @@ use crate::{
             D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_RENDER_TARGET,
             D3D12_RESOURCE_STATE_RESOLVE_DEST, D3D12_RESOURCE_STATE_RESOLVE_SOURCE,
             D3D12_RESOURCE_STATE_SHADING_RATE_SOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
-            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, ResourceBarrier,
+            D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER, D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+            ResourceBarrier,
         },
         resource::{
-            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
+            D3D12_RESOURCE_DIMENSION_BUFFER, D3D12_RESOURCE_DIMENSION_TEXTURE3D,
+            D3D12_RESOURCE_FLAG_ALLOW_SIMULTANEOUS_ACCESS,
             D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS,
         },
     },
     allocator::Allocator,
     encoder::{
-        AliasingBarrier, BarrierEvent, BarrierEventKind, BarrierOpacity, EncoderData, EncoderType,
-        PlacedRange,
+        AliasingBarrier, BarrierEvent, BarrierEventKind, BarrierOpacity, DiscardedSubresource,
+        EncoderData, EncoderType, PlacedRange,
     },
     list::List,
     resource::Resource,
+    resource_math::decompose_subresource,
 };
 
 const READ_ONLY_STATES: u32 = D3D12_RESOURCE_STATE_VERTEX_AND_CONSTANT_BUFFER
@@ -646,6 +654,89 @@ unsafe fn purge_discarded_enhanced(list: &mut List, groups: &[BarrierGroup]) {
     }
 }
 
+/// Record load-side TBDR `DONT_CARE` hints for full-texture enhanced `DISCARD` barriers.
+///
+/// # Safety
+///
+/// Every group's `barriers` pointer must remain valid for `num_barriers` elements.
+unsafe fn record_discard_enhanced(list: &mut List, groups: &[BarrierGroup]) {
+    if !settings().enabled(Flags::DISCARD_LOAD_STORE) || !settings().enabled(Flags::BARRIER_PRECISE)
+    {
+        return;
+    }
+    let mut added = false;
+    for group in groups {
+        if group.r#type != D3D12_BARRIER_TYPE_TEXTURE || group.num_barriers == 0 {
+            continue;
+        }
+        // SAFETY: `group.r#type == D3D12_BARRIER_TYPE_TEXTURE` selects `texture_barriers`.
+        let ptr = unsafe { group.barriers.texture_barriers };
+        if ptr.is_null() {
+            continue;
+        }
+        // SAFETY: `ptr` points to `group.num_barriers` valid `TextureBarrier` entries.
+        let items = unsafe { slice::from_raw_parts(ptr, group.num_barriers as usize) };
+        for tb in items {
+            if tb.resource.is_null() || (tb.flags & D3D12_TEXTURE_BARRIER_FLAG_DISCARD) == 0 {
+                continue;
+            }
+            // SAFETY: `tb.resource` is non-null and points to a valid `Resource`.
+            let res = unsafe { &*tb.resource.cast::<Resource>() };
+            let Some(tex) = res.texture.as_ref() else {
+                continue;
+            };
+            let sr = &tb.subresources;
+            let covers_all = (sr.index_or_first_mip_level == 0xffff_ffff && sr.num_mip_levels == 0)
+                || {
+                    let mip_levels = if res.desc.mip_levels == 0 {
+                        decompose_subresource(&res.desc, 0).mip_levels.max(1)
+                    } else {
+                        u32::from(res.desc.mip_levels)
+                    };
+                    let array_size = if res.desc.dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
+                        1
+                    } else {
+                        u32::from(res.desc.depth_or_array_size).max(1)
+                    };
+                    let planes =
+                        u32::from(format::query_dxgi(res.desc.format).1.planar_count).max(1);
+                    sr.index_or_first_mip_level == 0
+                        && sr.num_mip_levels >= mip_levels
+                        && sr.first_array_slice == 0
+                        && sr.num_array_slices >= array_size
+                        && sr.first_plane == 0
+                        && sr.num_planes >= planes
+                };
+            if !covers_all {
+                continue;
+            }
+            let tex_ptr = Arc::as_ptr(tex).cast::<c_void>();
+            if list
+                .discarded_resources
+                .iter()
+                .any(|d| d.tex_ptr == tex_ptr && d.all)
+            {
+                continue;
+            }
+            let allow_uav = (tex.info().usage() & WMT_TEXTURE_USAGE_SHADER_WRITE) != 0;
+            list.discarded_resources.push(DiscardedSubresource {
+                tex_ptr,
+                mip: 0,
+                slice: 0,
+                plane: 0,
+                all: true,
+                allow_uav,
+            });
+            added = true;
+        }
+    }
+    if added && !list.allocator.is_null() {
+        // SAFETY: `list.allocator` is a valid `Allocator` while recording.
+        let alloc = unsafe { &mut *list.allocator };
+        alloc.discard_tracking = true;
+    }
+}
+
 /// `ID3D12GraphicsCommandList7::Barrier` (`d3d12_command_list.cpp:2423`).
 ///
 /// # Safety
@@ -660,14 +751,26 @@ pub unsafe fn barrier(this: *mut c_void, num_barrier_groups: u32, barrier_groups
     let list = unsafe { &mut *this.cast::<List>() };
     let mut legacy = core::mem::take(&mut list.legacy_barriers);
     legacy.clear();
-    // SAFETY: `barrier_groups` points to `num_barrier_groups` `BarrierGroup` entries whose nested
-    // barrier arrays are valid for the duration of the call.
-    unsafe {
-        crate::barrier::legacy_barriers(
-            num_barrier_groups,
-            barrier_groups.cast::<BarrierGroup>(),
-            &mut legacy,
-        );
+    if settings().enabled(Flags::BARRIER_PRECISE) {
+        // SAFETY: `barrier_groups` points to `num_barrier_groups` `BarrierGroup` entries whose
+        // nested barrier arrays are valid for the duration of the call.
+        unsafe {
+            crate::barrier::precise_legacy_barriers(
+                num_barrier_groups,
+                barrier_groups.cast::<BarrierGroup>(),
+                &mut legacy,
+            );
+        }
+    } else {
+        // SAFETY: `barrier_groups` points to `num_barrier_groups` `BarrierGroup` entries whose
+        // nested barrier arrays are valid for the duration of the call.
+        unsafe {
+            crate::barrier::legacy_barriers(
+                num_barrier_groups,
+                barrier_groups.cast::<BarrierGroup>(),
+                &mut legacy,
+            );
+        }
     }
     if !legacy.is_empty() {
         // SAFETY: `this` is valid and `legacy` holds `legacy.len()` contiguous `ResourceBarrier`
@@ -706,6 +809,8 @@ pub unsafe fn barrier(this: *mut c_void, num_barrier_groups: u32, barrier_groups
         alloc.discard_tracking = false;
         alloc.discard_purges.clear();
     }
+    // SAFETY: nested barrier arrays in `groups` are valid for the duration of this call.
+    unsafe { record_discard_enhanced(list, groups) };
     // Keep the allocation for the next enhanced barrier on this list.
     list.legacy_barriers = legacy;
 }

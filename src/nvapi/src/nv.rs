@@ -4,7 +4,7 @@
 //! x86-64 and ARM64EC; each struct asserts its size, so a wrong mirror fails the build.
 
 /// `NVAPI_SDK_VERSION`, which the driver-version strings carry.
-pub const NVAPI_SDK_VERSION: u32 = 57218;
+pub const NVAPI_SDK_VERSION: u32 = 62115;
 
 /// `NVAPI_MAX_PHYSICAL_GPUS` and `NVAPI_MAX_LOGICAL_GPUS`.
 pub const MAX_GPUS: usize = 64;

@@ -10,6 +10,8 @@ use core::{
     ptr,
 };
 
+use rustc_hash::FxHashMap;
+
 use crate::llvm::{FastMath, sys, value_name};
 
 /// The 16-bit read pass's name in the pipeline's text, as LLVM printed the C++ class.
@@ -1340,8 +1342,187 @@ fn declare_pure_intrinsic(module: sys::ModuleRef, name: &CStr, ty: sys::TypeRef)
     function
 }
 
-/// Whether `v` is a single-use `fmul` with `contract` fast-math flag enabled.
-fn is_contractable_single_use_fmul(v: sys::ValueRef) -> bool {
+/// Fast-math bits (`nsz afn`) used by pre-raster `position_fast_math_slice` without `contract`.
+const NSZ_AFN: u32 = FastMath::NO_SIGNED_ZEROS.bits() | FastMath::APPROX_FUNC.bits();
+
+/// Whether `inst` carries `!dx.precise` metadata.
+fn has_dx_precise_md(dx_precise_kind: u32, inst: sys::ValueRef) -> bool {
+    // SAFETY: `inst` is a live instruction of the module's context.
+    !unsafe { sys::get_metadata(inst, dx_precise_kind) }.is_null()
+}
+
+/// Whether `scalar` is an exact IEEE `1.0` floating-point constant.
+fn is_scalar_fp_one(scalar: sys::ValueRef) -> bool {
+    // SAFETY: `scalar` is non-null and owned by the module's context.
+    if scalar.is_null() || unsafe { sys::is_a_constant_fp(scalar) }.is_null() {
+        return false;
+    }
+    let mut loses_info = 0;
+    // SAFETY: `scalar` is a `ConstantFP` and `loses_info` is writable.
+    let val = unsafe { sys::const_real_get_double(scalar, &raw mut loses_info) };
+    loses_info == 0 && val.to_bits() == 1.0_f64.to_bits()
+}
+
+/// Whether `val` is a floating-point constant `1.0` (scalar or splat vector).
+fn is_fp_one(val: sys::ValueRef, ty: sys::TypeRef) -> bool {
+    // SAFETY: `ty` is a live type of the module's context.
+    let kind = unsafe { sys::get_type_kind(ty) };
+    if matches!(kind, sys::FLOAT_TYPE_KIND | sys::HALF_TYPE_KIND) {
+        return is_scalar_fp_one(val);
+    }
+    if kind != sys::VECTOR_TYPE_KIND {
+        return false;
+    }
+    // SAFETY: `val` is a live operand value.
+    if unsafe { sys::is_a_constant(val) }.is_null()
+        // SAFETY: `val` is a live value.
+        || !unsafe { sys::is_a_undef_value(val) }.is_null()
+    {
+        return false;
+    }
+    // SAFETY: `ty` is a fixed vector type.
+    let count = unsafe { sys::get_vector_size(ty) };
+    if count == 0 {
+        return false;
+    }
+    for lane in 0..count {
+        // SAFETY: `val` is a constant vector of length `count > lane`.
+        let elem = unsafe { sys::get_aggregate_element(val, lane) };
+        if !is_scalar_fp_one(elem) {
+            return false;
+        }
+    }
+    true
+}
+
+/// Builds constant `1.0` matching `ty` (scalar or fixed vector of `float`/`half`).
+fn const_fp_one(ty: sys::TypeRef) -> sys::ValueRef {
+    // SAFETY: `ty` is a live type of the module's context.
+    let kind = unsafe { sys::get_type_kind(ty) };
+    if kind != sys::VECTOR_TYPE_KIND {
+        // SAFETY: `ty` is a floating-point type.
+        return unsafe { sys::const_real(ty, 1.0) };
+    }
+    // SAFETY: `ty` is a fixed vector type.
+    let elem_ty = unsafe { sys::get_element_type(ty) };
+    // SAFETY: `ty` is a fixed vector type.
+    let count = unsafe { sys::get_vector_size(ty) };
+    // SAFETY: `elem_ty` is a floating-point type.
+    let one = unsafe { sys::const_real(elem_ty, 1.0) };
+    let mut lanes = vec![one; count as usize];
+    // SAFETY: `lanes` holds `count` constants of `elem_ty`.
+    unsafe { sys::const_vector(lanes.as_mut_ptr(), count) }
+}
+
+/// Hoists shared dynamic denominators `%d` across `K >= 2` same-BB `arcp` `fdiv`s into `1.0 / %d`.
+fn hoist_shared_arcp_fdivs(
+    function: sys::ValueRef,
+    builder: sys::BuilderRef,
+    dx_precise_kind: u32,
+) -> bool {
+    let mut changed = false;
+    // SAFETY: `function` is a live function.
+    let mut block = unsafe { sys::get_first_basic_block(function) };
+    while !block.is_null() {
+        let mut order: Vec<(sys::ValueRef, sys::TypeRef)> = Vec::new();
+        let mut groups: FxHashMap<(sys::ValueRef, sys::TypeRef), Vec<(sys::ValueRef, u32)>> =
+            FxHashMap::default();
+        // SAFETY: `block` is a live basic block of `function`.
+        let mut inst = unsafe { sys::get_first_instruction(block) };
+        while !inst.is_null() {
+            // SAFETY: `inst` is a live instruction.
+            let next = unsafe { sys::get_next_instruction(inst) };
+            // SAFETY: `inst` is a live instruction.
+            if unsafe { sys::get_instruction_opcode(inst) } == sys::F_DIV
+                // SAFETY: `inst` is an `FDiv`.
+                && unsafe { sys::can_value_use_fast_math_flags(inst) } != 0
+                && !has_dx_precise_md(dx_precise_kind, inst)
+            {
+                let ty = type_of(inst);
+                // SAFETY: `inst` supports fast-math flags.
+                let fmf = unsafe { sys::get_fast_math_flags(inst) };
+                let num = operand(inst, 0);
+                let denom = operand(inst, 1);
+                if (fmf & FastMath::ALLOW_RECIPROCAL.bits()) != 0
+                    && fma_name(ty).is_some()
+                    && !is_fp_one(num, ty)
+                    // SAFETY: `denom` is a live value.
+                    && unsafe { sys::is_a_constant(denom) }.is_null()
+                    // SAFETY: `denom` is a live value.
+                    && unsafe { sys::is_a_undef_value(denom) }.is_null()
+                {
+                    let key = (denom, ty);
+                    let entry = groups.entry(key).or_insert_with(|| {
+                        order.push(key);
+                        Vec::new()
+                    });
+                    entry.push((inst, fmf));
+                }
+            }
+            inst = next;
+        }
+        let mut dead_fdivs = Vec::new();
+        for key in order {
+            let Some(group) = groups.get(&key) else {
+                continue;
+            };
+            if group.len() < 2 {
+                continue;
+            }
+            let (denom, ty) = key;
+            let intersected_fmf = group.iter().fold(!0_u32, |acc, &(_, f)| acc & f)
+                | FastMath::ALLOW_RECIPROCAL.bits();
+            let Some(&(first_inst, _)) = group.first() else {
+                continue;
+            };
+            // SAFETY: `builder` is live and `first_inst` belongs to `block`.
+            unsafe { sys::position_builder_before(builder, first_inst) };
+            let one = const_fp_one(ty);
+            // SAFETY: `builder` is positioned and `one`, `denom` share floating-point type `ty`.
+            let rcp = unsafe { sys::build_f_div(builder, one, denom, c"".as_ptr()) };
+            // SAFETY: `rcp` is a live value of the module's context.
+            if !unsafe { sys::is_a_instruction(rcp) }.is_null()
+                // SAFETY: `rcp` is a live instruction.
+                && unsafe { sys::can_value_use_fast_math_flags(rcp) } != 0
+            {
+                // SAFETY: `rcp` is an `FDiv` supporting fast-math flags.
+                unsafe { sys::air_copy_fast_math_flags(rcp, intersected_fmf) };
+            }
+            for &(fdiv_inst, orig_fmf) in group {
+                // SAFETY: `builder` is live and `fdiv_inst` belongs to `block`.
+                unsafe { sys::position_builder_before(builder, fdiv_inst) };
+                // SAFETY: `builder` is positioned and operands match `ty`.
+                let mul =
+                    unsafe { sys::build_f_mul(builder, operand(fdiv_inst, 0), rcp, c"".as_ptr()) };
+                // SAFETY: `mul` is a live value.
+                if !unsafe { sys::is_a_instruction(mul) }.is_null()
+                    // SAFETY: `mul` is a live instruction.
+                    && unsafe { sys::can_value_use_fast_math_flags(mul) } != 0
+                {
+                    // SAFETY: `mul` supports fast-math flags.
+                    unsafe { sys::air_copy_fast_math_flags(mul, orig_fmf) };
+                }
+                // SAFETY: `fdiv_inst` and `mul` share type `ty`.
+                unsafe { sys::replace_all_uses_with(fdiv_inst, mul) };
+                dead_fdivs.push(fdiv_inst);
+            }
+            changed = true;
+        }
+        for inst in dead_fdivs {
+            // SAFETY: `inst` has had all uses replaced above.
+            if unsafe { sys::get_first_use(inst) }.is_null() {
+                // SAFETY: `inst` is unused.
+                unsafe { sys::instruction_erase_from_parent(inst) };
+            }
+        }
+        // SAFETY: `block` belongs to `function`.
+        block = unsafe { sys::get_next_basic_block(block) };
+    }
+    changed
+}
+
+/// Whether `v` is an `fmul` eligible for contraction under `pos_deterministic` or `contract`.
+fn is_contractable_fmul(dx_precise_kind: u32, v: sys::ValueRef, pos_deterministic: bool) -> bool {
     // SAFETY: `v` is a live operand value.
     if unsafe { sys::is_a_instruction(v) }.is_null() {
         return false;
@@ -1350,14 +1531,142 @@ fn is_contractable_single_use_fmul(v: sys::ValueRef) -> bool {
     if unsafe { sys::get_instruction_opcode(v) } != sys::F_MUL {
         return false;
     }
-    // SAFETY: `v` is an `FMul` instruction, which supports fast-math flags.
-    if (unsafe { sys::get_fast_math_flags(v) } & FastMath::ALLOW_CONTRACT.bits()) == 0 {
+    if has_dx_precise_md(dx_precise_kind, v) {
         return false;
     }
-    // SAFETY: `v` is a live value.
-    let first_use = unsafe { sys::get_first_use(v) };
-    // SAFETY: `first_use` is valid when non-null.
-    !first_use.is_null() && unsafe { sys::get_next_use(first_use) }.is_null()
+    // SAFETY: `v` is an `FMul` instruction, which supports fast-math flags.
+    let mul_fmf = unsafe { sys::get_fast_math_flags(v) };
+    if pos_deterministic {
+        return (mul_fmf & NSZ_AFN) == NSZ_AFN;
+    }
+    if (mul_fmf & FastMath::ALLOW_CONTRACT.bits()) == 0 {
+        return false;
+    }
+    let fmul_users = users(v);
+    if !(1..=4).contains(&fmul_users.len()) {
+        return false;
+    }
+    for user in fmul_users {
+        // SAFETY: `user` is a live value in `v`'s use list.
+        if unsafe { sys::is_a_instruction(user) }.is_null() {
+            return false;
+        }
+        // SAFETY: `user` is a live instruction.
+        let u_op = unsafe { sys::get_instruction_opcode(user) };
+        if !matches!(u_op, sys::F_ADD | sys::F_SUB) {
+            return false;
+        }
+        // SAFETY: `user` is an `FAdd`/`FSub` instruction.
+        if unsafe { sys::can_value_use_fast_math_flags(user) } == 0
+            || has_dx_precise_md(dx_precise_kind, user)
+        {
+            return false;
+        }
+        // SAFETY: `user` supports fast-math flags.
+        let u_fmf = unsafe { sys::get_fast_math_flags(user) };
+        if (u_fmf & FastMath::ALLOW_CONTRACT.bits()) == 0 || fma_name(type_of(user)).is_none() {
+            return false;
+        }
+        if operand(user, 0) == v && operand(user, 1) == v {
+            return false;
+        }
+    }
+    true
+}
+
+/// Computes the reciprocal of `scalar` in `elem_ty` (`float` or `half`).
+///
+/// Returns `None` unless both the divisor and its reciprocal are finite and normal.
+fn scalar_reciprocal_fp_constant(
+    scalar: sys::ValueRef,
+    elem_ty: sys::TypeRef,
+    elem_kind: u32,
+) -> Option<sys::ValueRef> {
+    // SAFETY: `scalar` is non-null and owned by the module's LLVM context.
+    if scalar.is_null() || unsafe { sys::is_a_constant_fp(scalar) }.is_null() {
+        return None;
+    }
+    let mut loses_info = 0;
+    // SAFETY: `scalar` is a `ConstantFP` and `loses_info` is writable.
+    let val = unsafe { sys::const_real_get_double(scalar, &raw mut loses_info) };
+    if loses_info != 0 || !val.is_finite() {
+        return None;
+    }
+    match elem_kind {
+        sys::FLOAT_TYPE_KIND => {
+            #[expect(
+                clippy::cast_possible_truncation,
+                reason = "`scalar` is an IEEE `float` constant, so `val` is exact in `f32`"
+            )]
+            let c = val as f32;
+            if !c.is_finite() || !c.is_normal() {
+                return None;
+            }
+            let inv = 1.0_f32 / c;
+            if !inv.is_finite() || !inv.is_normal() {
+                return None;
+            }
+            // SAFETY: `elem_ty` is `float` and `inv` is finite normal.
+            Some(unsafe { sys::const_real(elem_ty, f64::from(inv)) })
+        }
+        sys::HALF_TYPE_KIND => {
+            const F16_MIN_NORMAL: f64 = 1.0 / 16384.0;
+            const F16_MAX_NORMAL: f64 = 65504.0;
+            let abs = val.abs();
+            if !(F16_MIN_NORMAL..=F16_MAX_NORMAL).contains(&abs) {
+                return None;
+            }
+            let inv = 1.0_f64 / val;
+            let inv_abs = inv.abs();
+            if !inv.is_finite() || !(F16_MIN_NORMAL..=F16_MAX_NORMAL).contains(&inv_abs) {
+                return None;
+            }
+            // SAFETY: `elem_ty` is `half` and `inv` is finite normal in IEEE `half`.
+            Some(unsafe { sys::const_real(elem_ty, inv) })
+        }
+        _ => None,
+    }
+}
+
+/// Computes `1.0 / rhs` as a constant of `ty` (`f32`/`f16` scalar or vector).
+///
+/// Returns `None` unless every lane and its reciprocal are finite and normal.
+fn reciprocal_fp_constant(rhs: sys::ValueRef, ty: sys::TypeRef) -> Option<sys::ValueRef> {
+    // SAFETY: `ty` is a live type of the module's context.
+    let kind = unsafe { sys::get_type_kind(ty) };
+    if matches!(kind, sys::FLOAT_TYPE_KIND | sys::HALF_TYPE_KIND) {
+        return scalar_reciprocal_fp_constant(rhs, ty, kind);
+    }
+    if kind != sys::VECTOR_TYPE_KIND {
+        return None;
+    }
+    // SAFETY: `rhs` is a live operand value.
+    if unsafe { sys::is_a_constant(rhs) }.is_null()
+        // SAFETY: `rhs` is a live value.
+        || !unsafe { sys::is_a_undef_value(rhs) }.is_null()
+    {
+        return None;
+    }
+    // SAFETY: `ty` is a fixed vector type.
+    let elem_ty = unsafe { sys::get_element_type(ty) };
+    // SAFETY: `elem_ty` is a live type of the module's context.
+    let elem_kind = unsafe { sys::get_type_kind(elem_ty) };
+    if !matches!(elem_kind, sys::FLOAT_TYPE_KIND | sys::HALF_TYPE_KIND) {
+        return None;
+    }
+    // SAFETY: `ty` is a fixed vector type.
+    let count = unsafe { sys::get_vector_size(ty) };
+    if count == 0 {
+        return None;
+    }
+    let mut lanes = Vec::with_capacity(count as usize);
+    for lane in 0..count {
+        // SAFETY: `rhs` is a constant vector of length `count > lane`.
+        let elem = unsafe { sys::get_aggregate_element(rhs, lane) };
+        lanes.push(scalar_reciprocal_fp_constant(elem, elem_ty, elem_kind)?);
+    }
+    // SAFETY: `lanes` holds `count` scalar constants of `elem_ty`.
+    Some(unsafe { sys::const_vector(lanes.as_mut_ptr(), count) })
 }
 
 /// Builds `fneg v` at `builder`'s current position and copies `fmf` if it is an instruction.
@@ -1375,10 +1684,11 @@ fn build_fneg_with_fmf(builder: sys::BuilderRef, v: sys::ValueRef, fmf: u32) -> 
     neg
 }
 
-/// `LowerFastMathIntrinsicsPass`: contracts single-use `fmul + fadd`/`fsub` trees to `@air.fma.*`.
+/// `LowerFastMathIntrinsicsPass`: lowers `fdiv` reciprocals and contracts `@air.fma.*`.
 ///
-/// Rewrites single-use contractable `fmul` + `fadd` or `fsub` trees to `@air.fma.*`. Answers
-/// whether the function changed.
+/// Constant normal-reciprocal `fdiv`s lower to `fmul` before `fadd`/`fsub` contraction in the same
+/// pass, dynamic `fdiv`s with `nsz afn` gain `arcp` (without `reassoc`/`contract`), and
+/// `nsz afn` pre-raster trees contract deterministically regardless of `fmul` use count.
 fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
     // SAFETY: `function` is a live function.
     let module = unsafe { sys::get_global_parent(function) };
@@ -1386,49 +1696,90 @@ fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
     let cx = unsafe { sys::get_type_context(type_of(function)) };
     // SAFETY: `cx` is a live context; `builder` is disposed below.
     let builder = unsafe { sys::create_builder_in_context(cx) };
-    let mut changed = false;
-    let mut to_erase = Vec::new();
+    // SAFETY: `cx` is a live context and `"dx.precise"` has length 10.
+    let dx_precise_kind = unsafe { sys::get_md_kind_id_in_context(cx, c"dx.precise".as_ptr(), 10) };
+    let mut changed = hoist_shared_arcp_fdivs(function, builder, dx_precise_kind);
+    let mut insts_to_erase = Vec::new();
+    let mut muls_to_erase = Vec::new();
 
     for_each_instruction(function, |inst| {
         // SAFETY: `inst` is a live instruction.
         let opcode = unsafe { sys::get_instruction_opcode(inst) };
-        if !matches!(opcode, sys::F_ADD | sys::F_SUB) {
+        if !matches!(opcode, sys::F_DIV | sys::F_ADD | sys::F_SUB) {
             return;
         }
         // SAFETY: `inst` is a live instruction.
-        if unsafe { sys::can_value_use_fast_math_flags(inst) } == 0 {
+        if unsafe { sys::can_value_use_fast_math_flags(inst) } == 0
+            || has_dx_precise_md(dx_precise_kind, inst)
+        {
             return;
         }
         // SAFETY: `inst` supports fast-math flags.
         let fmf = unsafe { sys::get_fast_math_flags(inst) };
         let ty = type_of(inst);
-
-        if (fmf & FastMath::ALLOW_CONTRACT.bits()) == 0 {
-            return;
-        }
         let Some(name) = fma_name(ty) else {
             return;
         };
+
+        if opcode == sys::F_DIV {
+            if (fmf & FastMath::ALLOW_RECIPROCAL.bits()) == 0 && (fmf & NSZ_AFN) != NSZ_AFN {
+                return;
+            }
+            if let Some(inv_rhs) = reciprocal_fp_constant(operand(inst, 1), ty) {
+                // SAFETY: `builder` is live and `inst` is in a block.
+                unsafe { sys::position_builder_before(builder, inst) };
+                // SAFETY: `builder` is positioned and both operands have floating-point type `ty`.
+                let mul =
+                    unsafe { sys::build_f_mul(builder, operand(inst, 0), inv_rhs, c"".as_ptr()) };
+                // SAFETY: `mul` is a live value of the module's context.
+                if !unsafe { sys::is_a_instruction(mul) }.is_null()
+                    // SAFETY: `mul` is a live instruction.
+                    && unsafe { sys::can_value_use_fast_math_flags(mul) } != 0
+                {
+                    // SAFETY: `mul` is an instruction supporting fast-math flags.
+                    unsafe { sys::air_copy_fast_math_flags(mul, fmf) };
+                }
+                // SAFETY: `inst` and `mul` have identical type `ty`.
+                unsafe { sys::replace_all_uses_with(inst, mul) };
+                insts_to_erase.push(inst);
+                changed = true;
+                return;
+            }
+            if (fmf & FastMath::ALLOW_RECIPROCAL.bits()) == 0 {
+                // SAFETY: `inst` is an `FDiv` supporting fast-math flags.
+                unsafe {
+                    sys::air_copy_fast_math_flags(inst, fmf | FastMath::ALLOW_RECIPROCAL.bits());
+                }
+                changed = true;
+            }
+            return;
+        }
+
+        let has_contract = (fmf & FastMath::ALLOW_CONTRACT.bits()) != 0;
+        let pos_deterministic = !has_contract && (fmf & NSZ_AFN) == NSZ_AFN;
+        if !has_contract && !pos_deterministic {
+            return;
+        }
         let lhs = operand(inst, 0);
         let rhs = operand(inst, 1);
         let (a, b, c, mul) = if opcode == sys::F_ADD {
-            if is_contractable_single_use_fmul(lhs) {
+            if is_contractable_fmul(dx_precise_kind, lhs, pos_deterministic) {
                 // SAFETY: `builder` is live and `inst` is in a block.
                 unsafe { sys::position_builder_before(builder, inst) };
                 (operand(lhs, 0), operand(lhs, 1), rhs, lhs)
-            } else if is_contractable_single_use_fmul(rhs) {
+            } else if is_contractable_fmul(dx_precise_kind, rhs, pos_deterministic) {
                 // SAFETY: `builder` is live and `inst` is in a block.
                 unsafe { sys::position_builder_before(builder, inst) };
                 (operand(rhs, 0), operand(rhs, 1), lhs, rhs)
             } else {
                 return;
             }
-        } else if is_contractable_single_use_fmul(lhs) {
+        } else if is_contractable_fmul(dx_precise_kind, lhs, pos_deterministic) {
             // SAFETY: `builder` is live and `inst` is in a block.
             unsafe { sys::position_builder_before(builder, inst) };
             let neg_rhs = build_fneg_with_fmf(builder, rhs, fmf);
             (operand(lhs, 0), operand(lhs, 1), neg_rhs, lhs)
-        } else if is_contractable_single_use_fmul(rhs) {
+        } else if is_contractable_fmul(dx_precise_kind, rhs, pos_deterministic) {
             // SAFETY: `builder` is live and `inst` is in a block.
             unsafe { sys::position_builder_before(builder, inst) };
             let neg_x = build_fneg_with_fmf(builder, operand(rhs, 0), fmf);
@@ -1449,17 +1800,27 @@ fn lower_fast_math_intrinsics(function: sys::ValueRef) -> bool {
         unsafe { sys::air_copy_fast_math_flags(call, fmf) };
         // SAFETY: `inst` and `call` have identical type `ty`.
         unsafe { sys::replace_all_uses_with(inst, call) };
-        to_erase.push(inst);
-        to_erase.push(mul);
+        insts_to_erase.push(inst);
+        if !muls_to_erase.contains(&mul) {
+            muls_to_erase.push(mul);
+        }
         changed = true;
     });
 
-    for inst in to_erase {
+    for inst in insts_to_erase {
         // SAFETY: `inst` is still in `function` until erased below.
         let unused = unsafe { sys::get_first_use(inst) }.is_null();
         if unused {
             // SAFETY: `inst` has no remaining uses.
             unsafe { sys::instruction_erase_from_parent(inst) };
+        }
+    }
+    for mul in muls_to_erase {
+        // SAFETY: `mul` is still in `function` until erased below.
+        let unused = unsafe { sys::get_first_use(mul) }.is_null();
+        if unused {
+            // SAFETY: `mul` has no remaining uses.
+            unsafe { sys::instruction_erase_from_parent(mul) };
         }
     }
 

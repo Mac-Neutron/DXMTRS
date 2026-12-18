@@ -2,8 +2,8 @@
 //!
 //! The queue's threads hand chunks to each other through counters they wait on, as the C++'s
 //! `std::atomic::wait` and `CpuFence` (`util_cpu_fence.hpp`) do: `WaitOnAddress` on Windows,
-//! `os_sync_wait_on_address` natively. Natively a thread's priority stays as it is, as
-//! `win32_native.h`'s `SetThreadPriority` leaves it.
+//! `os_sync_wait_on_address` natively. On macOS, `set_time_critical` promotes the calling thread
+//! to `QOS_CLASS_USER_INTERACTIVE` so native worker threads run at interactive priority.
 
 use core::sync::atomic::{Ordering, fence};
 #[cfg(any(windows, target_os = "macos"))]
@@ -54,9 +54,16 @@ unsafe extern "system" {
 }
 
 #[cfg(target_os = "macos")]
+const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
+
+#[cfg(target_os = "macos")]
 unsafe extern "C" {
     fn os_sync_wait_on_address(address: *mut c_void, value: u64, size: usize, flags: u32) -> i32;
     fn os_sync_wake_by_address_all(address: *mut c_void, size: usize, flags: u32) -> i32;
+    fn pthread_set_qos_class_self_np(
+        qos_class: u32,
+        relative_priority: core::ffi::c_int,
+    ) -> core::ffi::c_int;
 }
 
 /// Blocks while `atomic` holds `current`.
@@ -107,8 +114,16 @@ pub fn set_time_critical() {
     unsafe { SetThreadPriority(thread, THREAD_PRIORITY_TIME_CRITICAL) };
 }
 
-/// Raises the calling thread to time-critical priority: natively nothing changes.
-#[cfg(not(windows))]
+/// Raises the calling thread to `USER_INTERACTIVE` quality of service on macOS.
+#[cfg(target_os = "macos")]
+pub fn set_time_critical() {
+    // SAFETY: `QOS_CLASS_USER_INTERACTIVE` with relative priority `0` is valid for the calling
+    // thread.
+    unsafe { pthread_set_qos_class_self_np(QOS_CLASS_USER_INTERACTIVE, 0) };
+}
+
+/// Raises the calling thread to time-critical priority: a no-op outside Windows and macOS.
+#[cfg(not(any(windows, target_os = "macos")))]
 pub const fn set_time_critical() {}
 
 /// Waits for `handle`'s thread to end, polling, then drops the handle.

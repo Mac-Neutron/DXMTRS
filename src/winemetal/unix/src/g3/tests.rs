@@ -11,7 +11,7 @@ use objc2_metal::{
     MTLResourceOptions, MTLResourceUsage, MTLSize, MTLTextureDescriptor, MTLTextureUsage,
 };
 use winemetal_wire::{
-    MemPtr, UnixcallEnumerate, UnixcallGenericObjUint64Uint64Ret,
+    MemPtr, UnixcallEnumerate, UnixcallGenericObjUint64ObjRet, UnixcallGenericObjUint64Uint64Ret,
     UnixcallMtlcommandbufferBlitcommandencoderwithsamplebuffers,
     UnixcallMtlcommandbufferComputecommandencoderwithsamplebuffers, WMT_BLIT_COMMAND_FILL_BUFFER,
     WMT_COMPUTE_COMMAND_EXECUTE_COMMANDS_IN_BUFFER, WMT_COMPUTE_COMMAND_SET_BUFFER,
@@ -418,4 +418,75 @@ fn real_metal_compute_blit_imps_and_tls_sample_buffer_descriptors() {
         // SAFETY: `bp_many.ret` is a live `MTLBlitCommandEncoder`.
         unsafe { (&*many_ptr).endEncoding() };
     });
+}
+
+fn query_gpu_priority(obj: *mut AnyObject) -> usize {
+    type GetGpuPriorityFn =
+        unsafe extern "C-unwind" fn(*mut AnyObject, objc2::runtime::Sel) -> usize;
+    assert!(!obj.is_null());
+    // SAFETY: `obj` is a live `MTLCommandQueue`.
+    let any = unsafe { &*obj };
+    let sel = objc2::runtime::Sel::register(c"getGPUPriority");
+    let method = any
+        .class()
+        .instance_method(sel)
+        .expect("MTLCommandQueue must expose getGPUPriority");
+    let imp = method.implementation();
+    assert_eq!(
+        core::mem::size_of::<GetGpuPriorityFn>(),
+        core::mem::size_of::<objc2::runtime::Imp>()
+    );
+    // SAFETY: `GetGpuPriorityFn` matches `-[MTLCommandQueue getGPUPriority]`.
+    let func = unsafe { core::mem::transmute_copy::<objc2::runtime::Imp, GetGpuPriorityFn>(&imp) };
+    // SAFETY: `obj` responds to `getGPUPriority`.
+    unsafe { func(obj, sel) }
+}
+
+#[test]
+fn device_new_command_queue_promotes_gpu_priority_to_high() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let dev_handle = Retained::as_ptr(&device)
+        .cast::<c_void>()
+        .expose_provenance() as u64;
+    let mut p = UnixcallGenericObjUint64ObjRet {
+        handle: dev_handle,
+        arg: 64,
+        ret: 0,
+    };
+    // SAFETY: `p` is a valid slot 9 params block with a live `MTLDevice`.
+    let status = unsafe { device_new_command_queue(core::ptr::from_mut(&mut p).cast()) };
+    assert_eq!(status, STATUS_SUCCESS);
+    assert_ne!(p.ret, 0);
+    let queue_ptr = core::ptr::with_exposed_provenance_mut::<AnyObject>(u64_to_usize(p.ret));
+    let priority = query_gpu_priority(queue_ptr);
+    // SAFETY: slot 9 returned a +1 retained `MTLCommandQueue`.
+    let _owned = unsafe { Retained::<AnyObject>::from_raw(queue_ptr) };
+    assert_eq!(priority, 0);
+}
+
+#[test]
+fn promote_queue_priority_respects_flag_and_ignores_plain_nsobject() {
+    let Some(device) = MTLCreateSystemDefaultDevice() else {
+        return;
+    };
+    let Some(queue) = device.newCommandQueue() else {
+        return;
+    };
+    let raw_queue_ptr = Retained::as_ptr(&queue).cast::<AnyObject>().cast_mut();
+    assert_eq!(query_gpu_priority(raw_queue_ptr), 1);
+    // SAFETY: `raw_queue_ptr` is a live `MTLCommandQueue`.
+    assert!(!unsafe { promote_queue_priority_raw(raw_queue_ptr, false) });
+    assert_eq!(query_gpu_priority(raw_queue_ptr), 1);
+    // SAFETY: `raw_queue_ptr` is a live `MTLCommandQueue`.
+    assert!(unsafe { promote_queue_priority_raw(raw_queue_ptr, true) });
+    assert_eq!(query_gpu_priority(raw_queue_ptr), 0);
+
+    let plain = NSObject::new();
+    let plain_ptr = Retained::as_ptr(&plain).cast::<AnyObject>().cast_mut();
+    // SAFETY: `plain_ptr` is a live `NSObject` without `setGPUPriority:`.
+    assert!(!unsafe { promote_queue_priority_raw(plain_ptr, true) });
+    // SAFETY: null pointer is a safe no-op.
+    assert!(!unsafe { promote_queue_priority_raw(core::ptr::null_mut(), true) });
 }

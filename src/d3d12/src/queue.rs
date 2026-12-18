@@ -892,6 +892,52 @@ impl InflightPool {
     }
 }
 
+/// Fence signal deferred behind [`QueueCommitState::deferred_present_copy`].
+pub struct PendingPresentSignal {
+    pub fence: Arc<Fence>,
+    pub generation: Generation,
+    pub value: u64,
+    pub queue_signals: Arc<Mutex<Vec<CrossQueueSignal>>>,
+}
+
+/// Weakly-referenced handle allowing [`FenceObject`] to flush a queue's deferred present copy.
+pub struct QueueFlushHandle {
+    queue: Mutex<usize>,
+}
+
+impl QueueFlushHandle {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            queue: Mutex::new(0),
+        })
+    }
+
+    /// Flushes any pending deferred present copy and signals on the owning queue if still live.
+    pub fn flush(&self) {
+        let guard = lock(&self.queue);
+        if *guard != 0 {
+            // SAFETY: `*guard` is the live `Queue` pointer, kept valid while `self.queue` is
+            // locked because `Queue::drop` clears `*guard = 0` under this same lock before
+            // tearing down `Queue`.
+            let q = unsafe { &*ptr::with_exposed_provenance::<Queue>(*guard) };
+            q.flush_deferred_present_copy();
+        }
+    }
+
+    /// Queries live deferred-present state for `fence` (`has_any`, `min_value`, `ready_on_gpu`).
+    #[must_use]
+    pub fn deferred_state_for_fence(&self, fence: &Arc<Fence>) -> (bool, Option<u64>, bool) {
+        let guard = lock(&self.queue);
+        if *guard != 0 {
+            // SAFETY: `*guard` is the live `Queue` pointer protected by `self.queue`.
+            let q = unsafe { &*ptr::with_exposed_provenance::<Queue>(*guard) };
+            q.deferred_state_for_fence(fence)
+        } else {
+            (false, None, false)
+        }
+    }
+}
+
 /// Submission-side state protected by `mutex_commit_` (`d3d12_command_queue.cpp:1357`).
 pub struct QueueCommitState {
     pub order: OrderState,
@@ -909,6 +955,7 @@ pub struct QueueCommitState {
     pub pending_resolve_fence_waits: Vec<ResolveFenceWait>,
     pub blocked_on_cpu_event: Option<(Arc<Obj>, u64)>,
     pub deferred_present_copy: Option<crate::device::DeferredPresentCopy>,
+    pub deferred_present_signals: Vec<PendingPresentSignal>,
 }
 
 impl QueueCommitState {
@@ -933,6 +980,7 @@ impl QueueCommitState {
             pending_resolve_fence_waits: Vec::new(),
             blocked_on_cpu_event: None,
             deferred_present_copy: None,
+            deferred_present_signals: Vec::new(),
         }
     }
 }
@@ -959,6 +1007,7 @@ pub struct Queue {
     pub wait_thread: Option<JoinHandle<()>>,
     pub queue_index: u32,
     pub signal_timeline: bool,
+    pub flush_handle: Arc<QueueFlushHandle>,
 }
 
 impl ComRefCounted for Queue {
@@ -975,6 +1024,7 @@ impl Drop for Queue {
             fg.drain();
         }
         self.flush_deferred_present_copy();
+        *lock(&self.flush_handle.queue) = 0;
         {
             let commit = lock(&self.commit);
             if commit.open {
@@ -1036,6 +1086,7 @@ impl Queue {
             wait_thread: None,
             queue_index: 0,
             signal_timeline: false,
+            flush_handle: QueueFlushHandle::new(),
         }
     }
 
@@ -1071,6 +1122,7 @@ impl Queue {
             wait_thread,
             queue_index: 0,
             signal_timeline: false,
+            flush_handle: QueueFlushHandle::new(),
         }
     }
 
@@ -1768,16 +1820,148 @@ impl Queue {
         self.pool.pool_id()
     }
 
+    /// Returns `(has_any_for_fence, min_value_for_fence, ready_on_gpu)` from live commit state.
+    #[must_use]
+    pub fn deferred_state_for_fence(&self, fence: &Arc<Fence>) -> (bool, Option<u64>, bool) {
+        let commit = lock(&self.commit);
+        let min_val = commit
+            .deferred_present_signals
+            .iter()
+            .filter(|s| Arc::ptr_eq(&s.fence, fence))
+            .map(|s| s.value)
+            .min();
+        let has_any = min_val.is_some();
+        let ready = (commit.deferred_present_copy.is_some()
+            || !commit.deferred_present_signals.is_empty())
+            && self.pool.retired_seq() >= commit.last_committed_seq;
+        drop(commit);
+        (has_any, min_val, ready)
+    }
+
     pub fn flush_deferred_present_copy(&self) {
+        let deferred_copy;
         let mut commit = lock(&self.commit);
-        let Some(pc) = commit.deferred_present_copy.take() else {
+        if commit.deferred_present_copy.is_none() && commit.deferred_present_signals.is_empty() {
             return;
-        };
+        }
         let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
         Self::drain_pending_waits(&mut commit, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
-        Self::encode_deferred_present_copy_blit(&mut commit, &mut inflight, cmdbuf_handle, &pc);
+        deferred_copy = commit.deferred_present_copy.take();
+        if let Some(ref pc) = deferred_copy {
+            Self::encode_deferred_present_copy_blit(&mut commit, &mut inflight, cmdbuf_handle, pc);
+        }
+        Self::encode_deferred_present_signals(
+            &mut commit,
+            &mut inflight,
+            &self.pool,
+            cmdbuf_handle,
+        );
         self.commit_open_cmdbuf(commit, inflight);
+    }
+
+    fn encode_deferred_present_signals(
+        commit: &mut QueueCommitState,
+        inflight: &mut InflightCommandBuffer,
+        pool: &Arc<InflightPool>,
+        cmdbuf_handle: u64,
+    ) {
+        if commit.deferred_present_signals.is_empty() {
+            return;
+        }
+        if let Some((ref ev, ev_val)) = commit.blocked_on_cpu_event {
+            // SAFETY: `ev` is a live `MTLSharedEvent`.
+            if unsafe { MTLSharedEvent_signaledValue(ev.handle()) } >= ev_val {
+                commit.blocked_on_cpu_event = None;
+            }
+        }
+        let mut pending = core::mem::take(&mut commit.deferred_present_signals);
+        let mut idx = 0usize;
+        while idx < pending.len() {
+            let remaining_same = pending[idx + 1..]
+                .iter()
+                .filter(|other| Arc::ptr_eq(&other.fence, &pending[idx].fence))
+                .count();
+            let our_pending = u32::try_from(1 + remaining_same).unwrap_or(u32::MAX);
+            let sig = &pending[idx];
+            let other_cpu_pending = sig.fence.cpu_pending() > our_pending;
+            let owes = inflight.owes_cpu
+                || !commit.pending_cpu_waits.is_empty()
+                || pool.has_pending_cpu_deferrals()
+                || other_cpu_pending;
+            let hold = owes && pool.custom_resolves.load(Ordering::Acquire) != 0;
+            let gpu_shared_ok = !hold && commit.blocked_on_cpu_event.is_none();
+            if owes {
+                if !hold {
+                    // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and
+                    // `sig.generation.gpu` is a live `MTLEvent`.
+                    unsafe {
+                        MTLCommandBuffer_encodeSignalEvent(
+                            cmdbuf_handle,
+                            sig.generation.gpu.handle(),
+                            sig.value,
+                        );
+                    }
+                }
+            } else {
+                // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and
+                // `sig.generation.shared` is a live `MTLSharedEvent`.
+                unsafe {
+                    MTLCommandBuffer_encodeSignalEvent(
+                        cmdbuf_handle,
+                        sig.generation.shared.handle(),
+                        sig.value,
+                    );
+                }
+            }
+            if gpu_shared_ok {
+                sig.generation.record_gpu_shared_signal(sig.value);
+                // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and
+                // `sig.generation.gpu_shared` is a live `MTLSharedEvent`.
+                unsafe {
+                    MTLCommandBuffer_encodeSignalEvent(
+                        cmdbuf_handle,
+                        sig.generation.gpu_shared.handle(),
+                        sig.value,
+                    );
+                }
+            }
+            if owes {
+                crate::count!("#fence signals deferred to the CPU", 1);
+                if hold {
+                    crate::count!("#fence signals forwarded to the GPU event", 1);
+                }
+                inflight.signals.push(DeferredSignal {
+                    fence: Arc::clone(&sig.fence),
+                    generation: sig.generation.clone(),
+                    value: sig.value,
+                    forward: hold,
+                    gpu_shared_encoded: gpu_shared_ok,
+                });
+            } else {
+                if !hold {
+                    // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer` and
+                    // `sig.generation.gpu` is a live `MTLEvent`.
+                    unsafe {
+                        MTLCommandBuffer_encodeSignalEvent(
+                            cmdbuf_handle,
+                            sig.generation.gpu.handle(),
+                            sig.value,
+                        );
+                    }
+                }
+                sig.fence.finish_cpu_pending();
+            }
+            crate::fence::record_cross_queue_signal(
+                &sig.queue_signals,
+                sig.value,
+                pool,
+                inflight.seq,
+            );
+            idx += 1;
+        }
+        pending.clear();
+        commit.deferred_present_signals = pending;
     }
 
     pub fn flush_and_wait_idle(&self) {
@@ -1813,6 +1997,11 @@ impl Queue {
         unsafe { inflight.retain_handle(pc.src_handle) };
         // SAFETY: see above.
         unsafe { inflight.retain_handle(pc.dst_handle) };
+        if let Some(ref heap) = pc.src_heap {
+            let heap_handle = heap.mtl_heap_handle();
+            // SAFETY: `heap_handle` is 0 or a live `MTLHeap` handle kept alive by `heap`.
+            unsafe { inflight.retain_handle(heap_handle) };
+        }
         // SAFETY: `cmdbuf_handle` is a live `MTLCommandBuffer`.
         let encoder = unsafe { MTLCommandBuffer_blitCommandEncoder(cmdbuf_handle) };
         if encoder == 0 {
@@ -1984,14 +2173,21 @@ impl Queue {
         let (mut slot_idx, mut cmdbuf_handle) = self.open_cmdbuf(&mut commit_guard);
         Self::drain_pending_waits(&mut commit_guard, cmdbuf_handle);
         let mut inflight = lock(&self.pool.slots[slot_idx]);
-        if let Some(pc) = commit_guard.deferred_present_copy.take() {
+        let prev_deferred_copy = commit_guard.deferred_present_copy.take();
+        if let Some(ref pc) = prev_deferred_copy {
             Self::encode_deferred_present_copy_blit(
                 &mut commit_guard,
                 &mut inflight,
                 cmdbuf_handle,
-                &pc,
+                pc,
             );
         }
+        Self::encode_deferred_present_signals(
+            &mut commit_guard,
+            &mut inflight,
+            &self.pool,
+            cmdbuf_handle,
+        );
         let mut pending_defer_copy: Option<crate::encoder::DeferredPresentCopyDesc> = None;
         let dumping = dump::is_dumping();
         let serial = commit_guard.order.serial || dumping;
@@ -2975,11 +3171,12 @@ impl Queue {
                                     if disabled_color_mask == 0 && !needs_dsv_adapt {
                                         return;
                                     }
-                                    let key = crate::pipeline::graphics::SupersetPipelineKey {
+                                    let base_key = crate::pipeline::graphics::SupersetPipelineKey {
                                         colors: u_colors,
                                         depth: u_depth,
                                         stencil: u_stencil,
                                         disabled_color_mask,
+                                        support_indirect_command_buffers: false,
                                     };
                                     // SAFETY: `self.device` is live if non-null.
                                     let dev_ref = if self.device.is_null() {
@@ -2988,7 +3185,11 @@ impl Queue {
                                         // SAFETY: `self.device` is live for `self`'s lifetime.
                                         Some(unsafe { &*self.device })
                                     };
-                                    for &(cmd_ptr, ref recipe) in &r.pso_sets {
+                                    for &(cmd_ptr, ref recipe, support_icb) in &r.pso_sets {
+                                        let key = crate::pipeline::graphics::SupersetPipelineKey {
+                                            support_indirect_command_buffers: support_icb,
+                                            ..base_key
+                                        };
                                         let pso_handle = recipe.superset_pso_handle(dev_ref, key);
                                         if pso_handle != 0 {
                                             // SAFETY: `cmd_ptr` is a valid `WmtcmdRenderSetpso`.
@@ -3800,7 +4001,11 @@ impl Queue {
                         let passthrough_fence =
                             if upscale_fast && first.start_of_encoder_sample_index == DONT_SAMPLE {
                                 if commit.order.order_precise {
-                                    commit.order.try_order_precise_upscale_passthrough(cur_ref)
+                                    if commit.order.frontier_dag.len() == 1 || !strict {
+                                        commit.order.try_order_precise_upscale_passthrough(cur_ref)
+                                    } else {
+                                        None
+                                    }
                                 } else {
                                     commit
                                         .order
@@ -4198,8 +4403,8 @@ impl Queue {
         commit_guard.timestamps.taken = false;
         if commit_guard.order.order_precise {
             // D3D12 implicit COMMON decay occurs at ExecuteCommandLists boundaries without a
-            // ResourceBarrier, while intra-list and cross-list overlap remains active within a batch.
-            commit_guard.order.pending_full_join = true;
+            // ResourceBarrier; keep per-resource DAG state live while fencing decayed writers/readers.
+            commit_guard.order.advance_execute_boundary();
         }
         self.commit_open_cmdbuf_locked(&mut commit_guard, inflight);
         if let Some(dpc) = pending_defer_copy {
@@ -4209,9 +4414,11 @@ impl Queue {
                 dst_tex: dpc.dst_tex,
                 src_handle: dpc.src_handle,
                 dst_handle: dpc.dst_handle,
+                src_heap: dpc.src_heap,
             });
         }
         drop(commit_guard);
+        drop(prev_deferred_copy);
     }
 
     /// Encodes a GPU signal on `fence` to `value` (`Signal`, `d3d12_command_queue.cpp:2039`).
@@ -4222,26 +4429,52 @@ impl Queue {
     pub fn signal(&self, fence: &FenceObject, value: u64) -> Hresult {
         crate::scope!("queue.Signal");
         let _pool = Pool::new();
+        *lock(&self.flush_handle.queue) = ptr::from_ref(self).expose_provenance();
         let mut commit = lock(&self.commit);
+        if commit.deferred_present_copy.is_some()
+            && !commit.open
+            && commit.pending_waits.is_empty()
+            && commit.pending_cpu_waits.is_empty()
+        {
+            fence.fence.add_cpu_pending();
+            let generation = fence.fence.ask(value);
+            commit.deferred_present_signals.push(PendingPresentSignal {
+                fence: Arc::clone(&fence.fence),
+                generation,
+                value,
+                queue_signals: Arc::clone(&fence.queue_signals),
+            });
+            fence.register_present_flush(Arc::downgrade(&self.flush_handle));
+            return S_OK;
+        }
+        let mut deferred_copy: Option<crate::device::DeferredPresentCopy> = None;
         if self.signal_timeline
             && !commit.open
             && let Some(tl) = self.timeline.as_ref().map(Arc::clone)
         {
             if commit.deferred_present_copy.is_some()
+                || !commit.deferred_present_signals.is_empty()
                 || !commit.pending_waits.is_empty()
                 || !commit.pending_cpu_waits.is_empty()
             {
                 let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
                 Self::drain_pending_waits(&mut commit, cmdbuf_handle);
                 let mut inflight = lock(&self.pool.slots[slot_idx]);
-                if let Some(pc) = commit.deferred_present_copy.take() {
+                deferred_copy = commit.deferred_present_copy.take();
+                if let Some(ref pc) = deferred_copy {
                     Self::encode_deferred_present_copy_blit(
                         &mut commit,
                         &mut inflight,
                         cmdbuf_handle,
-                        &pc,
+                        pc,
                     );
                 }
+                Self::encode_deferred_present_signals(
+                    &mut commit,
+                    &mut inflight,
+                    &self.pool,
+                    cmdbuf_handle,
+                );
                 self.commit_open_cmdbuf_locked(&mut commit, inflight);
             }
             if let Some((ref ev, ev_val)) = commit.blocked_on_cpu_event {
@@ -4296,6 +4529,8 @@ impl Queue {
                         );
                     }
                     crate::count!("#fence signals deferred to the CPU", 1);
+                    drop(commit);
+                    drop(deferred_copy);
                     return S_OK;
                 }
             }
@@ -4315,6 +4550,8 @@ impl Queue {
                     #[cfg(not(windows))]
                     register_timeline_notify(tl, t, generation, value);
                 }
+                drop(commit);
+                drop(deferred_copy);
                 return S_OK;
             }
         }
@@ -4329,7 +4566,14 @@ impl Queue {
         let mut inflight = lock(&self.pool.slots[slot_idx]);
         if let Some(pc) = commit.deferred_present_copy.take() {
             Self::encode_deferred_present_copy_blit(&mut commit, &mut inflight, cmdbuf_handle, &pc);
+            deferred_copy = Some(pc);
         }
+        Self::encode_deferred_present_signals(
+            &mut commit,
+            &mut inflight,
+            &self.pool,
+            cmdbuf_handle,
+        );
         let owes = inflight.owes_cpu
             || !commit.pending_cpu_waits.is_empty()
             || self.pool.has_pending_cpu_deferrals()
@@ -4398,6 +4642,8 @@ impl Queue {
         fence.record_queue_signal(value, &self.pool, signal_target_seq);
         self.commit_open_cmdbuf_locked(&mut commit, inflight);
         debug_assert_eq!(signal_target_seq, commit.last_committed_seq);
+        drop(commit);
+        drop(deferred_copy);
         S_OK
     }
 
@@ -4452,6 +4698,7 @@ impl Queue {
     pub fn wait(&self, fence: &FenceObject, value: u64) -> Hresult {
         crate::scope!("queue.Wait");
         self.flush_deferred_present_copy();
+        fence.flush_pending_present();
         let my_pool_id = self.pool.pool_id();
         let generation = fence.fence.current();
         // SAFETY: `generation.shared` is a live `MTLSharedEvent`.
@@ -4638,12 +4885,14 @@ impl Queue {
         {
             let _pool = Pool::new();
             let mtl_device = self.mtl_device_handle();
+            let deferred_copy_hold;
             let mut commit = lock(&self.commit);
             let (slot_idx, cmdbuf_handle) = self.open_cmdbuf(&mut commit);
             Self::drain_pending_waits(&mut commit, cmdbuf_handle);
             let mut inflight = lock(&self.pool.slots[slot_idx]);
             let mut forwarded_src: Option<Arc<dxmt_core::resource::Texture>> = None;
-            if let Some(pc) = commit.deferred_present_copy.take() {
+            deferred_copy_hold = commit.deferred_present_copy.take();
+            if let Some(ref pc) = deferred_copy_hold {
                 if pc.queue_pool_id == self.pool.pool_id()
                     && backbuffer
                         .texture()
@@ -4651,14 +4900,25 @@ impl Queue {
                 {
                     // SAFETY: `pc.src_handle` is kept alive by `pc.src_tex`.
                     unsafe { inflight.retain_handle(pc.src_handle) };
-                    forwarded_src = Some(pc.src_tex);
+                    if let Some(ref heap) = pc.src_heap {
+                        let heap_handle = heap.mtl_heap_handle();
+                        // SAFETY: `heap_handle` is 0 or a live `MTLHeap` kept alive by `heap`.
+                        unsafe { inflight.retain_handle(heap_handle) };
+                    }
+                    forwarded_src = Some(Arc::clone(&pc.src_tex));
                     crate::count!("#deferred present copies elided", 1);
                 } else {
                     Self::encode_deferred_present_copy_blit(
                         &mut commit,
                         &mut inflight,
                         cmdbuf_handle,
-                        &pc,
+                        pc,
+                    );
+                    Self::encode_deferred_present_signals(
+                        &mut commit,
+                        &mut inflight,
+                        &self.pool,
+                        cmdbuf_handle,
                     );
                 }
             }
@@ -4767,6 +5027,12 @@ impl Queue {
                 }
             }
             inflight.semaphore = latency_waitable;
+            Self::encode_deferred_present_signals(
+                &mut commit,
+                &mut inflight,
+                &self.pool,
+                cmdbuf_handle,
+            );
             presenter.frame_done(frame_id);
             if commit.order.order_precise {
                 commit.order.pending_full_join = true;
@@ -4928,6 +5194,7 @@ impl Queue {
             dst_tex: Arc::clone(&dpc.dst_tex),
             src_handle: dpc.src_handle,
             dst_handle: dpc.dst_handle,
+            src_heap: dpc.src_heap.clone(),
         });
     }
 
@@ -6168,6 +6435,7 @@ pub unsafe fn create_command_queue(
         wait_thread: Some(wait_thread),
         queue_index: dump::next_queue_index(),
         signal_timeline,
+        flush_handle: QueueFlushHandle::new(),
     });
     let raw_queue = Box::into_raw(boxed);
     // SAFETY: `raw_queue` is a freshly allocated `Queue` and `riid`/`queue` are caller pointers.

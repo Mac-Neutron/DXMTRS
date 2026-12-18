@@ -1537,3 +1537,182 @@ fn compute_barrier_after_game_dispatch_emits_uav_and_war_barriers_without_write_
     // SAFETY: `alloc` has refcount 1.
     unsafe { crate::com::release_com(alloc) };
 }
+
+#[test]
+fn enhanced_barrier_uses_precise_stages_no_access_writes_and_discard_load_hints() {
+    use crate::{
+        abi::barrier::{
+            D3D12_BARRIER_ACCESS_NO_ACCESS, D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            D3D12_BARRIER_SYNC_PIXEL_SHADING, D3D12_BARRIER_SYNC_RENDER_TARGET,
+            D3D12_TEXTURE_BARRIER_FLAG_DISCARD, D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        },
+        encoder::BarrierEventKind,
+    };
+
+    let dev = test_device();
+    let mut tex_ps = backed_texture_resource(&dev, 0);
+    let mut tex_discard = backed_texture_resource(&dev, 0);
+    let mut tex_partial = backed_texture_resource(&dev, 0);
+    tex_partial.desc.mip_levels = 2;
+
+    let ptr_ps = (&raw mut *tex_ps).cast::<c_void>();
+    let ptr_discard = (&raw mut *tex_discard).cast::<c_void>();
+    let ptr_partial = (&raw mut *tex_partial).cast::<c_void>();
+    let key_ps = Arc::as_ptr(tex_ps.texture.as_ref().expect("tex")).cast::<c_void>();
+    let key_discard = Arc::as_ptr(tex_discard.texture.as_ref().expect("tex")).cast::<c_void>();
+
+    let mut list = List::new_closed(ptr::null_mut());
+    // SAFETY: `list` is valid.
+    let alloc = unsafe { attach_compute_encoder_for_barrier_test(&mut list) };
+    // SAFETY: `alloc` is valid.
+    unsafe { (*alloc).invalidate_current_pass() };
+
+    // 1. `RENDER_TARGET -> SHADER_RESOURCE` with `sync_after = PIXEL_SHADING` emits `PIXEL_SHADER_RESOURCE` only.
+    // 2. `NO_ACCESS -> RENDER_TARGET` with `FLAG_DISCARD` (all subresources) emits `COMMON -> RENDER_TARGET`
+    //    without `BarrierOpacity::Unknown` AND records `tex_discard` in `list.discarded_resources`.
+    // 3. `FLAG_DISCARD` on partial subresource range does NOT record into `list.discarded_resources`.
+    let barriers = [
+        TextureBarrier {
+            sync_before: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            sync_after: D3D12_BARRIER_SYNC_PIXEL_SHADING,
+            access_before: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            access_after: D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+            layout_before: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            layout_after: D3D12_BARRIER_LAYOUT_COMMON,
+            resource: ptr_ps,
+            subresources: BarrierSubresourceRange {
+                index_or_first_mip_level: 0xffff_ffff,
+                num_mip_levels: 0,
+                first_array_slice: 0,
+                num_array_slices: 0,
+                first_plane: 0,
+                num_planes: 0,
+            },
+            flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+        },
+        TextureBarrier {
+            sync_before: D3D12_BARRIER_SYNC_ALL,
+            sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            layout_before: D3D12_BARRIER_LAYOUT_COMMON,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            resource: ptr_discard,
+            subresources: BarrierSubresourceRange {
+                index_or_first_mip_level: 0xffff_ffff,
+                num_mip_levels: 0,
+                first_array_slice: 0,
+                num_array_slices: 0,
+                first_plane: 0,
+                num_planes: 0,
+            },
+            flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        },
+        TextureBarrier {
+            sync_before: D3D12_BARRIER_SYNC_NONE,
+            sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET,
+            access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+            access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+            layout_before: D3D12_BARRIER_LAYOUT_COMMON,
+            layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+            resource: ptr_partial,
+            subresources: BarrierSubresourceRange {
+                index_or_first_mip_level: 0,
+                num_mip_levels: 1,
+                first_array_slice: 0,
+                num_array_slices: 1,
+                first_plane: 0,
+                num_planes: 1,
+            },
+            flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+        },
+    ];
+    let group = BarrierGroup {
+        r#type: D3D12_BARRIER_TYPE_TEXTURE,
+        num_barriers: u32::try_from(barriers.len()).expect("len"),
+        barriers: BarrierGroupBarriers {
+            texture_barriers: barriers.as_ptr(),
+        },
+    };
+    // SAFETY: `list` and `group` are valid.
+    unsafe { barrier((&raw mut *list).cast(), 1, (&raw const group).cast()) };
+
+    assert!(
+        list.submission.barrier_opaque.is_empty(),
+        "precise enhanced barriers must avoid Unknown opacity on NO_ACCESS -> RENDER_TARGET: {:?}",
+        list.submission.barrier_opaque
+    );
+    assert_eq!(list.submission.barrier_events.len(), 2);
+    assert_eq!(
+        list.submission.barrier_events[0].kind,
+        BarrierEventKind::Transition {
+            key: key_ps,
+            before: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            after: D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE,
+            all_subresources: true,
+            is_texture: true,
+        }
+    );
+    assert_eq!(
+        list.submission.barrier_events[1].kind,
+        BarrierEventKind::Transition {
+            key: key_discard,
+            before: D3D12_RESOURCE_STATE_COMMON,
+            after: D3D12_RESOURCE_STATE_RENDER_TARGET,
+            all_subresources: true,
+            is_texture: true,
+        }
+    );
+    assert_eq!(list.discarded_resources.len(), 1);
+    assert_eq!(list.discarded_resources[0].tex_ptr, key_discard);
+    assert!(list.discarded_resources[0].all);
+    // SAFETY: `alloc` is valid.
+    assert!(unsafe { (*alloc).discard_tracking });
+
+    // Also verify explicit full-range subresources with `SYNC_NONE` + `FLAG_DISCARD` records load hint.
+    let explicit_full = TextureBarrier {
+        sync_before: D3D12_BARRIER_SYNC_NONE,
+        sync_after: D3D12_BARRIER_SYNC_RENDER_TARGET,
+        access_before: D3D12_BARRIER_ACCESS_NO_ACCESS,
+        access_after: D3D12_BARRIER_ACCESS_RENDER_TARGET,
+        layout_before: D3D12_BARRIER_LAYOUT_COMMON,
+        layout_after: D3D12_BARRIER_LAYOUT_RENDER_TARGET,
+        resource: ptr_ps,
+        subresources: BarrierSubresourceRange {
+            index_or_first_mip_level: 0,
+            num_mip_levels: 1,
+            first_array_slice: 0,
+            num_array_slices: 1,
+            first_plane: 0,
+            num_planes: 1,
+        },
+        flags: D3D12_TEXTURE_BARRIER_FLAG_DISCARD,
+    };
+    let explicit_group = BarrierGroup {
+        r#type: D3D12_BARRIER_TYPE_TEXTURE,
+        num_barriers: 1,
+        barriers: BarrierGroupBarriers {
+            texture_barriers: &raw const explicit_full,
+        },
+    };
+    // SAFETY: `list` and `explicit_group` are valid.
+    unsafe {
+        barrier(
+            (&raw mut *list).cast(),
+            1,
+            (&raw const explicit_group).cast(),
+        );
+    };
+    assert!(
+        list.discarded_resources
+            .iter()
+            .any(|d| d.tex_ptr == key_ps && d.all),
+        "explicit full-range FLAG_DISCARD must record load-side discard hint"
+    );
+
+    list.allocator = ptr::null_mut();
+    // SAFETY: `alloc` is recording for this test.
+    let _ = unsafe { (*alloc).end_record() };
+    // SAFETY: `alloc` has refcount 1.
+    unsafe { crate::com::release_com(alloc) };
+}

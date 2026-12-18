@@ -59,8 +59,37 @@ pub enum SharedHandleVerdict {
     /// packed initial data for a single-level system-memory texture or
     /// offscreen plain surface.
     UserMemory,
+    /// The handle shares a `D3DPOOL_DEFAULT` resource on an extended device.
+    ///
+    /// [`default_pool_share`] decides from `*pSharedHandle`: a null slot falls
+    /// back to an unshared create, and a non-null handle is refused.
+    Shared,
     /// The create fails with the refusal's code.
     Refuse(SharedRefusal),
+}
+
+/// What a `D3DPOOL_DEFAULT` create on an extended device does with its `*pSharedHandle` slot.
+#[derive(Debug, PartialEq, Eq)]
+pub enum DefaultPoolShare {
+    /// The slot holds null: create the resource unshared and leave the slot null.
+    Unshared,
+    /// The slot holds a non-null handle to open, which this layer refuses.
+    Refuse(SharedRefusal),
+}
+
+/// Decide what a shared `D3DPOOL_DEFAULT` create does with `slot`, its `*pSharedHandle` value.
+///
+/// When the slot holds null (`0`), the application asks for a new shared
+/// resource; creating it unshared and leaving the slot null lets the
+/// application proceed instead of failing with `D3DERR_NOTAVAILABLE`. Opening
+/// an existing shared handle (`slot != 0`) is refused with `D3DERR_NOTAVAILABLE`.
+#[must_use]
+pub const fn default_pool_share(slot: usize) -> DefaultPoolShare {
+    if slot == 0 {
+        DefaultPoolShare::Unshared
+    } else {
+        DefaultPoolShare::Refuse(SharedRefusal::SharedResource)
+    }
 }
 
 /// Why a create with a non-null `pSharedHandle` is refused.
@@ -125,7 +154,7 @@ pub const fn shared_handle_verdict(
         return SharedHandleVerdict::Refuse(SharedRefusal::PlainDevice);
     }
     if pool == D3DPOOL_DEFAULT {
-        return SharedHandleVerdict::Refuse(SharedRefusal::SharedResource);
+        return SharedHandleVerdict::Shared;
     }
     match kind {
         CreateKind::Texture { levels: 1 } | CreateKind::OffscreenPlain

@@ -42,6 +42,13 @@ use crate::{
 };
 
 /// An initialized DXIL shader (`SM50ShaderInternal` with its `DXILShader`).
+#[cfg_attr(
+    test,
+    expect(
+        clippy::struct_excessive_bools,
+        reason = "four independent shader flags when test-only quads_2d is active"
+    )
+)]
 pub struct DxilShader {
     /// `D3D10_SB_TOKENIZED_PROGRAM_TYPE`: vertex, pixel, geometry or compute.
     pub program_type: u32,
@@ -73,6 +80,8 @@ pub struct DxilShader {
     pub capture_hash: u64,
     /// Whether the shader writes a UAV (D3D12's render passes list only attachments as writes).
     pub writes_uav: bool,
+    /// Whether the shader writes or atomically modifies an `addrspace(1)` buffer UAV.
+    pub writes_buffer_uav: bool,
     /// Bit 1 (`2`) when a pre-raster shader reads or queries a non-buffer texture, `0` otherwise.
     pub vs_reads_texture_bit: u32,
     /// Bit 2 (`4`) when a pixel shader discards or writes depth, coverage, or stencil.
@@ -205,6 +214,7 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
     ]
     .iter()
     .any(|o| ops.contains(o));
+    let writes_buffer_uav = writes_uav && scan_writes_buffer_uav(&entry, &m);
     let vs_reads_texture_bit = if matches!(
         entry.kind,
         shader_kind::VERTEX | shader_kind::HULL | shader_kind::DOMAIN | shader_kind::GEOMETRY
@@ -314,6 +324,7 @@ pub fn initialize(part: &DxilPart<'_>, capture_hash: u64) -> Result<DxilShader, 
         gs_locks,
         capture_hash,
         writes_uav,
+        writes_buffer_uav,
         vs_reads_texture_bit,
         ps_non_target_effect_bit,
         ps_row_effect_deps,
@@ -657,6 +668,51 @@ fn scan_usage(entry: &EntryInfo, m: &Module<'_>) -> BTreeMap<(u32, u32), u8> {
         *uses.entry((handle.cls, handle.range)).or_insert(0) |= bits;
     }
     uses
+}
+
+/// Whether any DXIL UAV store, atomic, or counter op targets an `addrspace(1)` buffer UAV.
+///
+/// Texture (`RWTexture*`) and non-64-bit `TYPED_BUFFER` UAV writes lower through Metal texture
+/// intrinsics rather than `addrspace(1)` device pointers, so SRV `addrspace(1)` loads stay
+/// invariant across the shader.
+fn scan_writes_buffer_uav(entry: &EntryInfo, m: &Module<'_>) -> bool {
+    for call in dx_op_functions(m).into_iter().flat_map(call_users) {
+        let code = op_code(call);
+        if !matches!(
+            code,
+            op::TEXTURE_STORE
+                | op::BUFFER_STORE
+                | op::RAW_BUFFER_STORE
+                | op::BUFFER_UPDATE_COUNTER
+                | op::ATOMIC_BIN_OP
+                | op::ATOMIC_COMPARE_EXCHANGE
+        ) {
+            continue;
+        }
+        let Ok(handle) = resolve_handle(entry, arg(call, 1)) else {
+            return true;
+        };
+        let Some(res) = entry
+            .resources
+            .iter()
+            .find(|r| (r.cls, r.id) == (handle.cls, handle.range))
+        else {
+            return true;
+        };
+        let writes_addrspace1 = match res.kind {
+            resource_kind::TEXTURE_1D..=resource_kind::TEXTURE_CUBE_ARRAY => false,
+            resource_kind::TYPED_BUFFER => {
+                code == op::BUFFER_UPDATE_COUNTER
+                    || (matches!(code, op::ATOMIC_BIN_OP | op::ATOMIC_COMPARE_EXCHANGE)
+                        && is_i64(call))
+            }
+            _ => true,
+        };
+        if writes_addrspace1 {
+            return true;
+        }
+    }
+    false
 }
 
 /// `FillResourceMaps`: airconv's resource maps, keyed by range ID.

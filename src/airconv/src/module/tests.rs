@@ -1226,3 +1226,299 @@ define float @precise_and_multiuse_untouched(float %x, float %y, float %z) {
 
     let _written = ok(writer::write(&m, &[]));
 }
+
+#[test]
+fn pipeline_wave3_lowers_position_nsz_afn_deterministically_and_fdiv_reciprocals() {
+    assert!(wave3_opt_enabled());
+    let ir = c"
+define float @pos_single_use_fma(float %x, float %y, float %z) {
+  %m = fmul nsz afn float %x, %y
+  %a = fadd nsz afn float %m, %z
+  ret float %a
+}
+
+define { float, float } @pos_multi_use_fma(float %x, float %y, float %z, float %w) {
+  %m = fmul nsz afn float %x, %y
+  %a = fadd nsz afn float %m, %z
+  %v = fadd reassoc nsz arcp contract afn float %m, %w
+  %r0 = insertvalue { float, float } poison, float %a, 0
+  %r1 = insertvalue { float, float } %r0, float %v, 1
+  ret { float, float } %r1
+}
+
+define float @pos_fsub_multi_use(float %x, float %y, float %z) {
+  %m = fmul nsz afn float %x, %y
+  %s = fsub nsz afn float %z, %m
+  %r = fadd float %m, %s
+  ret float %r
+}
+
+define half @pos_f16_multi_use(half %x, half %y, half %z) {
+  %m = fmul nsz afn half %x, %y
+  %a = fadd nsz afn half %m, %z
+  %r = fadd half %m, %a
+  ret half %r
+}
+
+define float @pos_fdiv_const_into_fma(float %x, float %z) {
+  %d = fdiv nsz afn float %x, 65535.0
+  %a = fadd nsz afn float %d, %z
+  ret float %a
+}
+
+define <4 x float> @pos_fdiv_const_vec(<4 x float> %x) {
+  %d = fdiv nsz afn <4 x float> %x, <float 2.0, float 4.0, float -8.0, float 16.0>
+  ret <4 x float> %d
+}
+
+define <2 x half> @pos_fdiv_const_v2f16(<2 x half> %x) {
+  %d = fdiv nsz afn <2 x half> %x, <half 2.0, half 4.0>
+  ret <2 x half> %d
+}
+
+define float @pos_fdiv_dynamic_gains_arcp(float %x, float %y) {
+  %d = fdiv nsz afn float %x, %y
+  ret float %d
+}
+
+define float @pos_fdiv_zero_and_subnormal_recip_no_fmul(float %x, float %y) {
+  %d0 = fdiv nsz afn float %x, 0.0
+  %d1 = fdiv nsz afn float %y, 0x47EFFFFFE0000000
+  %s = fadd float %d0, %d1
+  ret float %s
+}
+
+define half @pos_fdiv_f16_subnormal_recip_no_fmul(half %x) {
+  %d = fdiv nsz afn half %x, 0xH7BFF
+  ret half %d
+}
+
+define float @precise_all_untouched(float %x, float %y, float %z) {
+  %d0 = fdiv float %x, 65535.0
+  %d1 = fdiv float %d0, %y
+  %m = fmul float %d1, %y
+  %a = fadd float %m, %z
+  ret float %a
+}
+";
+    let cx = Context::new();
+    let m = parse_ir(&cx, ir);
+    super::set_up(&m);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+    let printed = String::from_utf8(m.print()).unwrap();
+    let fn_body = |name: &str| -> &str {
+        let start = printed.find(name).unwrap();
+        let rest = &printed[start..];
+        let end = rest.find("\n}\n").unwrap();
+        &rest[..end]
+    };
+
+    // 1. Single-use and multi-use `nsz afn` both fuse the position output identically via `@air.fma.f32`.
+    let single = fn_body("@pos_single_use_fma");
+    assert!(
+        single.contains("call nsz afn float @air.fma.f32(float %x, float %y, float %z)"),
+        "{single}"
+    );
+    assert!(!single.contains("fmul "), "{single}");
+    let multi = fn_body("@pos_multi_use_fma");
+    assert!(
+        multi.contains("call nsz afn float @air.fma.f32(float %x, float %y, float %z)"),
+        "{multi}"
+    );
+    assert!(
+        multi.contains("fmul nsz afn float %x, %y"),
+        "shared fmul must remain alive for varying user:\n{multi}"
+    );
+
+    // 2. `fsub` and `half` multi-use `nsz afn` also fuse.
+    let fsub_multi = fn_body("@pos_fsub_multi_use");
+    assert!(fsub_multi.contains("@air.fma.f32("), "{fsub_multi}");
+    assert!(fsub_multi.contains("fneg nsz afn float %x"), "{fsub_multi}");
+    let f16_multi = fn_body("@pos_f16_multi_use");
+    assert!(
+        f16_multi.contains("call nsz afn half @air.fma.f16(half %x, half %y, half %z)"),
+        "{f16_multi}"
+    );
+
+    // 3. `fdiv nsz afn` by 65535.0 turns into reciprocal `fmul` and fuses into `@air.fma.f32`.
+    let div_fma = fn_body("@pos_fdiv_const_into_fma");
+    assert!(!div_fma.contains("fdiv "), "{div_fma}");
+    assert!(
+        div_fma.contains("call nsz afn float @air.fma.f32(float %x, float "),
+        "{div_fma}"
+    );
+
+    // 4. Constant vector divisors convert to `fmul` with reciprocals.
+    let div_vec = fn_body("@pos_fdiv_const_vec");
+    assert!(!div_vec.contains("fdiv "), "{div_vec}");
+    assert!(
+        div_vec.contains("fmul nsz afn <4 x float> %x, <float 5.000000e-01, float 2.500000e-01, float -1.250000e-01, float 6.250000e-02>"),
+        "{div_vec}"
+    );
+    let div_v2f16 = fn_body("@pos_fdiv_const_v2f16");
+    assert!(!div_v2f16.contains("fdiv "), "{div_v2f16}");
+    assert!(
+        div_v2f16.contains("fmul nsz afn <2 x half> %x, <half 5.000000e-01, half 2.500000e-01>"),
+        "{div_v2f16}"
+    );
+
+    // 5. Dynamic `fdiv nsz afn` gains `arcp` only (no `reassoc`, no `contract`).
+    let dyn_div = fn_body("@pos_fdiv_dynamic_gains_arcp");
+    assert!(
+        dyn_div.contains("fdiv nsz arcp afn float %x, %y"),
+        "{dyn_div}"
+    );
+    assert!(!dyn_div.contains("reassoc"), "{dyn_div}");
+    assert!(!dyn_div.contains("contract"), "{dyn_div}");
+
+    // 6. Zero / subnormal-reciprocal constants stay `fdiv` and gain `arcp` (never `fmul`).
+    let subn = fn_body("@pos_fdiv_zero_and_subnormal_recip_no_fmul");
+    assert!(!subn.contains("fmul "), "{subn}");
+    assert_eq!(subn.matches("fdiv nsz arcp afn float").count(), 2, "{subn}");
+    let f16_subn = fn_body("@pos_fdiv_f16_subnormal_recip_no_fmul");
+    assert!(!f16_subn.contains("fmul "), "{f16_subn}");
+    assert!(
+        f16_subn.contains("fdiv nsz arcp afn half %x,"),
+        "{f16_subn}"
+    );
+
+    // 7. Precise (`fmf == 0`) ops remain untouched.
+    let prec = fn_body("@precise_all_untouched");
+    assert!(!prec.contains("@air.fma"), "{prec}");
+    assert!(!prec.contains("arcp"), "{prec}");
+    assert_eq!(prec.matches("fdiv float").count(), 2, "{prec}");
+
+    let _written = ok(writer::write(&m, &[]));
+}
+
+#[test]
+fn lower_fast_math_hoists_shared_arcp_fdiv_and_contracts_all_add_sub_multi_use() {
+    let ir = c"
+define <3 x float> @hoist_shared_arcp_vec3(float %a, float %b, float %c, float %d, float %e) {
+  %da = fdiv nsz arcp afn float %a, %d
+  %db = fdiv arcp afn float %b, %d
+  %dc = fdiv nsz arcp float %c, %d
+  %add_fma = fadd contract float %dc, %e
+  %v0 = insertelement <3 x float> poison, float %da, i64 0
+  %v1 = insertelement <3 x float> %v0, float %db, i64 1
+  %v2 = insertelement <3 x float> %v1, float %add_fma, i64 2
+  ret <3 x float> %v2
+}
+
+define { <2 x half>, <2 x half> } @hoist_shared_arcp_v2f16(<2 x half> %x, <2 x half> %y, <2 x half> %d) {
+  %dx = fdiv nsz arcp afn <2 x half> %x, %d
+  %dy = fdiv arcp <2 x half> %y, %d
+  %r0 = insertvalue { <2 x half>, <2 x half> } poison, <2 x half> %dx, 0
+  %r1 = insertvalue { <2 x half>, <2 x half> } %r0, <2 x half> %dy, 1
+  ret { <2 x half>, <2 x half> } %r1
+}
+
+define float @hoist_skips_one_num_and_precise_fdiv(float %a, float %b, float %d) {
+  %rcp_already = fdiv arcp float 1.0, %d
+  %prec = fdiv arcp float %a, %d, !dx.precise !0
+  %only_one = fdiv arcp float %b, %d
+  %s0 = fadd float %rcp_already, %prec
+  %s1 = fadd float %s0, %only_one
+  ret float %s1
+}
+
+define float @multi_use_2_to_4_all_add_sub_contract(float %x, float %y, float %c0, float %c1, float %c2, float %c3) {
+  %m = fmul contract float %x, %y
+  %u0 = fadd contract float %m, %c0
+  %u1 = fsub contract float %m, %c1
+  %u2 = fsub contract float %c2, %m
+  %u3 = fadd contract float %c3, %m
+  %s0 = fadd float %u0, %u1
+  %s1 = fadd float %u2, %u3
+  %out = fadd float %s0, %s1
+  ret float %out
+}
+
+define float @multi_use_mixed_or_over4_or_self_stays_fmul(float %x, float %y, float %c0, float %c1, float %c2, float %c3, float %c4) {
+  %m_mixed = fmul contract float %x, %y
+  %ma = fadd contract float %m_mixed, %c0
+  %mb = fmul contract float %m_mixed, %c1
+  %msum = fadd float %ma, %mb
+
+  %m5 = fmul contract float %x, %c0
+  %a0 = fadd contract float %m5, %c0
+  %a1 = fadd contract float %m5, %c1
+  %a2 = fadd contract float %m5, %c2
+  %a3 = fadd contract float %m5, %c3
+  %a4 = fadd contract float %m5, %c4
+  %s5a = fadd float %a0, %a1
+  %s5b = fadd float %a2, %a3
+  %s5c = fadd float %s5a, %s5b
+  %s5d = fadd float %s5c, %a4
+
+  %m_self = fmul contract float %y, %c1
+  %self_add = fadd contract float %m_self, %m_self
+
+  %m_prec = fmul contract float %x, %c2
+  %p0 = fadd contract float %m_prec, %c0
+  %p1 = fadd contract float %m_prec, %c1, !dx.precise !0
+  %sp = fadd float %p0, %p1
+
+  %t0 = fadd float %msum, %s5d
+  %t1 = fadd float %self_add, %sp
+  %out = fadd float %t0, %t1
+  ret float %out
+}
+
+!0 = !{}
+";
+    let cx = Context::new();
+    let m = parse_ir(&cx, ir);
+    super::set_up(&m);
+    ok(optimize(&m));
+    assert_eq!(verify(&m), "");
+    let printed = String::from_utf8(m.print()).unwrap();
+    let fn_body = |name: &str| -> &str {
+        let start = printed.find(name).unwrap();
+        let rest = &printed[start..];
+        let end = rest.find("\n}\n").unwrap();
+        &rest[..end]
+    };
+
+    assert!(!printed.contains("air.fast_divide"), "{printed}");
+
+    // 1. Shared dynamic denominator hoists 1.0/%d with intersected FMF | arcp + 3 fmuls.
+    let vec3 = fn_body("@hoist_shared_arcp_vec3");
+    assert_eq!(vec3.matches("fdiv ").count(), 1, "{vec3}");
+    assert!(
+        vec3.contains("fdiv arcp float 1.000000e+00, %d"),
+        "intersected FMF across {{nsz arcp afn, arcp afn, nsz arcp}} must be arcp:\n{vec3}"
+    );
+    assert_eq!(vec3.matches("fmul ").count(), 3, "{vec3}");
+
+    // 2. Half vector shared denominator hoists cleanly.
+    let v2f16 = fn_body("@hoist_shared_arcp_v2f16");
+    assert_eq!(v2f16.matches("fdiv ").count(), 1, "{v2f16}");
+    assert!(
+        v2f16.contains("fdiv arcp <2 x half> splat (half 1.000000e+00), %d")
+            || v2f16.contains("fdiv arcp <2 x half> <half 1.000000e+00, half 1.000000e+00>, %d"),
+        "{v2f16}"
+    );
+    assert_eq!(v2f16.matches("fmul ").count(), 2, "{v2f16}");
+
+    // 3. 1.0 numerator and !dx.precise ops do not participate, leaving K=1 dynamic fdiv untouched.
+    let skips = fn_body("@hoist_skips_one_num_and_precise_fdiv");
+    assert_eq!(skips.matches("fdiv ").count(), 3, "{skips}");
+    assert!(!skips.contains("fmul "), "{skips}");
+
+    // 4. 4-use all-add/sub contractable fmul contracts all 4 uses to @air.fma.f32 and erases fmul.
+    let multi4 = fn_body("@multi_use_2_to_4_all_add_sub_contract");
+    assert_eq!(multi4.matches("@air.fma.f32(").count(), 4, "{multi4}");
+    assert!(
+        !multi4.contains("fmul "),
+        "dead fmul must be erased:\n{multi4}"
+    );
+
+    // 5. Mixed non-add/sub user, >4 uses, self-add (m+m), and !dx.precise user never contract.
+    let untouched = fn_body("@multi_use_mixed_or_over4_or_self_stays_fmul");
+    assert!(!untouched.contains("@air.fma"), "{untouched}");
+    assert_eq!(untouched.matches("fmul ").count(), 5, "{untouched}");
+
+    let _written = ok(writer::write(&m, &[]));
+}

@@ -250,3 +250,51 @@ fn zero_work_early_return_precedes_resource_binding_and_draw() {
     assert!(dispatch_guard < dispatch_kb);
     assert!(dispatch_guard < dispatch_emit);
 }
+
+#[test]
+fn rootsig_template_copy_respects_update_root_arguments_and_guards() {
+    let cbv_arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_CONSTANT_BUFFER_VIEW,
+        u: IndirectArgumentDescUnion {
+            constant_buffer_view: ManuallyDrop::new(IndirectArgumentRootView {
+                root_parameter_index: 0,
+            }),
+        },
+    };
+    let vb_arg = IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+    let draw_arg = || IndirectArgumentDesc {
+        r#type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        u: IndirectArgumentDescUnion {
+            vertex_buffer: ManuallyDrop::new(IndirectArgumentVertexBuffer { slot: 0 }),
+        },
+    };
+
+    let with_root = command_signature::build_msl_source(24, &[cbv_arg, draw_arg()], Some(&[0]))
+        .expect("root-arg draw");
+    let guard = with_root
+        .source
+        .find(
+            "if (arg.draw.instance_count == 0 || arg.draw.vertex_count_per_instance == 0) return;",
+        )
+        .expect("zero-work guard");
+    let tmpl_copy = with_root
+        .source
+        .find("rootsig_qwords[q] = command_data.rootsig_template[q];")
+        .expect("template copy loop when update_root_arguments");
+    assert!(guard < tmpl_copy);
+    assert!(with_root.source.contains("rootsig_qwords[0] = arg.cb_0;"));
+
+    let vb_only = command_signature::build_msl_source(32, &[vb_arg, draw_arg()], Some(&[0]))
+        .expect("vb draw");
+    assert!(
+        !vb_only
+            .source
+            .contains("rootsig_qwords[q] = command_data.rootsig_template[q];"),
+        "non-root-arg signatures must share the single template without copying"
+    );
+}

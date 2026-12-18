@@ -1060,3 +1060,215 @@ fn compute_indirect_needs_split_splits_on_any_opaque_or_uav_barrier() {
         count_key,
     ));
 }
+
+#[test]
+fn indirect_root_arg_uses_single_template_and_adaptable_icb_pso_populates_pso_sets() {
+    use core::mem::zeroed;
+    use std::sync::OnceLock;
+
+    use crate::{
+        abi::{
+            list_state::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST,
+            objects::{
+                D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW,
+            },
+            vtbl::ID3D12RootSignatureVtbl,
+        },
+        device::Device,
+        encoder::RenderEncoderData,
+        list::state::{ia_set_primitive_topology, om_set_render_targets},
+        pipeline::graphics::{Graphics, GraphicsIcbRecipe},
+        root_signature::{QwordOffsets, object::RootSignature},
+        shader_cache::RecipeFunction,
+    };
+
+    // SAFETY: fake non-zero Metal object handle for test resource/PSO.
+    let dev_obj = unsafe { Obj::adopt(0x1001) }.expect("non-zero fake dev");
+    let mut dev = Device::new_dummy();
+    // SAFETY: fake non-zero Metal object handle for device.
+    dev.mtl = unsafe { Obj::adopt(0x1001) };
+    let dev_ptr = Box::into_raw(dev);
+
+    let alloc = new_test_allocator();
+    let mut raw_list: *mut c_void = ptr::null_mut();
+    let iid_list = IID_ID3D12_GRAPHICS_COMMAND_LIST;
+    // SAFETY: `dev_ptr` and `alloc` are valid test objects.
+    let hr = unsafe {
+        create_command_list(
+            dev_ptr.cast(),
+            0,
+            D3D12_COMMAND_LIST_TYPE_DIRECT,
+            alloc.cast(),
+            ptr::null_mut(),
+            (&raw const iid_list).cast(),
+            &raw mut raw_list,
+        )
+    };
+    assert_eq!(hr, S_OK);
+    // SAFETY: `raw_list` is a live `List`.
+    let list = unsafe { &mut *raw_list.cast::<List>() };
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12PipelineStateVtbl` and `ID3D12RootSignatureVtbl`.
+    let pso_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12PipelineStateVtbl>() };
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12RootSignatureVtbl`.
+    let rs_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12RootSignatureVtbl>() };
+    let icb_lock = OnceLock::new();
+    // SAFETY: fake non-zero Metal PSO handles.
+    let _ = icb_lock.set(unsafe { Obj::adopt(0xA200) });
+    // SAFETY: `WMTRenderPipelineInfo` is POD when zeroed.
+    let info = unsafe { zeroed() };
+    // SAFETY: fake non-zero Metal PSO handle.
+    let mut gfx = Graphics::new_dummy(pso_vtbl, unsafe { Obj::adopt(0xA100) });
+    gfx.device = dev_ptr;
+    gfx.icb_recipe = Some(Arc::new(GraphicsIcbRecipe {
+        info,
+        // SAFETY: fake non-zero Metal function handle for test recipe.
+        vs_func: RecipeFunction::Retained(unsafe { Obj::adopt(0xA300) }.expect("non-zero vs")),
+        ps_func: None,
+        dual_source_blending: false,
+        capture_line: String::new(),
+        shard_seed: 0,
+        icb_pso: icb_lock,
+        superset_variants: std::sync::Mutex::new(Vec::new()),
+    }));
+    let mut root_sig = Box::new(RootSignature {
+        vtbl: rs_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        blob: Box::new([]),
+        qword_offsets: QwordOffsets {
+            parameters: vec![0],
+            total: 2,
+            heaps: u32::MAX,
+            lock: 1,
+        },
+        static_samplers: Box::new([0x1234]),
+        flags: 0,
+        sha1: [0; 20],
+    });
+    list.pso_graphics = (&raw mut *gfx).cast();
+    list.root_sig_graphics = (&raw mut *root_sig).cast();
+    list.root_args_graphics[0] = 0xDEAD_BEEF_CAFE_BABEu64;
+    // SAFETY: `raw_list` is recording.
+    unsafe { ia_set_primitive_topology(raw_list, D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST) };
+    // SAFETY: `raw_list` is recording.
+    unsafe { om_set_render_targets(raw_list, 0, ptr::null(), 0, ptr::null()) };
+
+    // SAFETY: `LIST_VTBL` is larger than `ID3D12CommandSignatureVtbl`.
+    let sig_vtbl = unsafe { &*(&raw const LIST_VTBL).cast::<ID3D12CommandSignatureVtbl>() };
+    let mut sig_vb_only = Box::new(CommandSignature {
+        vtbl: sig_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        command_type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        update_root_arguments: false,
+        update_vertex_buffers: true,
+        update_index_buffer: false,
+        byte_stride: 32,
+        render_resolver: None,
+        compute_resolver: None,
+    });
+    let mut sig_root = Box::new(CommandSignature {
+        vtbl: sig_vtbl,
+        com: ComObject::with_initial_ref(),
+        private_data: PrivateData::default(),
+        device: ptr::null_mut(),
+        command_type: D3D12_INDIRECT_ARGUMENT_TYPE_DRAW,
+        update_root_arguments: true,
+        update_vertex_buffers: false,
+        update_index_buffer: false,
+        byte_stride: 24,
+        render_resolver: None,
+        compute_resolver: None,
+    });
+    let _ = D3D12_INDIRECT_ARGUMENT_TYPE_VERTEX_BUFFER_VIEW;
+    let mut arg_res = new_test_buffer_resource(&dev_obj, 4096);
+
+    // SAFETY: `raw_list`, `sig_vb_only`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig_vb_only).cast(),
+            8,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+    // SAFETY: `raw_list`, `sig_root`, and `arg_res` are valid.
+    unsafe {
+        execute_indirect(
+            raw_list,
+            (&raw mut *sig_root).cast(),
+            8,
+            (&raw mut *arg_res).cast(),
+            0,
+            ptr::null_mut(),
+            0,
+        );
+    }
+
+    // SAFETY: `alloc` is valid.
+    let alloc_ref = unsafe { &*alloc };
+    // SAFETY: `alloc_ref.encoder_current` is `RenderEncoderData`.
+    let render = unsafe { &*alloc_ref.encoder_current.cast::<RenderEncoderData>() };
+    assert!(
+        !render.has_non_adaptable_pso,
+        "adaptable ICB PSOs must allow MERGE_SUPERSET adaptation"
+    );
+    assert!(
+        render.pso_sets.iter().any(|&(_, _, icb)| icb),
+        "icb_pso SET_PSO must be tracked with support_icb=true"
+    );
+    assert!(
+        render.pso_sets.iter().any(|&(_, _, icb)| !icb),
+        "restored normal_pso SET_PSO must be tracked with support_icb=false"
+    );
+
+    let mut pre_cur = ptr::with_exposed_provenance::<WmtcmdBase>(
+        usize::try_from(render.pre_head.next.ptr).unwrap_or(0),
+    );
+    let mut cmd_datas = Vec::new();
+    while !pre_cur.is_null() {
+        // SAFETY: `pre_cur` walks valid nodes on `alloc`'s CPU heap.
+        let hdr = unsafe { *pre_cur };
+        if hdr.r#type == winemetal_wire::WMT_COMPUTE_COMMAND_SET_BUFFER {
+            // SAFETY: `r#type` selects `WmtcmdComputeSetbuffer`.
+            let c = unsafe { &*pre_cur.cast::<winemetal_wire::WmtcmdComputeSetbuffer>() };
+            if c.index == 30 {
+                let off = usize::try_from(c.offset).expect("offset fits");
+                // SAFETY: `off` was allocated within `alloc_ref.gpu_heap`.
+                let ptr = unsafe { alloc_ref.gpu_heap.add(off) }
+                    .cast::<c_void>()
+                    .cast::<crate::allocator::IndirectRenderCommandData>();
+                // SAFETY: `ptr` holds `IndirectRenderCommandData`.
+                cmd_datas.push(unsafe { &*ptr });
+            }
+        }
+        pre_cur =
+            ptr::with_exposed_provenance::<WmtcmdBase>(usize::try_from(hdr.next.ptr).unwrap_or(0));
+    }
+    assert_eq!(cmd_datas.len(), 2);
+    // VB-only draw shares single template with stride = 0.
+    assert_eq!(cmd_datas[0].rootsig_qwords_stride, 0);
+    assert_eq!(cmd_datas[0].rootsig_qwords, cmd_datas[0].rootsig_template);
+    // Root-arg draw uploads single template and allocates separate per-command output buffer.
+    assert_eq!(cmd_datas[1].rootsig_qwords_stride, root_sig.upload_qwords());
+    assert_ne!(cmd_datas[1].rootsig_qwords, cmd_datas[1].rootsig_template);
+    assert_ne!(cmd_datas[1].rootsig_template, 0);
+
+    list.pso_graphics = ptr::null();
+    list.root_sig_graphics = ptr::null();
+    gfx.device = ptr::null_mut();
+    // SAFETY: `raw_list` is recording on `alloc`.
+    assert_eq!(unsafe { close(raw_list) }, S_OK);
+    // SAFETY: `raw_list` is a valid `List` COM pointer.
+    unsafe { release_com::<List>(raw_list.cast()) };
+    // SAFETY: `alloc` was created by `new_test_allocator`.
+    unsafe { free_test_allocator(alloc) };
+    // SAFETY: `dev_ptr` was allocated via `Box::into_raw`.
+    unsafe { drop(Box::from_raw(dev_ptr)) };
+}

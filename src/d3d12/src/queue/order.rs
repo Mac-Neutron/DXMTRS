@@ -199,6 +199,9 @@ pub struct OrderState {
     pub active_uav_raw_tex: Vec<FenceRef>,
     pub uav_writers: FxHashMap<*const c_void, Vec<FenceRef>>,
     pub active_uav_war: Vec<FenceRef>,
+    pub decay_uav_writers: Vec<FenceRef>,
+    pub decay_blit_war: Vec<FenceRef>,
+    pub render_buffer_writers: Vec<FenceRef>,
     pub pending_war: FxHashMap<*const c_void, Vec<FenceRef>>,
     pub precise_waits: Vec<FenceRef>,
     pub wait_stages: Vec<u8>,
@@ -209,6 +212,7 @@ pub struct OrderState {
     precise_writes: Vec<*const c_void>,
     precise_vtx_waits: Vec<FenceRef>,
     precise_frag_waits: Vec<FenceRef>,
+    decay_scratch: Vec<FenceRef>,
 }
 
 fn push_unique_ref(list: &mut Vec<FenceRef>, item: FenceRef) {
@@ -264,12 +268,15 @@ impl OrderState {
             active_raw: FxHashMap::default(),
             active_raw_frag: FxHashMap::default(),
             active_raw_tex: FxHashMap::default(),
-            active_uav_raw: Vec::new(),
+            active_uav_raw: Vec::with_capacity(FENCE_COUNT),
             active_uav_barrier_raw: Vec::new(),
             active_uav_raw_frag: Vec::new(),
             active_uav_raw_tex: Vec::new(),
             uav_writers: FxHashMap::default(),
-            active_uav_war: Vec::new(),
+            active_uav_war: Vec::with_capacity(FENCE_COUNT),
+            decay_uav_writers: Vec::with_capacity(FENCE_COUNT),
+            decay_blit_war: Vec::with_capacity(FENCE_COUNT),
+            render_buffer_writers: Vec::with_capacity(FENCE_COUNT),
             pending_war: FxHashMap::default(),
             precise_waits: Vec::with_capacity(FENCE_COUNT),
             wait_stages: Vec::with_capacity(FENCE_COUNT),
@@ -282,6 +289,7 @@ impl OrderState {
             precise_writes: Vec::with_capacity(16),
             precise_vtx_waits: Vec::with_capacity(FENCE_COUNT),
             precise_frag_waits: Vec::with_capacity(FENCE_COUNT),
+            decay_scratch: Vec::with_capacity(FENCE_COUNT),
         }
     }
 
@@ -314,6 +322,9 @@ impl OrderState {
         self.active_uav_raw_tex.clear();
         self.uav_writers.clear();
         self.active_uav_war.clear();
+        self.decay_uav_writers.clear();
+        self.decay_blit_war.clear();
+        self.render_buffer_writers.clear();
         self.pending_war.clear();
         self.last_blit_reader.clear();
         self.last_render_reader.clear();
@@ -321,11 +332,63 @@ impl OrderState {
         self.reach_epoch += 1;
     }
 
-    fn collect_frontier_classes(&self, classes: &[EncoderClass], out: &mut Vec<FenceRef>) {
+    /// Records D3D12 implicit-decay/promotion fences at an `ExecuteCommandLists` boundary.
+    ///
+    /// Keeps per-resource DAG state live across `ExecuteCommandLists` on the same queue so pure
+    /// `Render` (`FRAGMENT`) passes overlap with next-batch `VERTEX` work, while fencing decayed
+    /// buffer/UAV writers (RAW/WAW) and decayed readers before next-batch writers (WAR).
+    pub fn advance_execute_boundary(&mut self) {
+        let min_seq = self.last_join_fence.map_or(self.last_join_seq, |jf| jf.seq);
+        let mut scratch = core::mem::take(&mut self.decay_scratch);
+        scratch.clear();
+        self.collect_frontier_classes_since(
+            &[
+                EncoderClass::Compute,
+                EncoderClass::RenderUav,
+                EncoderClass::Blit,
+            ],
+            min_seq,
+            &mut scratch,
+        );
+        for i in 0..self.render_buffer_writers.len() {
+            let f = self.render_buffer_writers[i];
+            if let Some(live) = self.resolve_live(f)
+                && live.seq > min_seq
+            {
+                push_unique_ref(&mut scratch, live);
+            }
+        }
+        for &f in &scratch {
+            push_unique_ref(&mut self.active_uav_raw, f);
+            push_unique_ref(&mut self.decay_uav_writers, f);
+        }
+
+        scratch.clear();
+        self.collect_frontier_classes_since(
+            &[
+                EncoderClass::Render,
+                EncoderClass::RenderUav,
+                EncoderClass::Compute,
+                EncoderClass::Blit,
+            ],
+            min_seq,
+            &mut scratch,
+        );
+        for &f in &scratch {
+            push_unique_ref(&mut self.active_uav_war, f);
+            push_unique_ref(&mut self.decay_blit_war, f);
+        }
+        self.decay_scratch = scratch;
+    }
+
+    fn collect_frontier_classes_since(
+        &self,
+        classes: &[EncoderClass],
+        min_seq: u64,
+        out: &mut Vec<FenceRef>,
+    ) {
         for fe in &self.frontier_dag {
-            let hit = classes
-                .iter()
-                .any(|&c| fe.cov[c as usize] > self.last_join_seq);
+            let hit = classes.iter().any(|&c| fe.cov[c as usize] > min_seq);
             if hit {
                 push_unique_ref(
                     out,
@@ -336,6 +399,10 @@ impl OrderState {
                 );
             }
         }
+    }
+
+    fn collect_frontier_classes(&self, classes: &[EncoderClass], out: &mut Vec<FenceRef>) {
+        self.collect_frontier_classes_since(classes, self.last_join_seq, out);
     }
 
     fn push_war(&mut self, key: *const c_void, f: FenceRef, to_uav: bool) {
@@ -1151,6 +1218,7 @@ impl OrderState {
     ) -> u16 {
         self.wait_stages.clear();
         let mut has_uav = false;
+        let mut writes_render_buffer = false;
         let mut has_pre_raster = false;
         let mut has_vs_tex_reads = false;
         let mut has_pre_raster_uav_reads = false;
@@ -1176,6 +1244,7 @@ impl OrderState {
                 // SAFETY: `e.kind == EncoderType::Render` guarantees `RenderEncoderData`.
                 let r = unsafe { &*ptr::from_ref(e).cast::<RenderEncoderData>() };
                 has_uav |= r.uav_writes;
+                writes_render_buffer |= r.visibility_buffer != 0;
                 has_pre_raster |= r.use_geometry || r.use_tessellation;
                 has_vs_tex_reads |= r.vs_reads_texture;
                 has_pre_raster_uav_reads |= r.pre_raster_reads_uav;
@@ -1193,6 +1262,7 @@ impl OrderState {
                         // SAFETY: `m_ref.kind == EncoderType::Render`.
                         let mr = unsafe { &*m.cast::<RenderEncoderData>() };
                         has_uav |= mr.uav_writes;
+                        writes_render_buffer |= mr.visibility_buffer != 0;
                         has_pre_raster |= mr.use_geometry || mr.use_tessellation;
                         has_vs_tex_reads |= mr.vs_reads_texture;
                         has_pre_raster_uav_reads |= mr.pre_raster_reads_uav;
@@ -1311,10 +1381,18 @@ impl OrderState {
                     self.collect_live_dep(f, &mut waits);
                 }
             }
+            if class == EncoderClass::Blit && (!writes.is_empty() || writes_unknown) {
+                for &f in &self.decay_blit_war {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
             if let Some(global_uav) = self.uav_writers.get(&ptr::null()) {
                 for &f in global_uav {
                     self.collect_live_dep(f, &mut waits);
                 }
+            }
+            for &f in &self.decay_uav_writers {
+                self.collect_live_dep(f, &mut waits);
             }
             for &r in &reads {
                 if let Some(&w) = self.last_writer.get(&r) {
@@ -1416,6 +1494,9 @@ impl OrderState {
                 for &f in global_uav {
                     self.collect_live_dep(f, &mut vtx_waits);
                 }
+            }
+            for &f in &self.decay_uav_writers {
+                self.collect_live_dep(f, &mut vtx_waits);
             }
             for &r in &reads {
                 if let Some(&w) = self.last_writer.get(&r) {
@@ -1539,6 +1620,9 @@ impl OrderState {
         }
 
         let f_ref = FenceRef { fence, seq };
+        if class == EncoderClass::Render && writes_render_buffer {
+            push_unique_ref(&mut self.render_buffer_writers, f_ref);
+        }
         for &r in &reads {
             if matches!(class, EncoderClass::Blit) {
                 push_unique_ref(self.last_blit_reader.entry(r).or_default(), f_ref);
@@ -1684,6 +1768,9 @@ impl OrderState {
                     self.collect_live_dep(f, &mut waits);
                 }
             }
+            for &f in &self.decay_uav_writers {
+                self.collect_live_dep(f, &mut waits);
+            }
             if !ring_resolved_key.is_null() {
                 self.collect_write_deps(ring_resolved_key, &mut waits);
             }
@@ -1758,6 +1845,9 @@ impl OrderState {
                 for &f in global_uav {
                     self.collect_live_dep(f, &mut waits);
                 }
+            }
+            for &f in &self.decay_uav_writers {
+                self.collect_live_dep(f, &mut waits);
             }
             if !ring_resolved_key.is_null() {
                 self.collect_write_deps(ring_resolved_key, &mut waits);
@@ -2052,7 +2142,54 @@ impl OrderState {
         }
     }
 
-    /// Reuses the sole live frontier fence for `MetalFX` upscale under `order_precise`.
+    fn rewrite_fence_ref(&mut self, old: FenceRef, new: FenceRef) {
+        let replace_vec = |vec: &mut Vec<FenceRef>| {
+            for f in vec.iter_mut() {
+                if *f == old {
+                    *f = new;
+                }
+            }
+        };
+        if self.last_join_fence == Some(old) {
+            self.last_join_fence = Some(new);
+        }
+        for f in self.last_writer.values_mut() {
+            if *f == old {
+                *f = new;
+            }
+        }
+        for v in self.last_blit_reader.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.last_render_reader.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.active_raw.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.active_raw_frag.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.active_raw_tex.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.uav_writers.values_mut() {
+            replace_vec(v);
+        }
+        for v in self.pending_war.values_mut() {
+            replace_vec(v);
+        }
+        replace_vec(&mut self.active_uav_raw);
+        replace_vec(&mut self.active_uav_barrier_raw);
+        replace_vec(&mut self.active_uav_raw_frag);
+        replace_vec(&mut self.active_uav_raw_tex);
+        replace_vec(&mut self.active_uav_war);
+        replace_vec(&mut self.decay_uav_writers);
+        replace_vec(&mut self.decay_blit_war);
+        replace_vec(&mut self.render_buffer_writers);
+    }
+
+    /// Reuses a sole live frontier (or sole pruned dependency) fence for `MetalFX` upscale.
     pub fn try_order_precise_upscale_passthrough(&mut self, e: &EncoderData) -> Option<u16> {
         if !self.order_precise
             || self.serial
@@ -2061,16 +2198,86 @@ impl OrderState {
                 e.kind,
                 EncoderType::TemporalUpscale | EncoderType::TemporalDenoisedScale
             )
-            || self.frontier_dag.len() != 1
+            || self.frontier_dag.is_empty()
         {
             return None;
         }
-        let fe = self.frontier_dag[0];
-        let wait_idx = fe.fence;
-        if fe.seq == 0 || self.slot_seq[usize::from(wait_idx)] != fe.seq {
-            return None;
+        if self.frontier_dag.len() == 1 {
+            let fe = self.frontier_dag[0];
+            let wait_idx = fe.fence;
+            if fe.seq == 0 || self.slot_seq[usize::from(wait_idx)] != fe.seq {
+                return None;
+            }
+
+            let mut reads = core::mem::take(&mut self.precise_reads);
+            reads.clear();
+            let mut writes = core::mem::take(&mut self.precise_writes);
+            writes.clear();
+            for &w in &e.writes[..usize::from(e.write_count)] {
+                Self::push_write_key(w, &mut writes);
+            }
+            Self::collect_upscale_io(e, &mut reads, &mut writes);
+
+            self.fence_seq += 1;
+            let seq = self.fence_seq;
+            let mut new_cov = fe.cov;
+            new_cov[EncoderClass::Compute as usize] = seq;
+            let f_ref = FenceRef {
+                fence: wait_idx,
+                seq,
+            };
+            self.waits.clear();
+            self.wait_stages.clear();
+            self.early = NO_FENCE;
+            self.group += 1;
+            self.list_join = e.position;
+            self.group_wait = wait_idx;
+            self.fence_group[usize::from(wait_idx)] = self.group;
+            self.last_join_seq = seq - 1;
+            self.last_join_fence = Some(f_ref);
+            self.clear_dag_maps();
+            self.slot_seq[usize::from(wait_idx)] = seq;
+            self.slot_cov[usize::from(wait_idx)] = new_cov;
+            self.slot_reach[usize::from(wait_idx)] = [0; 8];
+            self.slot_reach_epoch[usize::from(wait_idx)] = self.reach_epoch;
+            self.frontier_dag.clear();
+            self.frontier_dag.push(FrontierEntry {
+                fence: wait_idx,
+                seq,
+                cov: new_cov,
+            });
+            self.frontier.clear();
+            self.frontier.push(wait_idx);
+
+            for &r in &reads {
+                push_unique_ref(self.last_render_reader.entry(r).or_default(), f_ref);
+            }
+            for &w in &writes {
+                self.last_writer.insert(w, f_ref);
+                self.last_blit_reader.remove(&w);
+                self.last_render_reader.remove(&w);
+            }
+            self.precise_reads = reads;
+            self.precise_writes = writes;
+
+            let pos = e.position as usize;
+            if pos >= self.list_fences.len() {
+                self.list_fences.resize(pos + 1, NO_FENCE);
+            }
+            self.list_fences[pos] = wait_idx;
+            self.prev_encoder_fence = wait_idx;
+            self.prev_encoder_ref = Some(f_ref);
+            if crate::stats::on() {
+                self.count_order(e, true, 0);
+            }
+            return Some(wait_idx);
         }
 
+        if self.pending_full_join
+            || self.slot_seq[usize::from(self.next_fence)] > self.last_join_seq
+        {
+            return None;
+        }
         let mut reads = core::mem::take(&mut self.precise_reads);
         reads.clear();
         let mut writes = core::mem::take(&mut self.precise_writes);
@@ -2080,47 +2287,112 @@ impl OrderState {
         }
         Self::collect_upscale_io(e, &mut reads, &mut writes);
 
+        let mut waits = core::mem::take(&mut self.precise_waits);
+        waits.clear();
+        if let Some(global_uav) = self.uav_writers.get(&ptr::null()) {
+            for &f in global_uav {
+                self.collect_live_dep(f, &mut waits);
+            }
+        }
+        for &r in &reads {
+            if let Some(&w) = self.last_writer.get(&r) {
+                self.collect_live_dep(w, &mut waits);
+            }
+            if let Some(uav_w) = self.uav_writers.get(&r) {
+                for &f in uav_w {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+            if let Some(war_list) = self.pending_war.get(&r) {
+                for &f in war_list {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+        }
+        for &w in &writes {
+            if let Some(&prev_w) = self.last_writer.get(&w) {
+                self.collect_live_dep(prev_w, &mut waits);
+            }
+            if let Some(uav_w) = self.uav_writers.get(&w) {
+                for &f in uav_w {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+            if let Some(prev_brs) = self.last_blit_reader.get(&w) {
+                for &f in prev_brs {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+            if let Some(prev_rrs) = self.last_render_reader.get(&w) {
+                for &f in prev_rrs {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+            if let Some(war_list) = self.pending_war.get(&w) {
+                for &f in war_list {
+                    self.collect_live_dep(f, &mut waits);
+                }
+            }
+        }
+        self.prune_dominated(&mut waits);
+
+        let matched = (waits.len() == 1).then(|| waits[0]).and_then(|wait_ref| {
+            self.frontier_dag
+                .iter()
+                .position(|fe| fe.fence == wait_ref.fence && fe.seq == wait_ref.seq)
+                .map(|fe_pos| (wait_ref, fe_pos))
+        });
+        let Some((wait_ref, fe_pos)) = matched else {
+            self.precise_reads = reads;
+            self.precise_writes = writes;
+            self.precise_waits = waits;
+            return None;
+        };
+
+        let wait_idx = wait_ref.fence;
+        let wf = usize::from(wait_idx);
+        let word = wf / 64;
+        let mask = 1u64 << (wf % 64);
+        let reached_by_other = self.frontier_dag.iter().enumerate().any(|(idx, fe)| {
+            idx != fe_pos
+                && self.slot_reach_epoch[usize::from(fe.fence)] == self.reach_epoch
+                && (self.slot_reach[usize::from(fe.fence)][word] & mask) != 0
+        });
+        if reached_by_other {
+            self.precise_reads = reads;
+            self.precise_writes = writes;
+            self.precise_waits = waits;
+            return None;
+        }
+
         self.fence_seq += 1;
         let seq = self.fence_seq;
-        let mut new_cov = fe.cov;
-        new_cov[EncoderClass::Compute as usize] = seq;
         let f_ref = FenceRef {
             fence: wait_idx,
             seq,
         };
+        self.frontier_dag[fe_pos].seq = seq;
+        self.frontier_dag[fe_pos].cov[EncoderClass::Compute as usize] = seq;
+        self.slot_seq[usize::from(wait_idx)] = seq;
+        self.slot_cov[usize::from(wait_idx)] = self.frontier_dag[fe_pos].cov;
         self.waits.clear();
         self.wait_stages.clear();
         self.early = NO_FENCE;
-        self.group += 1;
-        self.list_join = e.position;
-        self.group_wait = wait_idx;
-        self.fence_group[usize::from(wait_idx)] = self.group;
-        self.last_join_seq = seq - 1;
-        self.last_join_fence = Some(f_ref);
-        self.clear_dag_maps();
-        self.slot_seq[usize::from(wait_idx)] = seq;
-        self.slot_cov[usize::from(wait_idx)] = new_cov;
-        self.slot_reach[usize::from(wait_idx)] = [0; 8];
-        self.slot_reach_epoch[usize::from(wait_idx)] = self.reach_epoch;
-        self.frontier_dag.clear();
-        self.frontier_dag.push(FrontierEntry {
-            fence: wait_idx,
-            seq,
-            cov: new_cov,
-        });
-        self.frontier.clear();
-        self.frontier.push(wait_idx);
+        self.rewrite_fence_ref(wait_ref, f_ref);
 
         for &r in &reads {
             push_unique_ref(self.last_render_reader.entry(r).or_default(), f_ref);
         }
         for &w in &writes {
+            self.uav_writers.remove(&w);
+            self.pending_war.remove(&w);
             self.last_writer.insert(w, f_ref);
             self.last_blit_reader.remove(&w);
             self.last_render_reader.remove(&w);
         }
         self.precise_reads = reads;
         self.precise_writes = writes;
+        self.precise_waits = waits;
 
         let pos = e.position as usize;
         if pos >= self.list_fences.len() {
@@ -2130,7 +2402,7 @@ impl OrderState {
         self.prev_encoder_fence = wait_idx;
         self.prev_encoder_ref = Some(f_ref);
         if crate::stats::on() {
-            self.count_order(e, true, 0);
+            self.count_order(e, false, 1);
         }
         Some(wait_idx)
     }

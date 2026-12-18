@@ -55,6 +55,12 @@ pub mod compute;
 mod imp;
 pub mod render;
 
+const GPU_PRIORITY_HIGH: usize = 0;
+
+static HIGH_PRIORITY_QUEUE: std::sync::LazyLock<bool> = std::sync::LazyLock::new(|| {
+    std::env::var_os("DXMT_HIGH_PRIORITY_QUEUE").as_deref() != Some(std::ffi::OsStr::new("0"))
+});
+
 type CommandBuffer = ProtocolObject<dyn MTLCommandBuffer>;
 
 /// The native host's present hook, run before each present: `WMTSetPresentHook`'s, null for none.
@@ -82,7 +88,13 @@ pub unsafe extern "C-unwind" fn device_new_command_queue(args: *mut c_void) -> i
     // SAFETY: as above.
     let device = unsafe { obj::<ProtocolObject<dyn MTLDevice>>(p.handle) };
     let count = u64_to_usize(p.arg);
-    p.ret = ret_owned(device.and_then(|d| d.newCommandQueueWithMaxCommandBufferCount(count)));
+    let queue = device.and_then(|d| d.newCommandQueueWithMaxCommandBufferCount(count));
+    if let Some(ref q) = queue {
+        let raw = Retained::as_ptr(q).cast::<AnyObject>().cast_mut();
+        // SAFETY: `q` is a live retained `MTLCommandQueue` created above.
+        unsafe { promote_queue_priority_raw(raw, *HIGH_PRIORITY_QUEUE) };
+    }
+    p.ret = ret_owned(queue);
     STATUS_SUCCESS
 }
 
@@ -574,6 +586,36 @@ pub extern "C-unwind" fn set_present_hook(hook: Option<PresentHook>) {
     let _guard = AbortOnPanic;
     let hook = hook.map_or(null_mut(), |hook| hook as *mut c_void);
     PRESENT_HOOK.store(hook, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// Promotes an `MTLCommandQueue` to high GPU priority (`0`) when `enabled` is true.
+///
+/// # Safety
+///
+/// `obj` must be null or point to a live Objective-C object.
+pub(super) unsafe fn promote_queue_priority_raw(obj: *mut AnyObject, enabled: bool) -> bool {
+    type SetGpuPriorityFn = unsafe extern "C-unwind" fn(
+        *mut AnyObject,
+        objc2::runtime::Sel,
+        usize,
+    ) -> objc2::runtime::Bool;
+    if !enabled || obj.is_null() {
+        return false;
+    }
+    if core::mem::size_of::<SetGpuPriorityFn>() != core::mem::size_of::<objc2::runtime::Imp>() {
+        return false;
+    }
+    // SAFETY: caller guarantees `obj` is non-null and points to a live Objective-C object.
+    let any = unsafe { &*obj };
+    let sel = objc2::runtime::Sel::register(c"setGPUPriority:");
+    let Some(method) = any.class().instance_method(sel) else {
+        return false;
+    };
+    let imp = method.implementation();
+    // SAFETY: `SetGpuPriorityFn` has `Imp`'s size and matches `-[MTLCommandQueue setGPUPriority:]`.
+    let func = unsafe { core::mem::transmute_copy::<objc2::runtime::Imp, SetGpuPriorityFn>(&imp) };
+    // SAFETY: `obj` responds to `setGPUPriority:` with `NSUInteger` priority and `BOOL` return.
+    unsafe { func(obj, sel, GPU_PRIORITY_HIGH) }.as_bool()
 }
 
 /// `MTLCommandQueue`'s send whose result the C wrote at +0.
